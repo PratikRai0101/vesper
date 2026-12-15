@@ -1,0 +1,1094 @@
+import Foundation
+import Observation
+
+public enum PlayerAspectMode: String, Codable, Sendable, CaseIterable, Hashable {
+    case fit
+    case fill
+
+    public var toggled: PlayerAspectMode {
+        self == .fit ? .fill : .fit
+    }
+}
+
+/// An embedded media chapter exposed by the playback engine.
+public struct PlayerChapter: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var startTime: TimeInterval
+    public var endTime: TimeInterval
+    public var title: String
+
+    public var id: String {
+        let startMS = Int((startTime * 1000).rounded())
+        let endMS = Int((endTime * 1000).rounded())
+        return "\(startMS)-\(endMS):\(title)"
+    }
+
+    public init(startTime: TimeInterval, endTime: TimeInterval, title: String) {
+        self.startTime = startTime
+        self.endTime = endTime
+        self.title = title
+    }
+}
+
+/// Live P2P torrent metrics surfaced in the in-player torrent HUD.
+public struct TorrentPlaybackStats: Sendable, Equatable {
+    public var downloadSpeedBps: Int64
+    public var uploadSpeedBps: Int64
+    public var livePeers: Int
+    public var seenPeers: Int
+    /// Bytes buffered by the torrent engine as a 0...1 fraction.
+    public var bufferedFraction: Double
+
+    public var bufferedPercent: Int {
+        Int((min(1, max(0, bufferedFraction)) * 100).rounded())
+    }
+
+    public init(
+        downloadSpeedBps: Int64 = 0,
+        uploadSpeedBps: Int64 = 0,
+        livePeers: Int = 0,
+        seenPeers: Int = 0,
+        bufferedFraction: Double = 0
+    ) {
+        self.downloadSpeedBps = downloadSpeedBps
+        self.uploadSpeedBps = uploadSpeedBps
+        self.livePeers = livePeers
+        self.seenPeers = seenPeers
+        self.bufferedFraction = min(1, max(0, bufferedFraction))
+    }
+
+    public init(status: TorrentStatus) {
+        let fraction: Double
+        if status.totalBytes > 0 {
+            fraction = Double(status.progressBytes) / Double(status.totalBytes)
+        } else if status.finished {
+            fraction = 1
+        } else {
+            fraction = 0
+        }
+        self.init(
+            downloadSpeedBps: status.downloadSpeedBps,
+            uploadSpeedBps: status.uploadSpeedBps,
+            livePeers: status.livePeers,
+            seenPeers: status.seenPeers,
+            bufferedFraction: fraction
+        )
+    }
+}
+
+public enum PlayerControllerError: Error, LocalizedError, Equatable, Sendable {
+    case noPlaybackURL
+
+    public var errorDescription: String? {
+        switch self {
+        case .noPlaybackURL:
+            return "The Stream could not be prepared for playback."
+        }
+    }
+}
+
+/// Playback engine abstraction implemented by the KSPlayer container and by
+/// deterministic test doubles.
+@MainActor
+public protocol PlayerEngine: AnyObject {
+    var currentTime: TimeInterval { get }
+    var duration: TimeInterval { get }
+    var isPlaying: Bool { get }
+    var playbackRate: Double { get set }
+    var volume: Double { get set }
+    var isMuted: Bool { get set }
+
+    func load(url: URL, headers: [String: String], startTime: TimeInterval)
+    func play()
+    func pause()
+    func seek(to time: TimeInterval)
+    func setAspectMode(_ mode: PlayerAspectMode)
+    func selectAudioTrack(_ track: PlayerTrack)
+    func selectSubtitleTrack(_ track: PlayerTrack?)
+    func setPictureInPictureEnabled(_ enabled: Bool)
+    func stop()
+}
+
+/// Orchestrates a complete playback session: Stream preparation, Watch
+/// Progress, Skip Segments and Auto-Skip, external subtitles, torrent stats,
+/// mid-playback Stream switching, and background keep-alive handoff.
+@MainActor
+@Observable
+public final class PlayerController {
+    // MARK: - Session identity
+
+    public let title: Title
+    public let episode: Episode?
+    public let nextEpisode: Episode?
+
+    @ObservationIgnored private let profileManager: ProfileManager
+    @ObservationIgnored private let streamCacheManager: StreamCacheManager
+    @ObservationIgnored private let downloadManager: DownloadManager?
+    @ObservationIgnored private let backgroundKeepAlive: BackgroundDownloadKeepAlive
+    @ObservationIgnored private let skipSegmentResolver: SkipSegmentResolver
+    @ObservationIgnored private let stremioClient: StremioAddonClient
+    @ObservationIgnored private let syncCoordinator: SyncCoordinator?
+    @ObservationIgnored private let torrentEngine: TorrentEngineProtocol?
+    @ObservationIgnored private let subtitleSession: URLSession
+    @ObservationIgnored private let torrentPollInterval: TimeInterval
+    @ObservationIgnored private let progressCheckpointInterval: TimeInterval
+
+    // MARK: - Observable playback state
+
+    public private(set) var currentStream: RankedStream
+    public private(set) var availableStreams: [RankedStream]
+    public private(set) var playbackURL: URL?
+    public private(set) var headers: [String: String] = [:]
+    public private(set) var currentTime: TimeInterval = 0
+    public private(set) var duration: TimeInterval = 0
+    public private(set) var isPlaying: Bool = false
+    public private(set) var isBuffering: Bool = false
+    public private(set) var isStarted: Bool = false
+    public private(set) var isClosed: Bool = false
+    public private(set) var resumeTime: TimeInterval = 0
+    public private(set) var errorMessage: String?
+
+    public private(set) var aspectMode: PlayerAspectMode = .fit
+    public private(set) var playbackRate: Double = 1.0
+    public private(set) var volume: Double = 1.0
+    public private(set) var isMuted: Bool = false
+    public private(set) var isPictureInPictureActive: Bool = false
+
+    // MARK: - Skip Segments
+
+    public private(set) var skipSegments: [SkipSegment] = []
+    public private(set) var activeSkipSegment: SkipSegment?
+    public private(set) var handledSkipSegmentIDs: Set<String> = []
+    public private(set) var autoSkippedSegmentIDs: Set<String> = []
+    public private(set) var chapters: [PlayerChapter] = []
+
+    // MARK: - Subtitles & audio
+
+    public var subtitleStyle: SubtitleStyle = SubtitleStyle()
+    public private(set) var subtitleCues: [SubtitleCue] = []
+    public private(set) var externalSubtitleTracks: [PlayerTrack] = []
+    public private(set) var embeddedSubtitleTracks: [PlayerTrack] = []
+    public private(set) var embeddedAudioTracks: [PlayerTrack] = []
+    public private(set) var selectedSubtitleTrackID: String?
+    public private(set) var selectedAudioTrackID: String?
+    public private(set) var subtitleErrorMessage: String?
+
+    // MARK: - P2P torrent state
+
+    public private(set) var torrentStats: TorrentPlaybackStats?
+    public private(set) var activeTorrentID: Int?
+    public private(set) var activeTorrentInfoHash: String?
+
+    // MARK: - Internal state
+
+    @ObservationIgnored private weak var engine: (any PlayerEngine)?
+    @ObservationIgnored private var profileID: UUID?
+    @ObservationIgnored private var activeTorrent: PreparedTorrentStream?
+    @ObservationIgnored private var torrentPollTask: Task<Void, Never>?
+    @ObservationIgnored private var lastCheckpointTime: TimeInterval = 0
+    @ObservationIgnored private var didReachEnd = false
+    @ObservationIgnored internal var pendingProgressSaveTask: Task<Void, Never>?
+    @ObservationIgnored internal var pendingScrobbleTask: Task<Void, Never>?
+
+    // MARK: - Init
+
+    public init(
+        title: Title,
+        episode: Episode? = nil,
+        nextEpisode: Episode? = nil,
+        initialStream: RankedStream,
+        availableStreams: [RankedStream] = [],
+        profileManager: ProfileManager,
+        streamCacheManager: StreamCacheManager,
+        downloadManager: DownloadManager? = nil,
+        backgroundKeepAlive: BackgroundDownloadKeepAlive,
+        skipSegmentResolver: SkipSegmentResolver = SkipSegmentResolver(),
+        stremioClient: StremioAddonClient = StremioAddonClient(),
+        syncCoordinator: SyncCoordinator? = nil,
+        torrentEngine: TorrentEngineProtocol? = nil,
+        subtitleSession: URLSession = .shared,
+        torrentPollInterval: TimeInterval = 1.0,
+        progressCheckpointInterval: TimeInterval = 10.0
+    ) {
+        self.title = title
+        self.episode = episode
+        self.nextEpisode = nextEpisode
+        self.currentStream = initialStream
+        var streams = availableStreams
+        if !streams.contains(where: { $0.stream.id == initialStream.stream.id }) {
+            streams.insert(initialStream, at: 0)
+        }
+        self.availableStreams = streams
+        self.profileManager = profileManager
+        self.streamCacheManager = streamCacheManager
+        self.downloadManager = downloadManager
+        self.backgroundKeepAlive = backgroundKeepAlive
+        self.skipSegmentResolver = skipSegmentResolver
+        self.stremioClient = stremioClient
+        self.syncCoordinator = syncCoordinator
+        self.torrentEngine = torrentEngine
+        self.subtitleSession = subtitleSession
+        self.torrentPollInterval = max(0.005, torrentPollInterval)
+        self.progressCheckpointInterval = max(0.1, progressCheckpointInterval)
+    }
+
+    // MARK: - Derived state
+
+    public var watchTarget: WatchTarget {
+        if let episode {
+            return .episode(
+                titleID: title.id,
+                seasonNumber: episode.seasonNumber,
+                episodeNumber: episode.episodeNumber
+            )
+        }
+        return .title(titleID: title.id)
+    }
+
+    public var effectiveDuration: TimeInterval {
+        if duration > 0 { return duration }
+        return estimatedDuration
+    }
+
+    public var estimatedDuration: TimeInterval {
+        if let minutes = episode?.runtimeMinutes, minutes > 0 {
+            return Double(minutes) * 60
+        }
+        if let minutes = title.runtimeMinutes, minutes > 0 {
+            return Double(minutes) * 60
+        }
+        return 0
+    }
+
+    public var audioTracks: [PlayerTrack] {
+        embeddedAudioTracks
+    }
+
+    public var subtitleTracks: [PlayerTrack] {
+        embeddedSubtitleTracks + externalSubtitleTracks
+    }
+
+    public var activeSubtitleText: String {
+        SubtitleParser.activeText(
+            in: subtitleCues,
+            at: currentTime,
+            delaySeconds: subtitleStyle.delaySeconds
+        ) ?? ""
+    }
+
+    public var isStreamingTorrent: Bool {
+        currentStream.stream.isTorrent && activeTorrentID != nil
+    }
+
+    public var shouldShowNextEpisodePrompt: Bool {
+        guard nextEpisode != nil else { return false }
+        if let activeSkipSegment, activeSkipSegment.kind == .outro {
+            return true
+        }
+        if duration > 0, duration - currentTime <= 30 {
+            return true
+        }
+        return false
+    }
+
+    public var nextEpisodeCountdown: TimeInterval {
+        guard duration > 0 else { return 0 }
+        return max(0, duration - currentTime)
+    }
+
+    public var episodeLabel: String? {
+        guard let episode else { return nil }
+        return "S\(episode.seasonNumber) · E\(episode.episodeNumber)"
+    }
+
+    public var streamHeaders: [String: String] {
+        headers
+    }
+
+    // MARK: - Engine attachment
+
+    /// Attaches the KSPlayer-backed engine. If playback has already started,
+    /// the current Stream is loaded immediately at the current timestamp.
+    public func attachEngine(_ engine: any PlayerEngine) {
+        self.engine = engine
+        engine.setAspectMode(aspectMode)
+        engine.volume = volume
+        engine.isMuted = isMuted
+        engine.playbackRate = playbackRate
+        if isStarted, !isClosed, let playbackURL {
+            let startAt = currentTime > 0 ? currentTime : resumeTime
+            engine.load(url: playbackURL, headers: headers, startTime: startAt)
+        }
+    }
+
+    // MARK: - Lifecycle
+
+    public func start() async {
+        guard !isStarted else { return }
+        isStarted = true
+        isClosed = false
+        backgroundKeepAlive.suspendForVideoPlayback()
+
+        if !profileManager.isBootstrapped {
+            try? await profileManager.bootstrap()
+        }
+        profileID = profileManager.activeProfileID
+        loadSavedResumePosition()
+
+        duration = estimatedDuration
+        let initialStreamID = currentStream.stream.id
+        do {
+            let prepared = try await preparePlayback(for: currentStream)
+            guard !isClosed else {
+                if let torrent = prepared.torrent {
+                    await streamCacheManager.stopStreamingSession(
+                        torrentID: torrent.torrentID,
+                        infoHash: torrent.infoHash
+                    )
+                }
+                return
+            }
+            installPreparedPlayback(prepared, startAt: resumeTime)
+        } catch {
+            errorMessage = error.localizedDescription
+            isBuffering = false
+            isPlaying = false
+            return
+        }
+
+        let resolver = skipSegmentResolver
+        let title = self.title
+        let episode = self.episode
+        let episodeLength = effectiveDuration > 0 ? effectiveDuration : nil
+        let embedded = embeddedSkipCandidateSegments()
+        let addons = profileManager.addons
+        let stremio = stremioClient
+        let contentType = title.kind == .movie ? "movie" : "series"
+        let contentID = stremioContentID()
+        let streamSubtitles = currentStream.stream.subtitles
+
+        async let resolvedSegments = resolver.resolve(
+            for: title,
+            episode: episode,
+            episodeLength: episodeLength,
+            embeddedChapters: embedded
+        )
+        async let externalTracks = Self.fetchExternalSubtitleTracks(
+            client: stremio,
+            addons: addons,
+            type: contentType,
+            id: contentID,
+            streamSubtitles: streamSubtitles
+        )
+
+        let (segments, tracks) = await (resolvedSegments, externalTracks)
+        guard !isClosed, currentStream.stream.id == initialStreamID else { return }
+        externalSubtitleTracks = tracks
+        applySkipSegments(segments)
+    }
+
+    public func close() async {
+        guard !isClosed else { return }
+        isClosed = true
+        engine?.setPictureInPictureEnabled(false)
+        engine?.stop()
+        isPlaying = false
+        isBuffering = false
+        stopTorrentStatsPolling()
+        torrentStats = nil
+
+        await stopActiveTorrentSession()
+        let progress = await persistWatchProgress(
+            isCompleted: didReachEnd ? true : nil
+        )
+        if let progress {
+            triggerBackgroundScrobble(progress: progress)
+        }
+        backgroundKeepAlive.resumeAfterVideoPlayback()
+    }
+
+    /// Stops the previous torrent and prepares the new Stream, preserving the
+    /// exact playback timestamp.
+    public func switchStream(to newStream: RankedStream) async {
+        guard !isClosed else { return }
+        guard newStream.stream.id != currentStream.stream.id else { return }
+
+        let resumeAt = max(currentTime, engine?.currentTime ?? 0)
+        currentTime = resumeAt
+        resumeTime = resumeAt
+
+        engine?.pause()
+        engine?.stop()
+        await stopActiveTorrentSession()
+        stopTorrentStatsPolling()
+        torrentStats = nil
+        activeTorrent = nil
+        activeTorrentID = nil
+        activeTorrentInfoHash = nil
+
+        currentStream = newStream
+        if !availableStreams.contains(where: { $0.stream.id == newStream.stream.id }) {
+            availableStreams.append(newStream)
+        }
+
+        do {
+            let prepared = try await preparePlayback(for: newStream)
+            guard !isClosed, currentStream.stream.id == newStream.stream.id else {
+                if let torrent = prepared.torrent {
+                    await streamCacheManager.stopStreamingSession(
+                        torrentID: torrent.torrentID,
+                        infoHash: torrent.infoHash
+                    )
+                }
+                return
+            }
+            installPreparedPlayback(prepared, startAt: resumeAt)
+        } catch {
+            playbackURL = nil
+            headers = [:]
+            errorMessage = error.localizedDescription
+            isBuffering = false
+            isPlaying = false
+            return
+        }
+
+        let addons = profileManager.addons
+        let contentType = title.kind == .movie ? "movie" : "series"
+        let contentID = stremioContentID()
+        let tracks = await Self.fetchExternalSubtitleTracks(
+            client: stremioClient,
+            addons: addons,
+            type: contentType,
+            id: contentID,
+            streamSubtitles: newStream.stream.subtitles
+        )
+        guard !isClosed, currentStream.stream.id == newStream.stream.id else { return }
+        externalSubtitleTracks = tracks
+        if let selectedID = selectedSubtitleTrackID,
+           !subtitleTracks.contains(where: { $0.id == selectedID }) {
+            selectedSubtitleTrackID = nil
+            subtitleCues = []
+        }
+        updateActiveSkipSegment()
+        evaluateAutoSkipIfNeeded()
+    }
+
+    // MARK: - Playback controls
+
+    public func play() {
+        guard !isClosed else { return }
+        engine?.play()
+        isPlaying = true
+        didReachEnd = false
+    }
+
+    public func pause() async {
+        engine?.pause()
+        isPlaying = false
+        await persistWatchProgress()
+    }
+
+    public func togglePlayPause() async {
+        if isPlaying {
+            await pause()
+        } else {
+            play()
+        }
+    }
+
+    public func seek(to time: TimeInterval) {
+        guard !isClosed else { return }
+        let upperBound = effectiveDuration
+        var target = max(0, time)
+        if upperBound > 0 {
+            target = min(upperBound, target)
+        }
+        currentTime = target
+        engine?.seek(to: target)
+        if target < effectiveDuration {
+            didReachEnd = false
+        }
+        updateActiveSkipSegment()
+        evaluateAutoSkipIfNeeded()
+    }
+
+    public func seek(by delta: TimeInterval) {
+        seek(to: currentTime + delta)
+    }
+
+    public func skipActiveSegment() {
+        guard let segment = activeSkipSegment else { return }
+        handledSkipSegmentIDs.insert(segment.id)
+        autoSkippedSegmentIDs.insert(segment.id)
+        let target = clampedTime(segment.endTime)
+        currentTime = target
+        engine?.seek(to: target)
+        updateActiveSkipSegment()
+    }
+
+    public func setPlaybackSpeed(_ speed: Double) {
+        let clamped = min(2.0, max(0.5, speed))
+        playbackRate = clamped
+        engine?.playbackRate = clamped
+    }
+
+    public func setVolume(_ newValue: Double) {
+        let clamped = min(1.0, max(0.0, newValue))
+        volume = clamped
+        engine?.volume = clamped
+    }
+
+    public func adjustVolume(by delta: Double) {
+        setVolume(volume + delta)
+    }
+
+    public func setMuted(_ muted: Bool) {
+        isMuted = muted
+        engine?.isMuted = muted
+    }
+
+    public func toggleMute() {
+        setMuted(!isMuted)
+    }
+
+    public func setAspectMode(_ mode: PlayerAspectMode) {
+        aspectMode = mode
+        engine?.setAspectMode(mode)
+    }
+
+    public func toggleAspectMode() {
+        setAspectMode(aspectMode.toggled)
+    }
+
+    public func togglePictureInPicture() {
+        setPictureInPictureActive(!isPictureInPictureActive)
+    }
+
+    public func setPictureInPictureActive(_ active: Bool) {
+        isPictureInPictureActive = active
+        engine?.setPictureInPictureEnabled(active)
+    }
+
+    // MARK: - Engine callbacks
+
+    public func handleEngineReady(duration: TimeInterval) {
+        if duration > 0 {
+            self.duration = duration
+            if currentTime > duration {
+                currentTime = duration
+            }
+        }
+        isBuffering = false
+        updateActiveSkipSegment()
+    }
+
+    public func handleEngineState(isPlaying: Bool, isBuffering: Bool? = nil) {
+        let wasPlaying = self.isPlaying
+        self.isPlaying = isPlaying
+        if let isBuffering {
+            self.isBuffering = isBuffering
+        }
+        if wasPlaying && !isPlaying && !isClosed {
+            scheduleProgressSave()
+        }
+    }
+
+    public func handlePlaybackError(_ message: String) {
+        errorMessage = message
+        isBuffering = false
+        isPlaying = false
+    }
+
+    public func handlePlaybackEnded() async {
+        if duration > 0 {
+            currentTime = duration
+        }
+        didReachEnd = true
+        isPlaying = false
+        updateActiveSkipSegment()
+        await persistWatchProgress(isCompleted: true)
+    }
+
+    public func updatePlaybackTime(_ time: TimeInterval, duration newDuration: TimeInterval? = nil) {
+        if let newDuration, newDuration > 0 {
+            duration = newDuration
+        }
+        let clamped = max(0, time)
+        currentTime = clamped
+        updateActiveSkipSegment()
+        evaluateAutoSkipIfNeeded()
+        if abs(currentTime - lastCheckpointTime) >= progressCheckpointInterval {
+            lastCheckpointTime = currentTime
+            scheduleProgressSave()
+        }
+    }
+
+    /// Waits for any in-flight periodic/pause Watch Progress persistence.
+    public func flushPendingProgressSave() async {
+        await pendingProgressSaveTask?.value
+    }
+
+    // MARK: - Skip Segments
+
+    public func ingestChapters(_ newChapters: [PlayerChapter]) async {
+        chapters = newChapters
+        guard isStarted, !isClosed else { return }
+        let resolved = await skipSegmentResolver.resolve(
+            for: title,
+            episode: episode,
+            episodeLength: effectiveDuration > 0 ? effectiveDuration : nil,
+            embeddedChapters: embeddedSkipCandidateSegments()
+        )
+        guard !isClosed else { return }
+        applySkipSegments(resolved)
+    }
+
+    public func applySkipSegments(_ segments: [SkipSegment]) {
+        skipSegments = segments.filter(\.isValid).sorted { lhs, rhs in
+            if lhs.startTime != rhs.startTime { return lhs.startTime < rhs.startTime }
+            return lhs.endTime < rhs.endTime
+        }
+        updateActiveSkipSegment()
+        evaluateAutoSkipIfNeeded()
+    }
+
+    public func updateActiveSkipSegment() {
+        let current = currentTime
+        let matching = skipSegments.filter { segment in
+            segment.isValid && current >= segment.startTime && current < segment.endTime
+        }
+        activeSkipSegment = matching.max { lhs, rhs in
+            if lhs.startTime != rhs.startTime { return lhs.startTime < rhs.startTime }
+            if lhs.endTime != rhs.endTime { return lhs.endTime < rhs.endTime }
+            return Self.skipKindOrder(lhs.kind) < Self.skipKindOrder(rhs.kind)
+        }
+    }
+
+    private static func skipKindOrder(_ kind: SkipSegmentKind) -> Int {
+        switch kind {
+        case .recap: return 0
+        case .intro: return 1
+        case .outro: return 2
+        }
+    }
+
+    private func autoSkipEnabled(for kind: SkipSegmentKind) -> Bool {
+        let preferences = profileManager.activeProfile?.playbackPreferences
+            ?? profileManager.profiles.first(where: { $0.id == profileID })?.playbackPreferences
+            ?? PlaybackPreferences()
+        switch kind {
+        case .intro:
+            return preferences.autoSkipIntro
+        case .recap:
+            return preferences.autoSkipRecap
+        case .outro:
+            return preferences.autoSkipOutro
+        }
+    }
+
+    private func evaluateAutoSkipIfNeeded() {
+        guard !isClosed, let segment = activeSkipSegment else { return }
+        guard !autoSkippedSegmentIDs.contains(segment.id) else { return }
+        guard autoSkipEnabled(for: segment.kind) else { return }
+        autoSkippedSegmentIDs.insert(segment.id)
+        handledSkipSegmentIDs.insert(segment.id)
+        let target = clampedTime(segment.endTime)
+        currentTime = target
+        engine?.seek(to: target)
+        updateActiveSkipSegment()
+    }
+
+    private func clampedTime(_ raw: TimeInterval) -> TimeInterval {
+        let upper = effectiveDuration
+        if upper > 0 {
+            return min(max(0, raw), upper)
+        }
+        return max(0, raw)
+    }
+
+    // MARK: - Subtitles & audio
+
+    public func adjustSubtitleDelay(by delta: Double) {
+        subtitleStyle.adjustDelay(by: delta)
+    }
+
+    public func resetSubtitleDelay() {
+        subtitleStyle.delaySeconds = 0
+    }
+
+    public func selectAudioTrack(_ track: PlayerTrack) {
+        selectedAudioTrackID = track.id
+        engine?.selectAudioTrack(track)
+    }
+
+    public func selectSubtitleTrack(_ track: PlayerTrack?) async {
+        guard let track else {
+            selectedSubtitleTrackID = nil
+            subtitleCues = []
+            subtitleErrorMessage = nil
+            engine?.selectSubtitleTrack(nil)
+            return
+        }
+        if track.isEmbedded {
+            selectedSubtitleTrackID = track.id
+            subtitleCues = []
+            subtitleErrorMessage = nil
+            engine?.selectSubtitleTrack(track)
+            return
+        }
+        guard let url = track.externalURL else {
+            selectedSubtitleTrackID = track.id
+            subtitleCues = []
+            engine?.selectSubtitleTrack(nil)
+            return
+        }
+        selectedSubtitleTrackID = track.id
+        subtitleErrorMessage = nil
+        engine?.selectSubtitleTrack(nil)
+        await loadExternalSubtitle(track: track, url: url)
+    }
+
+    public func updateEngineTracks(audio: [PlayerTrack], subtitle: [PlayerTrack]) {
+        embeddedAudioTracks = audio
+        embeddedSubtitleTracks = subtitle
+        if selectedAudioTrackID == nil {
+            selectedAudioTrackID = audio.first?.id
+        } else if let selected = selectedAudioTrackID,
+                  !audio.contains(where: { $0.id == selected }) {
+            selectedAudioTrackID = audio.first?.id
+        }
+        if let selected = selectedSubtitleTrackID,
+           !subtitleTracks.contains(where: { $0.id == selected }) {
+            selectedSubtitleTrackID = nil
+            subtitleCues = []
+        }
+    }
+
+    private func loadExternalSubtitle(track: PlayerTrack, url: URL) async {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+        for (key, value) in currentStream.stream.headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        do {
+            let (data, response) = try await subtitleSession.data(for: request)
+            if let http = response as? HTTPURLResponse,
+               !(200...299).contains(http.statusCode) {
+                guard selectedSubtitleTrackID == track.id else { return }
+                subtitleErrorMessage = "Subtitles failed with HTTP status \(http.statusCode)."
+                subtitleCues = []
+                return
+            }
+            let cues = SubtitleParser.parse(data: data)
+            guard selectedSubtitleTrackID == track.id, !isClosed else { return }
+            subtitleCues = cues
+            if cues.isEmpty {
+                subtitleErrorMessage = "No subtitle cues found in \(track.name)."
+            }
+        } catch {
+            guard selectedSubtitleTrackID == track.id else { return }
+            subtitleErrorMessage = error.localizedDescription
+            subtitleCues = []
+        }
+    }
+
+    // MARK: - Watch Progress
+
+    private func loadSavedResumePosition() {
+        guard let profileID else {
+            resumeTime = 0
+            lastCheckpointTime = 0
+            return
+        }
+        let target = watchTarget
+        if let saved = profileManager.watchProgress(for: profileID)
+            .first(where: { $0.target == target }),
+           !saved.isCompleted,
+           saved.positionSeconds > 0 {
+            resumeTime = saved.positionSeconds
+        } else {
+            resumeTime = 0
+        }
+        lastCheckpointTime = resumeTime
+    }
+
+    private func scheduleProgressSave(isCompleted: Bool? = nil) {
+        pendingProgressSaveTask = Task { [weak self] in
+            guard let self else { return }
+            _ = await self.persistWatchProgress(isCompleted: isCompleted)
+        }
+    }
+
+    @discardableResult
+    private func persistWatchProgress(isCompleted: Bool? = nil) async -> WatchProgress? {
+        guard let profileID else { return nil }
+        let position = max(0, currentTime)
+        let total = effectiveDuration
+        let completed = isCompleted
+            ?? (didReachEnd || (total > 0 && position >= total * 0.9))
+        let progress = WatchProgress(
+            profileID: profileID,
+            target: watchTarget,
+            positionSeconds: position,
+            durationSeconds: total,
+            isCompleted: completed,
+            updatedAt: Date()
+        )
+        try? await profileManager.upsertWatchProgress(progress)
+        lastCheckpointTime = position
+        return progress
+    }
+
+    private func triggerBackgroundScrobble(progress: WatchProgress) {
+        guard let syncCoordinator,
+              let profile = profileManager.profiles.first(where: { $0.id == progress.profileID }) else {
+            return
+        }
+        let traktCredentials = profile.traktCredentials
+        let simklCredentials = profile.simklCredentials
+        let traktClient = syncCoordinator.traktClient
+        let simklClient = syncCoordinator.simklClient
+        let title = self.title
+        let action: ScrobbleAction = progress.isCompleted ? .stop : .pause
+        let percent = progress.progressFraction * 100
+        let target = progress.target
+        pendingScrobbleTask = Task {
+            if let credentials = traktCredentials,
+               !credentials.accessToken.isEmpty,
+               let traktClient {
+                try? await traktClient.scrobble(
+                    action: action,
+                    target: target,
+                    progress: percent,
+                    accessToken: credentials.accessToken,
+                    title: title
+                )
+            }
+            if let credentials = simklCredentials,
+               !credentials.accessToken.isEmpty,
+               let simklClient {
+                try? await simklClient.scrobble(
+                    action: action,
+                    target: target,
+                    progress: percent,
+                    accessToken: credentials.accessToken,
+                    title: title
+                )
+            }
+        }
+    }
+
+    // MARK: - Stream preparation
+
+    private struct PreparedPlayback {
+        var url: URL
+        var headers: [String: String]
+        var torrent: PreparedTorrentStream?
+    }
+
+    private func preparePlayback(for ranked: RankedStream) async throws -> PreparedPlayback {
+        let stream = ranked.stream
+        if ranked.isLocalDownload {
+            if case .direct(let url) = stream.source, url.isFileURL {
+                if FileManager.default.fileExists(atPath: url.path) {
+                    return PreparedPlayback(url: url, headers: [:], torrent: nil)
+                }
+                if let local = downloadManager?.localPlaybackURL(
+                    titleID: title.id,
+                    episodeID: episode?.id
+                ) {
+                    return PreparedPlayback(url: local, headers: [:], torrent: nil)
+                }
+                return PreparedPlayback(url: url, headers: [:], torrent: nil)
+            }
+            if let local = downloadManager?.localPlaybackURL(
+                titleID: title.id,
+                episodeID: episode?.id
+            ) {
+                return PreparedPlayback(url: local, headers: [:], torrent: nil)
+            }
+        }
+
+        switch stream.source {
+        case .direct(let url):
+            if url.isFileURL {
+                return PreparedPlayback(url: url, headers: [:], torrent: nil)
+            }
+            return PreparedPlayback(url: url, headers: stream.headers, torrent: nil)
+        case .torrent:
+            let prepared = try await streamCacheManager.prepareStream(
+                stream: stream,
+                titleID: title.id,
+                episodeID: episode?.id
+            )
+            return PreparedPlayback(
+                url: prepared.streamURL,
+                headers: stream.headers,
+                torrent: prepared
+            )
+        }
+    }
+
+    private func installPreparedPlayback(_ prepared: PreparedPlayback, startAt: TimeInterval) {
+        activeTorrent = prepared.torrent
+        activeTorrentID = prepared.torrent?.torrentID
+        activeTorrentInfoHash = prepared.torrent?.infoHash
+        playbackURL = prepared.url
+        headers = prepared.headers
+        currentTime = startAt
+        resumeTime = startAt
+        errorMessage = nil
+        isBuffering = true
+        if let torrent = prepared.torrent {
+            startTorrentStatsPolling(torrentID: torrent.torrentID)
+        } else {
+            stopTorrentStatsPolling()
+            torrentStats = nil
+        }
+        engine?.load(url: prepared.url, headers: prepared.headers, startTime: startAt)
+    }
+
+    private func stopActiveTorrentSession() async {
+        guard let torrent = activeTorrent else { return }
+        activeTorrent = nil
+        activeTorrentID = nil
+        activeTorrentInfoHash = nil
+        await streamCacheManager.stopStreamingSession(
+            torrentID: torrent.torrentID,
+            infoHash: torrent.infoHash
+        )
+    }
+
+    // MARK: - Torrent stats polling
+
+    private func startTorrentStatsPolling(torrentID: Int) {
+        stopTorrentStatsPolling()
+        guard torrentEngine != nil else { return }
+        let interval = torrentPollInterval
+        torrentPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.refreshTorrentStats(torrentID: torrentID)
+                if Task.isCancelled { return }
+                let nanoseconds = UInt64(max(0.001, interval) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanoseconds)
+            }
+        }
+    }
+
+    private func stopTorrentStatsPolling() {
+        torrentPollTask?.cancel()
+        torrentPollTask = nil
+    }
+
+    /// Fetches the latest `TorrentStatus` for the active torrent Stream.
+    public func refreshTorrentStats() async {
+        guard let torrentID = activeTorrentID else { return }
+        await refreshTorrentStats(torrentID: torrentID)
+    }
+
+    private func refreshTorrentStats(torrentID: Int) async {
+        guard let torrentEngine, activeTorrentID == torrentID, !isClosed else { return }
+        do {
+            let status = try await torrentEngine.status(torrentID: torrentID)
+            guard activeTorrentID == torrentID, !isClosed else { return }
+            torrentStats = TorrentPlaybackStats(status: status)
+        } catch {
+            // Keep last known stats while the engine settles; close/switch
+            // clears them explicitly.
+        }
+    }
+
+    // MARK: - External subtitle discovery
+
+    private func stremioContentID() -> String {
+        if let imdbID = title.imdbID, !imdbID.isEmpty {
+            if title.kind == .movie || episode == nil {
+                return imdbID
+            }
+            if let episode {
+                return "\(imdbID):\(episode.seasonNumber):\(episode.episodeNumber)"
+            }
+        }
+        return episode?.id ?? title.id
+    }
+
+    private nonisolated static func fetchExternalSubtitleTracks(
+        client: StremioAddonClient,
+        addons: [Addon],
+        type: String,
+        id: String,
+        streamSubtitles: [StreamSubtitle]
+    ) async -> [PlayerTrack] {
+        let addonSubtitles = await client.fetchSubtitles(
+            from: addons,
+            type: type,
+            id: id
+        )
+        let combined = streamSubtitles + addonSubtitles
+        var seen = Set<String>()
+        var tracks: [PlayerTrack] = []
+        for subtitle in combined {
+            let key = "\(subtitle.url.absoluteString)|\(subtitle.language.lowercased())"
+            guard seen.insert(key).inserted else { continue }
+            let label = subtitle.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let name = label.isEmpty ? subtitle.language.uppercased() : label
+            tracks.append(
+                PlayerTrack(
+                    id: "external:\(subtitle.url.absoluteString):\(subtitle.language)",
+                    name: name,
+                    language: subtitle.language,
+                    isEmbedded: false,
+                    externalURL: subtitle.url
+                )
+            )
+        }
+        return tracks
+    }
+
+    // MARK: - Embedded chapters
+
+    private func embeddedSkipCandidateSegments() -> [SkipSegment] {
+        let targetID = episode?.id ?? title.id
+        return Self.skipSegments(from: chapters, targetID: targetID)
+    }
+
+    /// Maps embedded media chapters whose titles indicate intro, recap, or
+    /// outro/credits into Skip Segments.
+    public static func skipSegments(
+        from chapters: [PlayerChapter],
+        targetID: String
+    ) -> [SkipSegment] {
+        var result: [SkipSegment] = []
+        for chapter in chapters {
+            guard chapter.startTime >= 0, chapter.endTime > chapter.startTime else { continue }
+            let lower = chapter.title.lowercased()
+            let tokens = lower
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+            let kind: SkipSegmentKind?
+            if tokens.contains("recap") || tokens.contains("previously") {
+                kind = .recap
+            } else if tokens.contains("intro") || tokens.contains("opening") || tokens.contains("op") {
+                kind = .intro
+            } else if tokens.contains("outro") || tokens.contains("ending")
+                || tokens.contains("credits") || tokens.contains("ed") {
+                kind = .outro
+            } else {
+                kind = nil
+            }
+            guard let kind else { continue }
+            let segment = SkipSegment(
+                kind: kind,
+                startTime: chapter.startTime,
+                endTime: chapter.endTime,
+                source: "Embedded Chapters",
+                targetID: targetID
+            )
+            if segment.isValid {
+                result.append(segment)
+            }
+        }
+        return result
+    }
+}

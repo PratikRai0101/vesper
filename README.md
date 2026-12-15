@@ -145,7 +145,7 @@ Vesper is being built in verified milestones:
 - [x] Milestone 1: Rust `librqbit` engine, `XCFramework` build, XcodeGen scaffold, Domain & local persistence
 - [x] Milestone 2: TMDB spine, Stremio Addon protocol, `JavaScriptCore` Nuvio Plugin runtime, Trakt/Simkl & Skip Segments
 - [x] Milestone 3: Swift `TorrentEngine` bridge, Stream Cache, persistent Downloads, Background Keep-Alive & P2P guardrails
-- [ ] Milestone 4: `KSPlayer` HDR/DV video player, floating PiP, touch/keyboard controls, Subtitles & Skip UI
+- [x] Milestone 4: `KSPlayer` HDR/DV video player, floating PiP, touch/keyboard controls, Subtitles & Skip UI
 - [ ] Milestone 5: Cinematic iPad-native Nuvio interface
 - [ ] Milestone 6: SideStore unsigned `.ipa` pipeline & GitHub Actions CI
 

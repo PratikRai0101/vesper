@@ -16,6 +16,11 @@ settings:
     CODE_SIGN_IDENTITY: ""
     DEVELOPMENT_TEAM: ""
 
+packages:
+  KSPlayer:
+    url: https://github.com/kingslay/KSPlayer.git
+    exactVersion: 2.3.4
+
 targets:
   Vesper:
     type: application
@@ -28,6 +33,8 @@ targets:
     dependencies:
       - framework: Frameworks/VesperTorrent.xcframework
         embed: false
+      - package: KSPlayer
+        product: KSPlayer
     settings:
       base:
         PRODUCT_NAME: Vesper
