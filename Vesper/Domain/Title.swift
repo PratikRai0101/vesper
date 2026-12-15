@@ -30,6 +30,8 @@ public struct Title: Codable, Sendable, Identifiable, Hashable {
     public var runtimeMinutes: Int?
     public var rating: Double?
     public var numberOfSeasons: Int?
+    public var logoPath: String?
+    public var trailerYouTubeKey: String?
 
     /// Stable canonical identifier used across Watch Progress, Library, and
     /// external-id lookups (e.g. `tmdb:550`).
@@ -49,7 +51,9 @@ public struct Title: Codable, Sendable, Identifiable, Hashable {
         genres: [String] = [],
         runtimeMinutes: Int? = nil,
         rating: Double? = nil,
-        numberOfSeasons: Int? = nil
+        numberOfSeasons: Int? = nil,
+        logoPath: String? = nil,
+        trailerYouTubeKey: String? = nil
     ) {
         self.tmdbID = tmdbID
         self.externalIDs = externalIDs
@@ -63,5 +67,7 @@ public struct Title: Codable, Sendable, Identifiable, Hashable {
         self.runtimeMinutes = runtimeMinutes
         self.rating = rating
         self.numberOfSeasons = numberOfSeasons
+        self.logoPath = logoPath
+        self.trailerYouTubeKey = trailerYouTubeKey
     }
 }

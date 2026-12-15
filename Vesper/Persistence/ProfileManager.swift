@@ -255,6 +255,14 @@ public final class ProfileManager {
         guard let profileID = activeProfileID else {
             throw ProfileManagerError.noActiveProfile
         }
+        return try await addToLibrary(title, for: profileID)
+    }
+
+    /// Adds a Title to a specific Profile's Library, used by per-Profile sync
+    /// and background operations that target a non-active Profile.
+    @discardableResult
+    public func addToLibrary(_ title: Title, for profileID: UUID) async throws -> LibraryItem {
+        try await ensureBootstrapped()
         var result = LibraryItem(profileID: profileID, title: title)
         try await mutateProfileState(profileID: profileID) { state in
             if let index = state.library.firstIndex(where: { $0.title.id == title.id }) {
@@ -267,6 +275,27 @@ public final class ProfileManager {
             }
         }
         return result
+    }
+
+    /// Inserts or replaces a Library item for its owning Profile, preserving
+    /// the item's original `addedAt` when merging from a tracker.
+    public func upsertLibraryItem(_ item: LibraryItem) async throws {
+        try await ensureBootstrapped()
+        try await mutateProfileState(profileID: item.profileID) { state in
+            if let index = state.library.firstIndex(where: { $0.title.id == item.title.id }) {
+                var existing = state.library[index]
+                existing.title = item.title
+                if let lastOpenedAt = item.lastOpenedAt {
+                    existing.lastOpenedAt = lastOpenedAt
+                }
+                if let note = item.note {
+                    existing.note = note
+                }
+                state.library[index] = existing
+            } else {
+                state.library.append(item)
+            }
+        }
     }
 
     public func removeFromLibrary(titleID: String) async throws {

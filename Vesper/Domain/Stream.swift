@@ -46,6 +46,9 @@ public struct Stream: Codable, Sendable, Identifiable, Hashable {
     public var sizeBytes: Int64?
     public var headers: [String: String]
     public var subtitles: [StreamSubtitle]
+    public var hdrFormat: String?
+    public var codec: String?
+    public var audioFormat: String?
 
     public var isTorrent: Bool { source.isTorrent }
 
@@ -59,7 +62,10 @@ public struct Stream: Codable, Sendable, Identifiable, Hashable {
         seeders: Int? = nil,
         sizeBytes: Int64? = nil,
         headers: [String: String] = [:],
-        subtitles: [StreamSubtitle] = []
+        subtitles: [StreamSubtitle] = [],
+        hdrFormat: String? = nil,
+        codec: String? = nil,
+        audioFormat: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -71,5 +77,8 @@ public struct Stream: Codable, Sendable, Identifiable, Hashable {
         self.sizeBytes = sizeBytes
         self.headers = headers
         self.subtitles = subtitles
+        self.hdrFormat = hdrFormat
+        self.codec = codec
+        self.audioFormat = audioFormat
     }
 }
