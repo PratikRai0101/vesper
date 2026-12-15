@@ -142,7 +142,7 @@ IntroDB / AniSkip ─► SkipResolver┘                              │
 Vesper is being built in verified milestones:
 
 - [x] Domain model ([`CONTEXT.md`](CONTEXT.md)), Architecture Decision Records ([`docs/adr/`](docs/adr)), and blueprint ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md))
-- [ ] Milestone 1: Rust `librqbit` engine, `XCFramework` build, XcodeGen scaffold, Domain & local persistence
+- [x] Milestone 1: Rust `librqbit` engine, `XCFramework` build, XcodeGen scaffold, Domain & local persistence
 - [ ] Milestone 2: TMDB spine, Stremio Addon protocol, `JavaScriptCore` Nuvio Plugin runtime, Trakt/Simkl & Skip Segments
 - [ ] Milestone 3: Swift `TorrentEngine` bridge, Stream Cache, persistent Downloads, Background Keep-Alive & P2P guardrails
 - [ ] Milestone 4: `KSPlayer` HDR/DV video player, floating PiP, touch/keyboard controls, Subtitles & Skip UI

@@ -1,0 +1,4 @@
+module VesperTorrent {
+    header "vesper_torrent.h"
+    export *
+}
