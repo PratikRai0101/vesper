@@ -62,6 +62,10 @@ pub struct TorrentStatusDto {
     pub uploaded_bytes: u64,
     pub download_speed_bps: u64,
     pub upload_speed_bps: u64,
+    #[serde(default)]
+    pub live_peers: u64,
+    #[serde(default)]
+    pub seen_peers: u64,
     pub error: Option<String>,
     pub output_folder: String,
     pub files: Vec<TorrentFileDto>,
@@ -118,6 +122,8 @@ mod tests {
             uploaded_bytes: 2048,
             download_speed_bps: 512_000,
             upload_speed_bps: 1024,
+            live_peers: 3,
+            seen_peers: 12,
             error: None,
             output_folder: "/tmp/vesper".to_string(),
             files: vec![
@@ -138,9 +144,17 @@ mod tests {
 
         let json = serde_json::to_string(&status).unwrap();
         assert!(json.contains("\"downloadSpeedBps\":512000"));
+        assert!(json.contains("\"livePeers\":3"));
+        assert!(json.contains("\"seenPeers\":12"));
         assert!(json.contains("\"infoHash\""));
         let decoded: TorrentStatusDto = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, status);
+
+        // Older payloads without peer fields decode to zero.
+        let legacy = r#"{"id":1,"infoHash":"aa","state":"paused","paused":true,"finished":false,"progressBytes":0,"totalBytes":0,"uploadedBytes":0,"downloadSpeedBps":0,"uploadSpeedBps":0,"outputFolder":"/tmp","files":[]}"#;
+        let legacy_decoded: TorrentStatusDto = serde_json::from_str(legacy).unwrap();
+        assert_eq!(legacy_decoded.live_peers, 0);
+        assert_eq!(legacy_decoded.seen_peers, 0);
     }
 
     #[test]
@@ -158,6 +172,8 @@ mod tests {
                 uploaded_bytes: 0,
                 download_speed_bps: 0,
                 upload_speed_bps: 0,
+                live_peers: 0,
+                seen_peers: 0,
                 error: None,
                 output_folder: "/tmp".to_string(),
                 files: vec![],

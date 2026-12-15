@@ -1,0 +1,532 @@
+import Foundation
+import VesperTorrent
+
+// MARK: - DTOs
+
+/// One file inside a torrent as reported by the Rust engine.
+public struct TorrentFile: Codable, Sendable, Hashable, Identifiable {
+    public var index: Int
+    public var name: String
+    public var length: Int64
+    public var included: Bool
+
+    public var id: Int { index }
+
+    public init(index: Int, name: String, length: Int64, included: Bool = true) {
+        self.index = index
+        self.name = name
+        self.length = length
+        self.included = included
+    }
+}
+
+/// Snapshot of a managed torrent's state, stats, peers, and files.
+public struct TorrentStatus: Codable, Sendable, Hashable, Identifiable {
+    public var id: Int
+    public var infoHash: String
+    public var name: String?
+    /// One of `initializing`, `live`, `paused`, or `error`.
+    public var state: String
+    public var paused: Bool
+    public var finished: Bool
+    public var progressBytes: Int64
+    public var totalBytes: Int64
+    public var uploadedBytes: Int64
+    public var downloadSpeedBps: Int64
+    public var uploadSpeedBps: Int64
+    public var livePeers: Int
+    public var seenPeers: Int
+    public var error: String?
+    public var outputFolder: String
+    public var files: [TorrentFile]
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case infoHash
+        case name
+        case state
+        case paused
+        case finished
+        case progressBytes
+        case totalBytes
+        case uploadedBytes
+        case downloadSpeedBps
+        case uploadSpeedBps
+        case livePeers
+        case seenPeers
+        case error
+        case outputFolder
+        case files
+    }
+
+    public init(
+        id: Int,
+        infoHash: String,
+        name: String? = nil,
+        state: String,
+        paused: Bool,
+        finished: Bool,
+        progressBytes: Int64,
+        totalBytes: Int64,
+        uploadedBytes: Int64 = 0,
+        downloadSpeedBps: Int64 = 0,
+        uploadSpeedBps: Int64 = 0,
+        livePeers: Int = 0,
+        seenPeers: Int = 0,
+        error: String? = nil,
+        outputFolder: String = "",
+        files: [TorrentFile] = []
+    ) {
+        self.id = id
+        self.infoHash = infoHash
+        self.name = name
+        self.state = state
+        self.paused = paused
+        self.finished = finished
+        self.progressBytes = progressBytes
+        self.totalBytes = totalBytes
+        self.uploadedBytes = uploadedBytes
+        self.downloadSpeedBps = downloadSpeedBps
+        self.uploadSpeedBps = uploadSpeedBps
+        self.livePeers = livePeers
+        self.seenPeers = seenPeers
+        self.error = error
+        self.outputFolder = outputFolder
+        self.files = files
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(Int.self, forKey: .id)
+        infoHash = try container.decode(String.self, forKey: .infoHash)
+        name = try container.decodeIfPresent(String.self, forKey: .name)
+        state = try container.decodeIfPresent(String.self, forKey: .state) ?? "initializing"
+        paused = try container.decodeIfPresent(Bool.self, forKey: .paused) ?? false
+        finished = try container.decodeIfPresent(Bool.self, forKey: .finished) ?? false
+        progressBytes = try container.decodeIfPresent(Int64.self, forKey: .progressBytes) ?? 0
+        totalBytes = try container.decodeIfPresent(Int64.self, forKey: .totalBytes) ?? 0
+        uploadedBytes = try container.decodeIfPresent(Int64.self, forKey: .uploadedBytes) ?? 0
+        downloadSpeedBps = try container.decodeIfPresent(Int64.self, forKey: .downloadSpeedBps) ?? 0
+        uploadSpeedBps = try container.decodeIfPresent(Int64.self, forKey: .uploadSpeedBps) ?? 0
+        livePeers = try container.decodeIfPresent(Int.self, forKey: .livePeers) ?? 0
+        seenPeers = try container.decodeIfPresent(Int.self, forKey: .seenPeers) ?? 0
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        outputFolder = try container.decodeIfPresent(String.self, forKey: .outputFolder) ?? ""
+        files = try container.decodeIfPresent([TorrentFile].self, forKey: .files) ?? []
+    }
+}
+
+private struct TorrentListResponse: Decodable {
+    var torrents: [TorrentStatus]
+}
+
+/// Configuration sent to `vesper_engine_start` as camelCase JSON.
+public struct TorrentEngineConfig: Codable, Sendable, Equatable {
+    public var downloadDir: String?
+    public var bindPort: UInt16
+    public var listenPort: UInt16
+    public var disableDht: Bool
+    public var disableTrackers: Bool
+    public var ipv4Only: Bool
+    public var peerLimit: Int?
+    public var concurrentInitLimit: Int?
+
+    public static let `default` = TorrentEngineConfig()
+
+    public init(
+        downloadDir: String? = nil,
+        bindPort: UInt16 = 0,
+        listenPort: UInt16 = 0,
+        disableDht: Bool = false,
+        disableTrackers: Bool = false,
+        ipv4Only: Bool = false,
+        peerLimit: Int? = nil,
+        concurrentInitLimit: Int? = 4
+    ) {
+        self.downloadDir = downloadDir
+        self.bindPort = bindPort
+        self.listenPort = listenPort
+        self.disableDht = disableDht
+        self.disableTrackers = disableTrackers
+        self.ipv4Only = ipv4Only
+        self.peerLimit = peerLimit
+        self.concurrentInitLimit = concurrentInitLimit
+    }
+}
+
+public enum TorrentEngineError: Error, LocalizedError, Equatable, Sendable {
+    case invalidConfiguration(String)
+    case engineUnavailable
+    case startFailed(String)
+    case operationFailed(String)
+    case invalidResponse(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidConfiguration(let message):
+            return "Invalid torrent engine configuration: \(message)"
+        case .engineUnavailable:
+            return "The torrent engine is not running."
+        case .startFailed(let message):
+            return "Failed to start the torrent engine: \(message)"
+        case .operationFailed(let message):
+            return "Torrent engine operation failed: \(message)"
+        case .invalidResponse(let message):
+            return "Invalid torrent engine response: \(message)"
+        }
+    }
+}
+
+// MARK: - Protocol
+
+/// Thin control surface over the embedded `librqbit` FFI.
+public protocol TorrentEngineProtocol: Sendable {
+    func start() async throws -> UInt16
+    func httpPort() async throws -> UInt16
+    func addMagnet(
+        _ magnetURI: String,
+        outputDirectory: String?,
+        paused: Bool
+    ) async throws -> TorrentStatus
+    func addTorrentBytes(
+        _ data: Data,
+        outputDirectory: String?,
+        paused: Bool
+    ) async throws -> TorrentStatus
+    func streamURL(torrentID: Int, fileIndex: Int) async throws -> URL
+    func status(torrentID: Int) async throws -> TorrentStatus
+    func list() async throws -> [TorrentStatus]
+    func pause(torrentID: Int) async throws
+    func resume(torrentID: Int) async throws
+    func remove(torrentID: Int, deleteFiles: Bool) async throws
+    func stop() async
+}
+
+// MARK: - Video file selection
+
+public enum TorrentFileSelector {
+    public static let videoExtensions: Set<String> = [
+        "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts"
+    ]
+
+    public static func isVideoFile(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return videoExtensions.contains(ext)
+    }
+
+    public static func isSampleOrTrailer(_ name: String) -> Bool {
+        let fileName = (name as NSString).lastPathComponent.lowercased()
+        let tokens = fileName
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        return tokens.contains { $0 == "sample" || $0 == "trailer" }
+    }
+
+    /// Selects the primary video file:
+    /// 1. a valid `preferredIndex` that points at a video file,
+    /// 2. a video file whose name matches `preferredFileName`,
+    /// 3. otherwise the largest video file, ignoring sample/trailer files
+    ///    unless they are the only video candidates.
+    public static func selectPrimaryVideoFile(
+        from files: [TorrentFile],
+        preferredIndex: Int? = nil,
+        preferredFileName: String? = nil
+    ) -> Int? {
+        if let preferredIndex,
+           let file = files.first(where: { $0.index == preferredIndex }),
+           isVideoFile(file.name) {
+            return file.index
+        }
+
+        let videoFiles = files.filter { isVideoFile($0.name) }
+        guard !videoFiles.isEmpty else { return nil }
+
+        if let preferredFileName {
+            let trimmed = preferredFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let targetFull = trimmed.lowercased()
+                let targetName = (trimmed as NSString).lastPathComponent.lowercased()
+                if let match = videoFiles.first(where: { file in
+                    let full = file.name.lowercased()
+                    let name = (file.name as NSString).lastPathComponent.lowercased()
+                    return full == targetFull || name == targetName
+                }) {
+                    return match.index
+                }
+            }
+        }
+
+        let includedVideos = videoFiles.filter(\.included)
+        let pool = includedVideos.isEmpty ? videoFiles : includedVideos
+        let nonSpecial = pool.filter { !isSampleOrTrailer($0.name) }
+        let candidates = nonSpecial.isEmpty ? pool : nonSpecial
+        return candidates.max { lhs, rhs in
+            if lhs.length != rhs.length {
+                return lhs.length < rhs.length
+            }
+            // Lower index wins ties.
+            return lhs.index > rhs.index
+        }?.index
+    }
+}
+
+// MARK: - Concrete FFI engine
+
+private final class EngineHandleBox: @unchecked Sendable {
+    var handle: OpaquePointer?
+
+    init(handle: OpaquePointer) {
+        self.handle = handle
+    }
+
+    func stop() {
+        guard let handle else { return }
+        self.handle = nil
+        vesper_engine_stop(handle)
+    }
+
+    deinit {
+        stop()
+    }
+}
+
+/// Actor wrapping the C-FFI torrent engine. The engine is started lazily on
+/// the first P2P operation and torn down on `stop()` or deallocation.
+public actor TorrentEngine: TorrentEngineProtocol {
+    public let config: TorrentEngineConfig
+    private var handleBox: EngineHandleBox?
+
+    public init(config: TorrentEngineConfig = .default) {
+        self.config = config
+    }
+
+    deinit {
+        handleBox?.stop()
+    }
+
+    // MARK: - Lifecycle
+
+    public func start() async throws -> UInt16 {
+        let handle = try startIfNeeded()
+        return vesper_engine_http_port(handle)
+    }
+
+    public func httpPort() async throws -> UInt16 {
+        let handle = try startIfNeeded()
+        return vesper_engine_http_port(handle)
+    }
+
+    public func stop() async {
+        handleBox?.stop()
+        handleBox = nil
+    }
+
+    @discardableResult
+    private func startIfNeeded() throws -> OpaquePointer {
+        if let handle = handleBox?.handle {
+            return handle
+        }
+
+        let encodedConfig: Data
+        do {
+            encodedConfig = try JSONEncoder().encode(config)
+        } catch {
+            throw TorrentEngineError.invalidConfiguration(error.localizedDescription)
+        }
+        let configJSON = String(decoding: encodedConfig, as: UTF8.self)
+
+        var errorPointer: UnsafeMutablePointer<CChar>?
+        let handle = configJSON.withCString { configPointer in
+            vesper_engine_start(configPointer, &errorPointer)
+        }
+        if let errorPointer {
+            let message = String(cString: errorPointer)
+            vesper_string_free(errorPointer)
+            throw TorrentEngineError.startFailed(message)
+        }
+        guard let handle else {
+            throw TorrentEngineError.startFailed("The engine returned a null handle.")
+        }
+        handleBox = EngineHandleBox(handle: handle)
+        return handle
+    }
+
+    // MARK: - Torrent operations
+
+    public func addMagnet(
+        _ magnetURI: String,
+        outputDirectory: String?,
+        paused: Bool
+    ) async throws -> TorrentStatus {
+        let handle = try startIfNeeded()
+        var errorPointer: UnsafeMutablePointer<CChar>?
+        let resultPointer = magnetURI.withCString { magnetPointer -> UnsafeMutablePointer<CChar>? in
+            if let outputDirectory {
+                return outputDirectory.withCString { directoryPointer in
+                    vesper_engine_add_magnet(
+                        handle,
+                        magnetPointer,
+                        directoryPointer,
+                        paused,
+                        &errorPointer
+                    )
+                }
+            }
+            return vesper_engine_add_magnet(handle, magnetPointer, nil, paused, &errorPointer)
+        }
+        return try decodeStatus(resultPointer, errorPointer: &errorPointer, operation: "addMagnet")
+    }
+
+    public func addTorrentBytes(
+        _ data: Data,
+        outputDirectory: String?,
+        paused: Bool
+    ) async throws -> TorrentStatus {
+        let handle = try startIfNeeded()
+        var errorPointer: UnsafeMutablePointer<CChar>?
+        let resultPointer: UnsafeMutablePointer<CChar>? = data.withUnsafeBytes { rawBuffer in
+            let baseAddress = rawBuffer.bindMemory(to: UInt8.self).baseAddress
+            if let outputDirectory {
+                return outputDirectory.withCString { directoryPointer in
+                    vesper_engine_add_torrent_bytes(
+                        handle,
+                        baseAddress,
+                        data.count,
+                        directoryPointer,
+                        paused,
+                        &errorPointer
+                    )
+                }
+            }
+            return vesper_engine_add_torrent_bytes(
+                handle,
+                baseAddress,
+                data.count,
+                nil,
+                paused,
+                &errorPointer
+            )
+        }
+        return try decodeStatus(resultPointer, errorPointer: &errorPointer, operation: "addTorrentBytes")
+    }
+
+    public func streamURL(torrentID: Int, fileIndex: Int) async throws -> URL {
+        let handle = try startIfNeeded()
+        var errorPointer: UnsafeMutablePointer<CChar>?
+        let resultPointer = vesper_engine_stream_url(handle, torrentID, fileIndex, &errorPointer)
+        let string = try decodeString(resultPointer, errorPointer: &errorPointer, operation: "streamURL")
+        guard let url = URL(string: string) else {
+            throw TorrentEngineError.invalidResponse("streamURL: \(string)")
+        }
+        return url
+    }
+
+    public func status(torrentID: Int) async throws -> TorrentStatus {
+        let handle = try startIfNeeded()
+        var errorPointer: UnsafeMutablePointer<CChar>?
+        let resultPointer = vesper_engine_status(handle, torrentID, &errorPointer)
+        return try decodeStatus(resultPointer, errorPointer: &errorPointer, operation: "status")
+    }
+
+    public func list() async throws -> [TorrentStatus] {
+        let handle = try startIfNeeded()
+        var errorPointer: UnsafeMutablePointer<CChar>?
+        let resultPointer = vesper_engine_list(handle, &errorPointer)
+        let json = try decodeString(resultPointer, errorPointer: &errorPointer, operation: "list")
+        do {
+            let response = try JSONDecoder().decode(TorrentListResponse.self, from: Data(json.utf8))
+            return response.torrents
+        } catch {
+            throw TorrentEngineError.invalidResponse("list: \(error.localizedDescription)")
+        }
+    }
+
+    public func pause(torrentID: Int) async throws {
+        let handle = try startIfNeeded()
+        var errorPointer: UnsafeMutablePointer<CChar>?
+        let success = vesper_engine_pause(handle, torrentID, &errorPointer)
+        try checkBoolResult(success, errorPointer: &errorPointer, operation: "pause")
+    }
+
+    public func resume(torrentID: Int) async throws {
+        let handle = try startIfNeeded()
+        var errorPointer: UnsafeMutablePointer<CChar>?
+        let success = vesper_engine_resume(handle, torrentID, &errorPointer)
+        try checkBoolResult(success, errorPointer: &errorPointer, operation: "resume")
+    }
+
+    public func remove(torrentID: Int, deleteFiles: Bool) async throws {
+        let handle = try startIfNeeded()
+        var errorPointer: UnsafeMutablePointer<CChar>?
+        let success = vesper_engine_remove(handle, torrentID, deleteFiles, &errorPointer)
+        try checkBoolResult(success, errorPointer: &errorPointer, operation: "remove")
+    }
+
+    // MARK: - Video file selection
+
+    public nonisolated func selectPrimaryVideoFile(
+        from files: [TorrentFile],
+        preferredIndex: Int? = nil,
+        preferredFileName: String? = nil
+    ) -> Int? {
+        TorrentFileSelector.selectPrimaryVideoFile(
+            from: files,
+            preferredIndex: preferredIndex,
+            preferredFileName: preferredFileName
+        )
+    }
+
+    // MARK: - FFI decoding helpers
+
+    private func takeString(_ pointer: UnsafeMutablePointer<CChar>) -> String {
+        let value = String(cString: pointer)
+        vesper_string_free(pointer)
+        return value
+    }
+
+    private func decodeString(
+        _ resultPointer: UnsafeMutablePointer<CChar>?,
+        errorPointer: inout UnsafeMutablePointer<CChar>?,
+        operation: String
+    ) throws -> String {
+        if let pointer = errorPointer {
+            let message = String(cString: pointer)
+            vesper_string_free(pointer)
+            errorPointer = nil
+            throw TorrentEngineError.operationFailed("\(operation): \(message)")
+        }
+        guard let resultPointer else {
+            throw TorrentEngineError.operationFailed("\(operation): empty response")
+        }
+        return takeString(resultPointer)
+    }
+
+    private func decodeStatus(
+        _ resultPointer: UnsafeMutablePointer<CChar>?,
+        errorPointer: inout UnsafeMutablePointer<CChar>?,
+        operation: String
+    ) throws -> TorrentStatus {
+        let json = try decodeString(resultPointer, errorPointer: &errorPointer, operation: operation)
+        do {
+            return try JSONDecoder().decode(TorrentStatus.self, from: Data(json.utf8))
+        } catch {
+            throw TorrentEngineError.invalidResponse("\(operation): \(error.localizedDescription)")
+        }
+    }
+
+    private func checkBoolResult(
+        _ success: Bool,
+        errorPointer: inout UnsafeMutablePointer<CChar>?,
+        operation: String
+    ) throws {
+        if let pointer = errorPointer {
+            let message = String(cString: pointer)
+            vesper_string_free(pointer)
+            errorPointer = nil
+            throw TorrentEngineError.operationFailed("\(operation): \(message)")
+        }
+        guard success else {
+            throw TorrentEngineError.operationFailed("\(operation): operation returned false")
+        }
+    }
+}

@@ -253,6 +253,14 @@ fn status_from_handle(id: usize, handle: &Arc<ManagedTorrent>) -> TorrentStatusD
             )
         })
         .unwrap_or((0, 0));
+    let (live_peers, seen_peers) = stats
+        .live
+        .as_ref()
+        .map(|live| {
+            let peer_stats = &live.snapshot.peer_stats;
+            (peer_stats.live as u64, peer_stats.seen as u64)
+        })
+        .unwrap_or((0, 0));
 
     TorrentStatusDto {
         id,
@@ -266,6 +274,8 @@ fn status_from_handle(id: usize, handle: &Arc<ManagedTorrent>) -> TorrentStatusD
         uploaded_bytes: stats.uploaded_bytes,
         download_speed_bps,
         upload_speed_bps,
+        live_peers,
+        seen_peers,
         error: stats.error.or_else(|| {
             handle.with_state(|s| match s {
                 librqbit::ManagedTorrentState::Error(err) => Some(format!("{err:?}")),

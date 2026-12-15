@@ -1,0 +1,155 @@
+import AVFoundation
+import Foundation
+import Observation
+
+/// Abstraction over the silent audio playback used to keep the process alive
+/// while P2P Downloads are active in the background (ADR-0005).
+@MainActor
+public protocol SilentAudioDriver: AnyObject {
+    var isRunning: Bool { get }
+    func start() throws
+    func stop()
+}
+
+public enum SilentAudioDriverError: Error, LocalizedError, Equatable, Sendable {
+    case audioFormatUnavailable
+
+    public var errorDescription: String? {
+        switch self {
+        case .audioFormatUnavailable:
+            return "Could not create a silent PCM audio format."
+        }
+    }
+}
+
+/// Production driver that loops a zeroed PCM buffer through `AVAudioEngine`
+/// with a `.playback` + `.mixWithOthers` session so background Downloads keep
+/// their network sockets alive without interrupting other audio.
+@MainActor
+public final class AVAudioSilentDriver: SilentAudioDriver {
+    private var engine: AVAudioEngine?
+    private var player: AVAudioPlayerNode?
+
+    public private(set) var isRunning = false
+
+    public init() {}
+
+    public func start() throws {
+        guard !isRunning else { return }
+
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try session.setActive(true)
+
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100) else {
+            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+            throw SilentAudioDriverError.audioFormatUnavailable
+        }
+        buffer.frameLength = 44_100
+        if let channel = buffer.floatChannelData?[0] {
+            for index in 0..<Int(buffer.frameLength) {
+                channel[index] = 0
+            }
+        }
+
+        let audioEngine = AVAudioEngine()
+        let playerNode = AVAudioPlayerNode()
+        audioEngine.attach(playerNode)
+        audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: format)
+        audioEngine.mainMixerNode.outputVolume = 0
+        playerNode.scheduleBuffer(buffer, at: nil, options: [.loops], completionHandler: nil)
+        audioEngine.prepare()
+        try audioEngine.start()
+        playerNode.play()
+
+        self.engine = audioEngine
+        self.player = playerNode
+        self.isRunning = true
+    }
+
+    public func stop() {
+        guard isRunning else { return }
+        player?.stop()
+        engine?.stop()
+        engine = nil
+        player = nil
+        isRunning = false
+        try? AVAudioSession.sharedInstance().setActive(
+            false,
+            options: [.notifyOthersOnDeactivation]
+        )
+    }
+}
+
+/// Coordinates the opt-out silent audio keep-alive. Activates only when the
+/// Download queue has active transfers, the feature is enabled, and video
+/// playback has not suspended it.
+@MainActor
+@Observable
+public final class BackgroundDownloadKeepAlive {
+    @ObservationIgnored private let driver: SilentAudioDriver
+
+    public var hasActiveDownloads: Bool = false {
+        didSet {
+            guard hasActiveDownloads != oldValue else { return }
+            reconcile()
+        }
+    }
+
+    public var isEnabled: Bool {
+        didSet {
+            guard isEnabled != oldValue else { return }
+            reconcile()
+        }
+    }
+
+    public private(set) var isSuspendedForVideoPlayback: Bool = false
+    public private(set) var isActive: Bool = false
+    public private(set) var lastErrorMessage: String?
+
+    public init(
+        driver: SilentAudioDriver? = nil,
+        isEnabled: Bool = true
+    ) {
+        self.driver = driver ?? AVAudioSilentDriver()
+        self.isEnabled = isEnabled
+    }
+
+    public var shouldBeActive: Bool {
+        hasActiveDownloads && isEnabled && !isSuspendedForVideoPlayback
+    }
+
+    /// Temporarily yields the audio session to video/PiP playback.
+    public func suspendForVideoPlayback() {
+        guard !isSuspendedForVideoPlayback else { return }
+        isSuspendedForVideoPlayback = true
+        reconcile()
+    }
+
+    /// Re-claims the keep-alive after video/PiP playback finishes, if the queue
+    /// still has active Downloads and keep-alive is enabled.
+    public func resumeAfterVideoPlayback() {
+        guard isSuspendedForVideoPlayback else { return }
+        isSuspendedForVideoPlayback = false
+        reconcile()
+    }
+
+    private func reconcile() {
+        if shouldBeActive {
+            guard !isActive else { return }
+            do {
+                try driver.start()
+                isActive = true
+                lastErrorMessage = nil
+            } catch {
+                isActive = false
+                lastErrorMessage = error.localizedDescription
+            }
+        } else {
+            guard isActive || driver.isRunning else { return }
+            driver.stop()
+            isActive = false
+        }
+    }
+}
