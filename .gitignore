@@ -1,0 +1,12 @@
+.DS_Store
+DerivedData/
+build/
+.build/
+*.ipa
+*.xcarchive
+*.dSYM
+xcuserdata/
+*.xcuserdatad/
+rust/vesper-torrent/target/
+Frameworks/VesperTorrent.xcframework/
+Vesper.xcodeproj/
