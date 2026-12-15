@@ -266,6 +266,16 @@ public final class StreamCacheManager {
 
     // MARK: - Maintenance
 
+    /// Removes a single Stream Cache entry and its cached bytes without
+    /// touching persistent Downloads.
+    public func removeEntry(id: String) async {
+        if !profileManager.isBootstrapped {
+            try? await profileManager.bootstrap()
+        }
+        guard let entry = profileManager.streamCache.first(where: { $0.id == id }) else { return }
+        await evict(entry)
+    }
+
     public func clearAllCache() async {
         if !profileManager.isBootstrapped {
             try? await profileManager.bootstrap()

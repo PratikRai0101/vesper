@@ -1,0 +1,561 @@
+import SwiftUI
+
+enum StreamPickerPurpose: String, Hashable, Sendable {
+    case play
+    case download
+}
+
+struct StreamPickerContext: Identifiable, Hashable {
+    let id = UUID()
+    let title: Title
+    let episode: Episode?
+    let nextEpisode: Episode?
+    let purpose: StreamPickerPurpose
+    var initialMessage: String? = nil
+}
+
+struct PendingPlayback {
+    let title: Title
+    let episode: Episode?
+    let nextEpisode: Episode?
+    let stream: RankedStream
+    let availableStreams: [RankedStream]
+}
+
+private enum DownloadRowState: Equatable {
+    case downloading
+    case downloaded
+}
+
+/// Live Stream Picker: consumes `StreamAggregator.streams(...)` batches while
+/// sources respond, ranks them through `StreamRanker`, and supports both
+/// Tap to Play and explicit Download actions.
+struct StreamPickerSheet: View {
+    @Environment(AppContainer.self) private var container
+    @Environment(AppRouter.self) private var router
+    @Environment(\.dismiss) private var dismiss
+
+    let context: StreamPickerContext
+    let onPlay: (RankedStream, [RankedStream]) -> Void
+
+    @State private var receivedStreams: [Stream] = []
+    @State private var rankedStreams: [RankedStream] = []
+    @State private var selectedFilter: StreamPickerFilter = .all
+    @State private var isFinished = false
+    @State private var hasStarted = false
+    @State private var downloadStates: [String: DownloadRowState] = [:]
+    @State private var downloadError: String?
+    @State private var feedbackMessage: String?
+
+    private var filteredStreams: [RankedStream] {
+        selectedFilter.apply(to: rankedStreams)
+    }
+
+    private var playableCount: Int {
+        rankedStreams.filter { $0.isAllowed }.count
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    header
+                    if let message = context.initialMessage, !message.isEmpty {
+                        VesperMessageBanner(tone: .warning, message: message)
+                    }
+                    if let downloadError {
+                        VesperMessageBanner(tone: .error, message: downloadError)
+                    }
+                    if let feedbackMessage {
+                        VesperMessageBanner(tone: .success, message: feedbackMessage)
+                    }
+                    filterChips
+
+                    if filteredStreams.isEmpty {
+                        if isFinished {
+                            emptyState
+                        } else {
+                            loadingState
+                        }
+                    } else {
+                        LazyVStack(spacing: 12) {
+                            ForEach(filteredStreams, id: \.stream.id) { ranked in
+                                streamRow(ranked)
+                            }
+                        }
+                        if !isFinished {
+                            loadingFooter
+                        } else {
+                            Text("\(playableCount) of \(rankedStreams.count) Streams playable")
+                                .font(VesperFont.caption)
+                                .foregroundStyle(VesperTheme.textTertiary)
+                                .padding(.top, 2)
+                        }
+                    }
+                }
+                .padding(20)
+            }
+            .scrollIndicators(.hidden)
+            .background(VesperTheme.canvas.ignoresSafeArea())
+            .navigationTitle(context.purpose == .download ? "Download Stream" : "Choose a Stream")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Close") { dismiss() }
+                        .foregroundStyle(VesperTheme.textSecondary)
+                }
+            }
+            .task {
+                await consumeStreams()
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    // MARK: - Header
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(context.title.name)
+                    .font(VesperFont.title)
+                    .foregroundStyle(VesperTheme.textPrimary)
+                    .lineLimit(2)
+                if let episode = context.episode {
+                    Text("S\(episode.seasonNumber) · E\(episode.episodeNumber) · \(episode.name)")
+                        .font(VesperFont.callout)
+                        .foregroundStyle(VesperTheme.textSecondary)
+                        .lineLimit(2)
+                }
+                Text(
+                    context.purpose == .download
+                        ? "Choose a Stream to save for offline playback."
+                        : "Streams appear live as each Addon and Plugin responds."
+                )
+                .font(VesperFont.caption)
+                .foregroundStyle(VesperTheme.textTertiary)
+            }
+            Spacer(minLength: 8)
+            if !isFinished {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(VesperTheme.accent)
+                    Text("Live")
+                        .font(VesperFont.micro)
+                        .foregroundStyle(VesperTheme.accent)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(VesperTheme.accent.opacity(0.12), in: Capsule())
+            } else {
+                VesperBadge(
+                    text: rankedStreams.isEmpty ? "Done" : "\(rankedStreams.count) found",
+                    tint: VesperTheme.textSecondary
+                )
+            }
+        }
+    }
+
+    private var filterChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(StreamPickerFilter.allCases) { filter in
+                    VesperFilterChip(
+                        title: filter.title,
+                        count: filter.apply(to: rankedStreams).count,
+                        isSelected: selectedFilter == filter
+                    ) {
+                        selectedFilter = filter
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private var loadingState: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+                .tint(VesperTheme.accent)
+            Text("Searching Addons, Plugins, and Downloads…")
+                .font(VesperFont.callout)
+                .foregroundStyle(VesperTheme.textSecondary)
+            if !receivedStreams.isEmpty {
+                Text("Received \(receivedStreams.count) Streams so far")
+                    .font(VesperFont.caption)
+                    .foregroundStyle(VesperTheme.textTertiary)
+            }
+            if selectedFilter != .all {
+                Button("Show All Streams") {
+                    selectedFilter = .all
+                }
+                .buttonStyle(VesperSecondaryButtonStyle())
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 36)
+    }
+
+    private var loadingFooter: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(VesperTheme.textSecondary)
+            Text("Waiting for remaining sources…")
+                .font(VesperFont.caption)
+                .foregroundStyle(VesperTheme.textTertiary)
+        }
+        .padding(.top, 4)
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if rankedStreams.isEmpty {
+            VesperEmptyState(
+                systemImage: "antenna.radiowaves.left.and.right.slash",
+                title: "No Streams found",
+                message: "None of your enabled Addons, Plugins, or Downloads returned a Stream for this \(context.episode == nil ? "Title" : "Episode"). Install an Addon or Plugin Repository in Sources.",
+                actionTitle: "Open Sources",
+                action: {
+                    dismiss()
+                    router.open(.sources)
+                }
+            )
+        } else {
+            VesperEmptyState(
+                systemImage: "line.3.horizontal.decrease.circle",
+                title: "No Streams match \(selectedFilter.title)",
+                message: "\(rankedStreams.count) Streams were found overall. Switch the filter to All to see them.",
+                actionTitle: "Show All",
+                action: { selectedFilter = .all }
+            )
+        }
+    }
+
+    // MARK: - Stream row
+
+    private func streamRow(_ ranked: RankedStream) -> some View {
+        let stream = ranked.stream
+        let blockedReason = ranked.guardDecision.blockReason
+        let isLocal = ranked.isLocalDownload || StreamRanker.isLocalDownload(stream)
+        let quality = displayQuality(stream)
+        let hdr = stream.hdrFormat ?? StreamMetadataParser.parseHDRFormat(
+            [stream.quality, stream.title].compactMap { $0 }.joined(separator: " ")
+        )
+        let codec = stream.codec ?? StreamMetadataParser.parseCodec(
+            [stream.quality, stream.title].compactMap { $0 }.joined(separator: " ")
+        )
+        let audio = stream.audioFormat ?? StreamMetadataParser.parseAudioFormat(
+            [stream.quality, stream.title].compactMap { $0 }.joined(separator: " ")
+        )
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                handlePrimaryTap(ranked)
+            } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        if let quality {
+                            VesperBadge(
+                                text: quality,
+                                tint: blockedReason == nil ? VesperTheme.accent : VesperTheme.textSecondary
+                            )
+                        }
+                        if let hdr, !hdr.isEmpty {
+                            VesperBadge(text: hdr, tint: VesperTheme.info)
+                        }
+                        if let codec, !codec.isEmpty {
+                            VesperBadge(text: codec)
+                        }
+                        if let audio, !audio.isEmpty {
+                            VesperBadge(text: audio)
+                        }
+                        Spacer(minLength: 4)
+                        VesperBadge(
+                            text: sourceLabel(for: stream),
+                            systemImage: sourceIcon(for: stream),
+                            tint: sourceTint(for: stream)
+                        )
+                    }
+
+                    Text(streamDisplayTitle(stream))
+                        .font(VesperFont.callout)
+                        .foregroundStyle(
+                            blockedReason == nil
+                                ? VesperTheme.textPrimary
+                                : VesperTheme.textSecondary
+                        )
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 14) {
+                        if stream.isTorrent, let seeders = stream.seeders {
+                            metaItem(icon: "person.2.fill", text: "\(seeders) seeders")
+                        }
+                        if let size = stream.sizeBytes, size > 0 {
+                            metaItem(icon: "internaldrive", text: VesperFormat.bytes(size))
+                        }
+                        if isLocal {
+                            metaItem(icon: "checkmark.circle.fill", text: "On this iPad")
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(blockedReason != nil)
+            .opacity(blockedReason == nil ? 1 : 0.72)
+
+            if let blockedReason {
+                HStack(spacing: 7) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 11, weight: .bold))
+                    Text(blockReasonText(blockedReason))
+                        .font(VesperFont.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(VesperTheme.warning)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(VesperTheme.warning.opacity(0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(VesperTheme.warning.opacity(0.28), lineWidth: 1)
+                )
+            } else {
+                HStack(spacing: 10) {
+                    Button {
+                        play(ranked)
+                    } label: {
+                        Label("Play", systemImage: "play.fill")
+                    }
+                    .buttonStyle(
+                        VesperSecondaryButtonStyle(
+                            tint: context.purpose == .play ? VesperTheme.accent : VesperTheme.textPrimary
+                        )
+                    )
+
+                    if isLocal {
+                        Label("Downloaded", systemImage: "checkmark.circle.fill")
+                            .font(VesperFont.callout)
+                            .foregroundStyle(VesperTheme.success)
+                    } else if let state = downloadStates[stream.id] {
+                        switch state {
+                        case .downloading:
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small).tint(VesperTheme.textSecondary)
+                                Text("Adding…")
+                                    .font(VesperFont.caption)
+                                    .foregroundStyle(VesperTheme.textSecondary)
+                            }
+                        case .downloaded:
+                            Label("In Downloads", systemImage: "checkmark.circle.fill")
+                                .font(VesperFont.callout)
+                                .foregroundStyle(VesperTheme.success)
+                        }
+                    } else {
+                        Button {
+                            download(ranked)
+                        } label: {
+                            Label("Download", systemImage: "arrow.down.circle")
+                        }
+                        .buttonStyle(
+                            VesperSecondaryButtonStyle(
+                                tint: context.purpose == .download ? VesperTheme.accent : VesperTheme.textPrimary
+                            )
+                        )
+                    }
+
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
+                .fill(VesperTheme.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
+                .strokeBorder(VesperTheme.border, lineWidth: 1)
+        )
+    }
+
+    private func metaItem(icon: String, text: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+            Text(text)
+                .font(VesperFont.caption.monospacedDigit())
+        }
+        .foregroundStyle(VesperTheme.textSecondary)
+    }
+
+    // MARK: - Stream labels
+
+    private func displayQuality(_ stream: Stream) -> String? {
+        let raw = stream.quality
+            ?? StreamMetadataParser.parseQuality(
+                [stream.title].compactMap { $0 }.joined(separator: " ")
+            )
+        guard let raw, !raw.isEmpty else { return nil }
+        let lowered = raw.lowercased()
+        if lowered.contains("2160") || lowered.contains("4k") || lowered.contains("uhd") {
+            return "4K"
+        }
+        return raw
+    }
+
+    private func streamDisplayTitle(_ stream: Stream) -> String {
+        if let title = stream.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
+        if stream.isTorrent {
+            let hash = stream.sourceInfoHashHint
+            return hash.isEmpty ? "P2P Stream" : "P2P Stream · \(hash.prefix(12))"
+        }
+        if case .direct(let url) = stream.source {
+            return url.lastPathComponent.isEmpty ? url.absoluteString : url.lastPathComponent
+        }
+        return "Stream"
+    }
+
+    private func sourceLabel(for stream: Stream) -> String {
+        if stream.id.hasPrefix("download:")
+            || stream.providerID?.hasPrefix("download:") == true
+            || StreamRanker.isLocalDownload(stream) {
+            return "Download"
+        }
+        if let providerID = stream.providerID {
+            if let addon = container.profileManager.addons.first(where: { $0.id == providerID }) {
+                return addon.name
+            }
+            if let plugin = container.profileManager.plugins.first(where: { $0.id == providerID }) {
+                return plugin.name
+            }
+        }
+        switch stream.providerKind {
+        case .plugin: return "Plugin"
+        case .addon: return "Addon"
+        case nil: return stream.isTorrent ? "P2P" : "Direct"
+        }
+    }
+
+    private func sourceIcon(for stream: Stream) -> String {
+        if stream.id.hasPrefix("download:")
+            || stream.providerID?.hasPrefix("download:") == true
+            || StreamRanker.isLocalDownload(stream) {
+            return "arrow.down.circle.fill"
+        }
+        switch stream.providerKind {
+        case .plugin: return "chevron.left.forwardslash.chevron.right"
+        case .addon: return "square.stack.3d.up.fill"
+        case nil: return stream.isTorrent ? "arrow.triangle.2.circlepath" : "globe"
+        }
+    }
+
+    private func sourceTint(for stream: Stream) -> Color {
+        if stream.id.hasPrefix("download:")
+            || stream.providerID?.hasPrefix("download:") == true
+            || StreamRanker.isLocalDownload(stream) {
+            return VesperTheme.success
+        }
+        switch stream.providerKind {
+        case .plugin: return VesperTheme.info
+        case .addon: return VesperTheme.accent
+        case nil: return VesperTheme.textSecondary
+        }
+    }
+
+    private func blockReasonText(_ reason: P2PGuardBlockReason) -> String {
+        switch reason {
+        case .vpnRequired:
+            return "Blocked by VPN-only P2P Lock. Connect a VPN or adjust P2P Safety in Settings."
+        case .wifiRequired:
+            return "Blocked by Wi-Fi-only P2P. Connect to Wi-Fi or adjust P2P Safety in Settings."
+        }
+    }
+
+    // MARK: - Live aggregation
+
+    private func consumeStreams() async {
+        guard !hasStarted else { return }
+        hasStarted = true
+        let aggregator = container.streamAggregator
+        let title = context.title
+        let episode = context.episode
+
+        for await batch in aggregator.streams(for: title, episode: episode) {
+            guard !Task.isCancelled else { return }
+            if !batch.streams.isEmpty {
+                receivedStreams.append(contentsOf: batch.streams)
+                rankedStreams = container.rankStreams(receivedStreams)
+            }
+            if batch.isFinal {
+                isFinished = true
+            }
+        }
+        if !Task.isCancelled {
+            isFinished = true
+        }
+    }
+
+    // MARK: - Actions
+
+    private func handlePrimaryTap(_ ranked: RankedStream) {
+        guard ranked.isAllowed else { return }
+        if context.purpose == .play {
+            play(ranked)
+        } else {
+            download(ranked)
+        }
+    }
+
+    private func play(_ ranked: RankedStream) {
+        guard ranked.isAllowed else { return }
+        onPlay(ranked, rankedStreams)
+        dismiss()
+    }
+
+    private func download(_ ranked: RankedStream) {
+        guard ranked.isAllowed else { return }
+        let stream = ranked.stream
+        if ranked.isLocalDownload || StreamRanker.isLocalDownload(stream) { return }
+        if downloadStates[stream.id] != nil { return }
+
+        downloadStates[stream.id] = .downloading
+        downloadError = nil
+        feedbackMessage = nil
+
+        Task {
+            do {
+                let item = try await container.download(
+                    stream: stream,
+                    title: context.title,
+                    episode: context.episode
+                )
+                downloadStates[stream.id] = .downloaded
+                feedbackMessage = "Added to Downloads: \(item.displayName)"
+            } catch {
+                downloadStates[stream.id] = nil
+                downloadError = error.localizedDescription
+            }
+        }
+    }
+}
+
+private extension Stream {
+    var sourceInfoHashHint: String {
+        if case .torrent(_, let infoHash, _, let fileName) = source {
+            return infoHash ?? fileName ?? ""
+        }
+        return ""
+    }
+}

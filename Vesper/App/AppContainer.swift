@@ -1,0 +1,752 @@
+import Foundation
+import Observation
+
+// MARK: - Tracker client configuration
+
+/// Device-wide OAuth client credentials for Trakt and Simkl. Vesper is
+/// self-hosted: each viewer supplies their own tracker API application
+/// credentials, which are stored locally in `UserDefaults`.
+struct TrackerClientConfiguration: Equatable, Sendable {
+    var traktClientID: String = ""
+    var traktClientSecret: String = ""
+    var simklClientID: String = ""
+
+    static let traktClientIDKey = "vesper.tracker.traktClientID"
+    static let traktClientSecretKey = "vesper.tracker.traktClientSecret"
+    static let simklClientIDKey = "vesper.tracker.simklClientID"
+}
+
+// MARK: - Playback start policy
+
+enum StreamStartOutcome: Equatable, Sendable {
+    case autoPlay(stream: RankedStream, available: [RankedStream])
+    case openPicker(message: String?)
+}
+
+/// Decides between Instant Auto-Play and the Stream Picker for the active
+/// Profile's `StreamStartMode`, falling back to the picker with an actionable
+/// message when no allowed Stream exists.
+enum StreamStartPolicy {
+    static func decide(
+        rankedStreams: [RankedStream],
+        streamStartMode: StreamStartMode
+    ) -> StreamStartOutcome {
+        switch streamStartMode {
+        case .picker:
+            return .openPicker(message: nil)
+        case .autoPlay:
+            let ranker = StreamRanker(
+                networkGuard: P2PNetworkGuard(snapshotProvider: { P2PNetworkSnapshot() })
+            )
+            if let picked = ranker.pickAutoPlayStream(from: rankedStreams) {
+                return .autoPlay(stream: picked, available: rankedStreams)
+            }
+            if rankedStreams.isEmpty {
+                return .openPicker(
+                    message: "No Streams were found. Install an Addon or Plugin in Sources, or download a Title for offline playback."
+                )
+            }
+            if !rankedStreams.filter({ $0.guardDecision.blockReason != nil }).isEmpty {
+                let reasons = Set(rankedStreams.compactMap { $0.guardDecision.blockReason })
+                let detail: String
+                if reasons.contains(.vpnRequired) && reasons.contains(.wifiRequired) {
+                    detail = "VPN and Wi-Fi are both required by P2P safety settings."
+                } else if reasons.contains(.vpnRequired) {
+                    detail = "Connect a VPN or relax VPN-only P2P Lock in Settings."
+                } else {
+                    detail = "Connect to Wi-Fi or relax Wi-Fi-only P2P in Settings."
+                }
+                return .openPicker(
+                    message: "All P2P Streams are blocked by P2P safety settings. \(detail)"
+                )
+            }
+            return .openPicker(message: "No playable Stream is currently allowed.")
+        }
+    }
+}
+
+enum TMDBKeyValidation: Equatable, Sendable {
+    case empty
+    case checking
+    case valid
+    case invalid(String)
+    case unreachable(String)
+}
+
+enum AppContainerError: Error, LocalizedError, Equatable {
+    case invalidURL
+    case localFileAlreadyDownloaded
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "Enter a valid http or https URL."
+        case .localFileAlreadyDownloaded:
+            return "This local Download is already saved on the iPad."
+        }
+    }
+}
+
+// MARK: - Live settings box
+
+/// Thread-safe snapshot of device-wide settings so `TMDBClient` can read the
+/// current API key dynamically from any isolation domain.
+private final class SettingsLiveBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: AppSettings
+
+    init(_ settings: AppSettings) {
+        self.stored = settings
+    }
+
+    var settings: AppSettings {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+        set {
+            lock.lock()
+            stored = newValue
+            lock.unlock()
+        }
+    }
+}
+
+// MARK: - AppContainer
+
+/// Owns the long-lived Vesper services and coordinates playback, Settings
+/// synchronization, downloads, sources, and backups for the SwiftUI tree.
+@MainActor
+@Observable
+final class AppContainer {
+    let localStore: LocalStore
+    let profileManager: ProfileManager
+    let tmdbClient: TMDBClient
+    let stremioClient: StremioAddonClient
+    let jsPluginRuntime: JSPluginRuntime
+    let pluginRepositoryManager: PluginRepositoryManager
+    let torrentEngine: TorrentEngineProtocol
+    let streamCacheManager: StreamCacheManager
+    let backgroundKeepAlive: BackgroundDownloadKeepAlive
+    let downloadManager: DownloadManager
+    let p2pGuard: P2PNetworkGuard
+    let streamAggregator: StreamAggregator
+    let skipSegmentResolver: SkipSegmentResolver
+    private(set) var syncCoordinator: SyncCoordinator
+
+    private(set) var activePlayerController: PlayerController?
+    private(set) var bootstrapError: String?
+    private(set) var trackerConfiguration: TrackerClientConfiguration
+
+    @ObservationIgnored private let settingsBox: SettingsLiveBox
+    @ObservationIgnored private var isObservingSettings = false
+
+    // MARK: - Init
+
+    init(
+        localStore: LocalStore? = nil,
+        torrentEngine: TorrentEngineProtocol? = nil,
+        backgroundKeepAlive: BackgroundDownloadKeepAlive? = nil,
+        p2pGuard: P2PNetworkGuard? = nil,
+        stremioClient: StremioAddonClient = StremioAddonClient(),
+        pluginRuntime: JSPluginRuntime = JSPluginRuntime(),
+        pluginRepositoryManager: PluginRepositoryManager? = nil,
+        skipSegmentResolver: SkipSegmentResolver = SkipSegmentResolver(),
+        syncCoordinator: SyncCoordinator? = nil,
+        traktClient: TraktClient? = nil,
+        simklClient: SimklClient? = nil,
+        downloadsDirectory: URL? = nil,
+        cacheDirectory: URL? = nil
+    ) {
+        let store = localStore ?? LocalStore()
+        let manager = ProfileManager(store: store)
+        let settings = manager.settings
+        let box = SettingsLiveBox(settings)
+
+        let engine: TorrentEngineProtocol = torrentEngine ?? TorrentEngine()
+        let keepAlive = backgroundKeepAlive
+            ?? BackgroundDownloadKeepAlive(isEnabled: settings.backgroundDownloadKeepAlive)
+        let guardInstance = p2pGuard ?? P2PNetworkGuard()
+
+        let cacheManager = StreamCacheManager(
+            engine: engine,
+            profileManager: manager,
+            cacheDirectory: cacheDirectory
+        )
+
+        let pluginCacheDirectory = pluginRepositoryManager?.cacheDirectory
+            ?? (localStore != nil
+                ? store.baseDirectory.appendingPathComponent("Plugins", isDirectory: true)
+                : LocalStore.defaultBaseDirectory().appendingPathComponent("Plugins", isDirectory: true))
+        let repoManager = pluginRepositoryManager
+            ?? PluginRepositoryManager(cacheDirectory: pluginCacheDirectory)
+
+        let resolvedDownloadsDirectory = downloadsDirectory
+            ?? (localStore != nil
+                ? store.baseDirectory.appendingPathComponent("Downloads", isDirectory: true)
+                : LocalStore.defaultBaseDirectory().appendingPathComponent("Downloads", isDirectory: true))
+
+        let downloader = DownloadManager(
+            profileManager: manager,
+            torrentEngine: engine,
+            streamCacheManager: cacheManager,
+            backgroundKeepAlive: keepAlive,
+            downloadsDirectory: resolvedDownloadsDirectory
+        )
+
+        let aggregator = StreamAggregator(
+            profileManager: manager,
+            stremioClient: stremioClient,
+            pluginRuntime: pluginRuntime,
+            pluginRepositoryManager: repoManager,
+            downloadManager: downloader
+        )
+
+        let config: TrackerClientConfiguration
+        let coordinator: SyncCoordinator
+        if let syncCoordinator {
+            config = TrackerClientConfiguration()
+            coordinator = syncCoordinator
+        } else if traktClient != nil || simklClient != nil {
+            config = TrackerClientConfiguration()
+            coordinator = SyncCoordinator(traktClient: traktClient, simklClient: simklClient)
+        } else {
+            config = Self.loadTrackerConfiguration()
+            coordinator = Self.makeSyncCoordinator(configuration: config)
+        }
+
+        self.localStore = store
+        self.profileManager = manager
+        self.settingsBox = box
+        self.tmdbClient = TMDBClient(apiKeyProvider: { box.settings.tmdbAPIKey })
+        self.stremioClient = stremioClient
+        self.jsPluginRuntime = pluginRuntime
+        self.pluginRepositoryManager = repoManager
+        self.torrentEngine = engine
+        self.streamCacheManager = cacheManager
+        self.backgroundKeepAlive = keepAlive
+        self.downloadManager = downloader
+        self.p2pGuard = guardInstance
+        self.streamAggregator = aggregator
+        self.skipSegmentResolver = skipSegmentResolver
+        self.syncCoordinator = coordinator
+        self.trackerConfiguration = config
+
+        self.backgroundKeepAlive.isEnabled = settings.backgroundDownloadKeepAlive
+        ensureSettingsObservation()
+    }
+
+    // MARK: - Bootstrap
+
+    func bootstrap() async {
+        if !profileManager.isBootstrapped {
+            do {
+                try await profileManager.bootstrap()
+                bootstrapError = nil
+            } catch {
+                bootstrapError = error.localizedDescription
+                return
+            }
+        }
+        applyCurrentSettings()
+        await downloadManager.refresh()
+        ensureSettingsObservation()
+    }
+
+    // MARK: - Settings observation & propagation
+
+    private func ensureSettingsObservation() {
+        guard !isObservingSettings else { return }
+        isObservingSettings = true
+        armSettingsObservation()
+    }
+
+    private func armSettingsObservation() {
+        withObservationTracking {
+            _ = self.profileManager.sharedState
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.applyCurrentSettings()
+                self.armSettingsObservation()
+            }
+        }
+    }
+
+    private func applyCurrentSettings() {
+        let settings = profileManager.settings
+        settingsBox.settings = settings
+        if backgroundKeepAlive.isEnabled != settings.backgroundDownloadKeepAlive {
+            backgroundKeepAlive.isEnabled = settings.backgroundDownloadKeepAlive
+        }
+    }
+
+    /// Synchronizes `BackgroundDownloadKeepAlive.isEnabled` with the device-wide
+    /// `AppSettings.backgroundDownloadKeepAlive` preference.
+    func syncBackgroundKeepAlivePreference() {
+        applyCurrentSettings()
+    }
+
+    func updateSettings(_ newSettings: AppSettings) async throws {
+        try await profileManager.updateSettings(newSettings)
+        applyCurrentSettings()
+    }
+
+    func updateSettings(_ mutate: (inout AppSettings) -> Void) async throws {
+        var settings = profileManager.settings
+        mutate(&settings)
+        try await updateSettings(settings)
+    }
+
+    func updatePlaybackPreferences(_ mutate: (inout PlaybackPreferences) -> Void) async throws {
+        guard var profile = profileManager.activeProfile else {
+            throw ProfileManagerError.noActiveProfile
+        }
+        mutate(&profile.playbackPreferences)
+        try await profileManager.updateProfile(profile)
+    }
+
+    // MARK: - TMDB key validation
+
+    func validateTMDBKey(_ rawKey: String) async -> TMDBKeyValidation {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return .empty }
+        let client = TMDBClient(apiKey: key)
+        do {
+            _ = try await client.trending(kind: .movie, page: 1)
+            return .valid
+        } catch let error as TMDBError {
+            switch error {
+            case .missingAPIKey:
+                return .empty
+            case .httpStatus(401):
+                return .invalid("TMDB rejected this API key (HTTP 401).")
+            case .httpStatus(let code):
+                return .invalid("TMDB returned HTTP status \(code).")
+            default:
+                return .invalid(error.localizedDescription)
+            }
+        } catch let error as URLError {
+            return .unreachable(error.localizedDescription)
+        } catch {
+            return .unreachable(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Sources: Addons & Plugin Repositories
+
+    @discardableResult
+    func installAddon(from rawURL: String) async throws -> Addon {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else {
+            throw AppContainerError.invalidURL
+        }
+        var addon = try await stremioClient.fetchManifest(from: url)
+        if let existing = profileManager.addons.first(where: { $0.id == addon.id }) {
+            addon.isEnabled = existing.isEnabled
+            addon.installedAt = existing.installedAt
+        }
+        addon.updatedAt = Date()
+        try await profileManager.upsertAddon(addon)
+        return addon
+    }
+
+    @discardableResult
+    func addPluginRepository(from rawURL: String) async throws -> PluginRepository {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else {
+            throw AppContainerError.invalidURL
+        }
+        let repository = PluginRepository(
+            name: url.host ?? "Plugin Repository",
+            manifestURL: url
+        )
+        try await profileManager.upsertPluginRepository(repository)
+        do {
+            try await syncPluginRepository(repository)
+        } catch {
+            try? await profileManager.removePluginRepository(id: repository.id)
+            throw error
+        }
+        return profileManager.pluginRepositories.first(where: { $0.id == repository.id }) ?? repository
+    }
+
+    @discardableResult
+    func syncPluginRepository(_ repository: PluginRepository) async throws -> [Plugin] {
+        try await pluginRepositoryManager.syncRepository(
+            repository,
+            into: profileManager
+        )
+    }
+
+    func removePluginRepository(_ repository: PluginRepository) async {
+        for plugin in profileManager.plugins where plugin.repositoryID == repository.id {
+            try? await profileManager.removePlugin(id: plugin.id)
+            try? FileManager.default.removeItem(
+                at: pluginRepositoryManager.cachedScriptURL(for: plugin.id)
+            )
+        }
+        try? await profileManager.removePluginRepository(id: repository.id)
+    }
+
+    // MARK: - Tracker configuration
+
+    func configureTrackers(
+        traktClientID: String? = nil,
+        traktClientSecret: String? = nil,
+        simklClientID: String? = nil
+    ) {
+        if let traktClientID {
+            trackerConfiguration.traktClientID = traktClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let traktClientSecret {
+            trackerConfiguration.traktClientSecret = traktClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let simklClientID {
+            trackerConfiguration.simklClientID = simklClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        Self.saveTrackerConfiguration(trackerConfiguration)
+        syncCoordinator = Self.makeSyncCoordinator(configuration: trackerConfiguration)
+    }
+
+    private static func loadTrackerConfiguration() -> TrackerClientConfiguration {
+        let defaults = UserDefaults.standard
+        func infoValue(_ key: String) -> String {
+            if let value = Bundle.main.object(forInfoDictionaryKey: key) as? String, !value.isEmpty {
+                return value
+            }
+            return ProcessInfo.processInfo.environment["VESPER_\(key.uppercased())"] ?? ""
+        }
+        return TrackerClientConfiguration(
+            traktClientID: defaults.string(forKey: TrackerClientConfiguration.traktClientIDKey)
+                ?? infoValue("TraktClientID"),
+            traktClientSecret: defaults.string(forKey: TrackerClientConfiguration.traktClientSecretKey)
+                ?? infoValue("TraktClientSecret"),
+            simklClientID: defaults.string(forKey: TrackerClientConfiguration.simklClientIDKey)
+                ?? infoValue("SimklClientID")
+        )
+    }
+
+    private static func saveTrackerConfiguration(_ configuration: TrackerClientConfiguration) {
+        let defaults = UserDefaults.standard
+        defaults.set(configuration.traktClientID, forKey: TrackerClientConfiguration.traktClientIDKey)
+        defaults.set(configuration.traktClientSecret, forKey: TrackerClientConfiguration.traktClientSecretKey)
+        defaults.set(configuration.simklClientID, forKey: TrackerClientConfiguration.simklClientIDKey)
+    }
+
+    private static func makeSyncCoordinator(configuration: TrackerClientConfiguration) -> SyncCoordinator {
+        let trakt: TraktClient? = configuration.traktClientID.isEmpty
+            ? nil
+            : TraktClient(
+                clientID: configuration.traktClientID,
+                clientSecret: configuration.traktClientSecret
+            )
+        let simkl: SimklClient? = configuration.simklClientID.isEmpty
+            ? nil
+            : SimklClient(clientID: configuration.simklClientID)
+        return SyncCoordinator(traktClient: trakt, simklClient: simkl)
+    }
+
+    var traktClient: TraktClient? { syncCoordinator.traktClient }
+    var simklClient: SimklClient? { syncCoordinator.simklClient }
+
+    // MARK: - Streams & playback
+
+    func rankStreams(_ candidates: [Stream]) -> [RankedStream] {
+        StreamRanker(networkGuard: p2pGuard).rank(
+            candidates: candidates,
+            settings: profileManager.settings
+        )
+    }
+
+    func collectRankedStreams(for title: Title, episode: Episode? = nil) async -> [RankedStream] {
+        var candidates: [Stream] = []
+        for await batch in streamAggregator.streams(for: title, episode: episode) {
+            candidates.append(contentsOf: batch.streams)
+            if batch.isFinal { break }
+        }
+        return rankStreams(candidates)
+    }
+
+    func playbackDecision(
+        for rankedStreams: [RankedStream],
+        mode: StreamStartMode? = nil
+    ) -> StreamStartOutcome {
+        let resolvedMode = mode
+            ?? profileManager.activeProfile?.playbackPreferences.streamStartMode
+            ?? .picker
+        return StreamStartPolicy.decide(
+            rankedStreams: rankedStreams,
+            streamStartMode: resolvedMode
+        )
+    }
+
+    /// Creates and starts a `PlayerController`, replacing any active playback.
+    func startPlayback(
+        title: Title,
+        episode: Episode? = nil,
+        nextEpisode: Episode? = nil,
+        initialStream: RankedStream,
+        availableStreams: [RankedStream] = []
+    ) async {
+        let previous = activePlayerController
+        let controller = PlayerController(
+            title: title,
+            episode: episode,
+            nextEpisode: nextEpisode,
+            initialStream: initialStream,
+            availableStreams: availableStreams,
+            profileManager: profileManager,
+            streamCacheManager: streamCacheManager,
+            downloadManager: downloadManager,
+            backgroundKeepAlive: backgroundKeepAlive,
+            skipSegmentResolver: skipSegmentResolver,
+            stremioClient: stremioClient,
+            syncCoordinator: syncCoordinator,
+            torrentEngine: torrentEngine
+        )
+        activePlayerController = controller
+        if let previous, previous !== controller {
+            Task { await previous.close() }
+        }
+        await controller.start()
+    }
+
+    func dismissActivePlayer() async {
+        guard let controller = activePlayerController else { return }
+        activePlayerController = nil
+        await controller.close()
+    }
+
+    /// Plays the next Episode of the current series Title by aggregating fresh
+    /// Streams and auto-selecting the highest-ranked allowed Stream.
+    func playNextEpisode(from controller: PlayerController) async {
+        guard let upcoming = controller.nextEpisode else { return }
+        let title = controller.title
+        let ranked = await collectRankedStreams(for: title, episode: upcoming)
+        let outcome = StreamStartPolicy.decide(
+            rankedStreams: ranked,
+            streamStartMode: .autoPlay
+        )
+        guard case .autoPlay(let stream, let available) = outcome else { return }
+        let following = await followingEpisode(after: upcoming, in: title)
+        await startPlayback(
+            title: title,
+            episode: upcoming,
+            nextEpisode: following,
+            initialStream: stream,
+            availableStreams: available
+        )
+    }
+
+    private func followingEpisode(after episode: Episode, in title: Title) async -> Episode? {
+        if let sameSeason = try? await tmdbClient.seasonEpisodes(
+            tmdbID: title.tmdbID,
+            seasonNumber: episode.seasonNumber
+        ), let next = sameSeason.first(where: { $0.episodeNumber == episode.episodeNumber + 1 }) {
+            return next
+        }
+        let nextSeason = episode.seasonNumber + 1
+        if let count = title.numberOfSeasons, nextSeason > count { return nil }
+        if let episodes = try? await tmdbClient.seasonEpisodes(
+            tmdbID: title.tmdbID,
+            seasonNumber: nextSeason
+        ) {
+            return episodes.first
+        }
+        return nil
+    }
+
+    // MARK: - Downloads
+
+    @discardableResult
+    func download(stream: Stream, title: Title, episode: Episode? = nil) async throws -> DownloadItem {
+        let displayName: String
+        if let episode {
+            displayName = "\(title.name) · S\(episode.seasonNumber) · E\(episode.episodeNumber) – \(episode.name)"
+        } else {
+            displayName = title.name
+        }
+        let titleID = title.id
+        let episodeID = episode?.id
+        switch stream.source {
+        case .torrent:
+            return try await downloadManager.enqueueTorrentDownload(
+                stream: stream,
+                titleID: titleID,
+                episodeID: episodeID,
+                displayName: displayName
+            )
+        case .direct(let url):
+            if url.isFileURL {
+                throw AppContainerError.localFileAlreadyDownloaded
+            }
+            return try await downloadManager.enqueueDirectDownload(
+                url: url,
+                titleID: titleID,
+                episodeID: episodeID,
+                displayName: displayName,
+                headers: stream.headers
+            )
+        }
+    }
+
+    @discardableResult
+    func playOfflineDownload(_ item: DownloadItem) async -> Bool {
+        guard let localURL = downloadManager.localPlaybackURL(
+            titleID: item.titleID,
+            episodeID: item.episodeID
+        ) else {
+            return false
+        }
+
+        let parsedEpisode = item.episodeID.flatMap(Self.parseEpisodeID)
+        let libraryTitle = profileManager.library.first(where: { $0.title.id == item.titleID })?.title
+
+        var resolvedTitle: Title
+        if let libraryTitle {
+            resolvedTitle = libraryTitle
+        } else if let tmdbID = Self.tmdbID(from: item.titleID),
+                  !profileManager.settings.tmdbAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let details = try? await tmdbClient.titleDetails(
+                    tmdbID: tmdbID,
+                    kind: parsedEpisode == nil ? .movie : .series
+                  ) {
+            resolvedTitle = details.title
+        } else {
+            let kind: TitleKind = parsedEpisode == nil ? .movie : .series
+            resolvedTitle = Title(
+                tmdbID: Self.tmdbID(from: item.titleID) ?? 0,
+                name: Self.baseTitleName(from: item.displayName),
+                kind: kind
+            )
+        }
+
+        var resolvedEpisode: Episode?
+        if let parsedEpisode {
+            if !profileManager.settings.tmdbAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               resolvedTitle.tmdbID > 0,
+               let seasonEpisodes = try? await tmdbClient.seasonEpisodes(
+                tmdbID: resolvedTitle.tmdbID,
+                seasonNumber: parsedEpisode.season
+               ) {
+                resolvedEpisode = seasonEpisodes.first(where: {
+                    $0.seasonNumber == parsedEpisode.season && $0.episodeNumber == parsedEpisode.episode
+                })
+            }
+            if resolvedEpisode == nil {
+                resolvedEpisode = Episode(
+                    titleID: item.titleID,
+                    seasonNumber: parsedEpisode.season,
+                    episodeNumber: parsedEpisode.episode,
+                    name: Self.episodeName(from: item.displayName, fallback: "Episode \(parsedEpisode.episode)")
+                )
+            }
+        }
+
+        let stream: Stream
+        if let local = downloadManager.localStreams(
+            for: item.titleID,
+            episodeID: item.episodeID
+        ).first(where: {
+            $0.id == "download:\(item.id)" || $0.providerID == "download:\(item.id)"
+        }) {
+            stream = local
+        } else {
+            let metadata = StreamMetadataParser.parse(item.displayName)
+            stream = Stream(
+                id: "download:\(item.id)",
+                title: item.displayName,
+                source: .direct(url: localURL),
+                providerID: "download:\(item.id)",
+                quality: metadata.quality,
+                sizeBytes: item.totalBytes > 0 ? item.totalBytes : nil,
+                hdrFormat: metadata.hdrFormat,
+                codec: metadata.codec,
+                audioFormat: metadata.audioFormat
+            )
+        }
+
+        let ranked = rankStreams([stream])
+        guard let initial = ranked.first else { return false }
+        await startPlayback(
+            title: resolvedTitle,
+            episode: resolvedEpisode,
+            nextEpisode: nil,
+            initialStream: initial,
+            availableStreams: ranked
+        )
+        return true
+    }
+
+    // MARK: - Stream Cache maintenance
+
+    func removeStreamCacheEntry(id: String) async {
+        await streamCacheManager.removeEntry(id: id)
+    }
+
+    func clearStreamCache() async {
+        await streamCacheManager.clearAllCache()
+        await downloadManager.refresh()
+    }
+
+    // MARK: - Backup
+
+    func exportBackup() async throws -> Data {
+        try await profileManager.exportBackup()
+    }
+
+    func importBackup(_ data: Data) async throws {
+        try await profileManager.importBackup(data)
+        applyCurrentSettings()
+        await downloadManager.refresh()
+    }
+
+    // MARK: - Parsing helpers
+
+    static func tmdbID(from titleID: String) -> Int? {
+        let parts = titleID.split(separator: ":")
+        if parts.count >= 2, parts[0].lowercased() == "tmdb" {
+            return Int(parts[1])
+        }
+        return nil
+    }
+
+    static func parseEpisodeID(_ raw: String) -> (season: Int, episode: Int)? {
+        for part in raw.split(separator: ":") {
+            let lowered = part.lowercased()
+            guard lowered.hasPrefix("s"), let eIndex = lowered.firstIndex(of: "e") else { continue }
+            let seasonPart = lowered[lowered.index(after: lowered.startIndex)..<eIndex]
+            let episodePart = lowered[lowered.index(after: eIndex)...]
+            if let season = Int(seasonPart), let episode = Int(episodePart) {
+                return (season, episode)
+            }
+        }
+        return nil
+    }
+
+    static func baseTitleName(from displayName: String) -> String {
+        if let range = displayName.range(of: " · S") {
+            return String(displayName[..<range.lowerBound])
+        }
+        if let range = displayName.range(of: " – ") {
+            return String(displayName[..<range.lowerBound])
+        }
+        return displayName
+    }
+
+    static func episodeName(from displayName: String, fallback: String) -> String {
+        if let range = displayName.range(of: " – ") {
+            let name = String(displayName[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { return name }
+        }
+        return fallback
+    }
+}

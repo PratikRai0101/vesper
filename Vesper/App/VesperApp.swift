@@ -3,49 +3,46 @@ import SwiftUI
 @main
 @MainActor
 struct VesperApp: App {
-    @State private var profileManager: ProfileManager
-    @State private var bootstrapError: String?
+    @State private var container: AppContainer
 
     init() {
-        let store = LocalStore()
-        _profileManager = State(initialValue: ProfileManager(store: store))
+        _container = State(initialValue: AppContainer())
     }
 
     var body: some Scene {
         WindowGroup {
-            ZStack {
-                Color.black.ignoresSafeArea()
-
-                VStack(spacing: 12) {
-                    Text("Vesper")
-                        .font(.system(size: 48, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-
-                    if let profile = profileManager.activeProfile {
-                        Text(profile.name)
-                            .font(.title3.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.6))
-                    } else if let bootstrapError {
-                        Text(bootstrapError)
-                            .font(.footnote)
-                            .foregroundStyle(.red.opacity(0.85))
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 32)
-                    } else {
-                        ProgressView()
-                            .tint(.white)
+            RootNavigationView()
+                .environment(container)
+                .environment(container.profileManager)
+                .preferredColorScheme(.dark)
+                .task {
+                    await container.bootstrap()
+                }
+                .fullScreenCover(isPresented: playerPresentedBinding) {
+                    if let controller = container.activePlayerController {
+                        VesperPlayerView(
+                            controller: controller,
+                            onClose: {
+                                Task { await container.dismissActivePlayer() }
+                            },
+                            onPlayNextEpisode: { _ in
+                                Task { await container.playNextEpisode(from: controller) }
+                            }
+                        )
+                        .id(ObjectIdentifier(controller))
                     }
                 }
-            }
-            .environment(profileManager)
-            .preferredColorScheme(.dark)
-            .task {
-                do {
-                    try await profileManager.bootstrap()
-                } catch {
-                    bootstrapError = error.localizedDescription
+        }
+    }
+
+    private var playerPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { container.activePlayerController != nil },
+            set: { isPresented in
+                if !isPresented {
+                    Task { await container.dismissActivePlayer() }
                 }
             }
-        }
+        )
     }
 }
