@@ -1,4 +1,6 @@
 <div align="center">
+  <img src="docs/icon.png" width="128" height="128" alt="Vesper app icon" />
+
   <h1>Vesper</h1>
 
   <p><strong>A native iPadOS media center with on-device P2P torrent streaming.</strong></p>
@@ -139,7 +141,7 @@ IntroDB / AniSkip ─► SkipResolver┘                              │
 
 ## Project status
 
-Vesper is being built in verified milestones:
+All six V1 milestones are implemented and verified:
 
 - [x] Domain model ([`CONTEXT.md`](CONTEXT.md)), Architecture Decision Records ([`docs/adr/`](docs/adr)), and blueprint ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md))
 - [x] Milestone 1: Rust `librqbit` engine, `XCFramework` build, XcodeGen scaffold, Domain & local persistence
@@ -147,7 +149,7 @@ Vesper is being built in verified milestones:
 - [x] Milestone 3: Swift `TorrentEngine` bridge, Stream Cache, persistent Downloads, Background Keep-Alive & P2P guardrails
 - [x] Milestone 4: `KSPlayer` HDR/DV video player, floating PiP, touch/keyboard controls, Subtitles & Skip UI
 - [x] Milestone 5: Cinematic iPad-native Nuvio interface
-- [ ] Milestone 6: SideStore unsigned `.ipa` pipeline & GitHub Actions CI
+- [x] Milestone 6: SideStore unsigned `.ipa` pipeline & GitHub Actions CI
 
 ## Contributing
 

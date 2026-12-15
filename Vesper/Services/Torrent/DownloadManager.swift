@@ -529,17 +529,20 @@ public final class DownloadManager {
         item.state = .completed
         item.completedAt = Date()
         item.errorMessage = nil
-        downloads[index] = item
-        try? await persist(item)
-        liveTransferStats.removeValue(forKey: id)
-
         // Stop seeding immediately: remove from librqbit without deleting the
-        // completed files on disk.
+        // completed files on disk, persist to ProfileManager, and only then
+        // publish `.completed` atomically alongside keep-alive shutoff so no
+        // observer sees `.completed` while seeding or keep-alive is still live.
         if let torrentID = torrentIDsByDownloadID[id] {
             try? await torrentEngine.remove(torrentID: torrentID, deleteFiles: false)
             torrentIDsByDownloadID.removeValue(forKey: id)
             downloadIDsByTorrentID.removeValue(forKey: torrentID)
         }
+        try? await persist(item)
+        if let latestIndex = downloads.firstIndex(where: { $0.id == id }) {
+            downloads[latestIndex] = item
+        }
+        liveTransferStats.removeValue(forKey: id)
         updatePolling()
         refreshKeepAlive()
     }
@@ -638,8 +641,10 @@ public final class DownloadManager {
             item.state = .completed
             item.completedAt = Date()
             item.errorMessage = nil
-            downloads[index] = item
             try? await persist(item)
+            if let latestIndex = downloads.firstIndex(where: { $0.id == itemID }) {
+                downloads[latestIndex] = item
+            }
             directTasks.removeValue(forKey: itemID)
             refreshKeepAlive()
         } catch {

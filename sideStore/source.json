@@ -1,0 +1,38 @@
+{
+  "name": "Vesper",
+  "subtitle": "Native iPadOS media center with on-device P2P torrent streaming",
+  "description": "Vesper is a native iPadOS media center that brings Nuvio-style discovery, multi-profile libraries, Stremio Addons, Nuvio JavaScript Plugins, and an embedded Rust librqbit torrent engine together for on-device P2P streaming. Watch in 4K HDR / Dolby Vision with floating Picture-in-Picture, Skip Segments, subtitles, and offline Downloads \u2014 no relay server, no paid developer account, and no telemetry.",
+  "iconURL": "https://raw.githubusercontent.com/PratikRai0101/vesper/main/docs/icon.png",
+  "website": "https://github.com/PratikRai0101/vesper",
+  "tintColor": "#E6AA5A",
+  "identifier": "app.vesper.source",
+  "sourceURL": "https://raw.githubusercontent.com/PratikRai0101/vesper/main/sideStore/source.json",
+  "featuredApps": [
+    "app.vesper.ipad"
+  ],
+  "apps": [
+    {
+      "name": "Vesper",
+      "bundleIdentifier": "app.vesper.ipad",
+      "developerName": "PratikRai0101",
+      "subtitle": "Native iPadOS media center with on-device P2P torrent streaming",
+      "localizedDescription": "A native iPadOS media center with on-device P2P torrent streaming. Discover Titles with TMDB, install Stremio Addons and Nuvio JS Plugins, stream directly from BitTorrent swarms via an embedded Rust librqbit engine, and play in 4K HDR / Dolby Vision with floating Picture-in-Picture, Skip Segments, subtitles, and Downloads. Supports multiple Profiles with optional Trakt and Simkl sync \u2014 local-first, with no backend server or telemetry.",
+      "iconURL": "https://raw.githubusercontent.com/PratikRai0101/vesper/main/docs/icon.png",
+      "tintColor": "#E6AA5A",
+      "category": "entertainment",
+      "minOSVersion": "17.0",
+      "screenshots": [],
+      "versions": [
+        {
+          "version": "1.0",
+          "buildVersion": "1",
+          "date": "2026-12-15T00:00:00Z",
+          "localizedDescription": "Initial release: on-device P2P torrent streaming, Stremio Addons, Nuvio JS Plugins, 4K HDR / Dolby Vision playback with Picture-in-Picture, Skip Segments, subtitles, offline Downloads, multi-Profile local-first sync, and a cinematic iPad-native interface.",
+          "downloadURL": "https://github.com/PratikRai0101/vesper/releases/latest/download/Vesper.ipa",
+          "size": 21463911,
+          "minOSVersion": "17.0"
+        }
+      ]
+    }
+  ]
+}

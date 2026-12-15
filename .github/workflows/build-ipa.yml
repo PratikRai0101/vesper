@@ -1,0 +1,84 @@
+name: Build Unsigned IPA
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Vesper.ipa
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust iOS targets
+        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/vesper-torrent/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/vesper-torrent/Cargo.toml', 'rust/vesper-torrent/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Cache SwiftPM
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            ~/Library/org.swift.swiftpm
+            ~/.cache/org.swift.swiftpm
+          key: ${{ runner.os }}-spm-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
+      - name: Run Rust tests
+        working-directory: rust/vesper-torrent
+        run: cargo test
+
+      - name: Build unsigned IPA
+        run: ./scripts/build-ipa.sh --release --output build/Vesper.ipa
+
+      - name: Compute SHA-256 checksum
+        run: |
+          cd build
+          shasum -a 256 Vesper.ipa > Vesper.ipa.sha256
+          cat Vesper.ipa.sha256
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vesper-unsigned-ipa
+          path: |
+            build/Vesper.ipa
+            build/Vesper.ipa.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/Vesper.ipa
+            build/Vesper.ipa.sha256
+          generate_release_notes: true
