@@ -359,25 +359,35 @@ struct HomeView: View {
         }
 
         usingCinemetaFallback = false
-        if case .success(let titles) = trending {
-            trendingTitles = titles
-            let candidates = Array(
-                titles.filter { $0.backdropPath != nil || $0.posterPath != nil }.prefix(5)
-            )
-            heroTitles = candidates
-            if !candidates.isEmpty {
-                let enriched = await enrichHeroTitles(candidates, client: client)
-                if !Task.isCancelled {
-                    heroTitles = enriched
-                }
-            }
-        }
-
         popularMovies = moviesTitles ?? []
         popularSeries = seriesTitles ?? []
         topRated = topTitles ?? []
+
+        var heroCandidates: [Title] = []
+        if case .success(let titles) = trending {
+            trendingTitles = titles
+            heroCandidates = Array(
+                titles.filter { $0.backdropPath != nil || $0.posterPath != nil }.prefix(5)
+            )
+            heroTitles = heroCandidates
+        }
+
         tmdbError = nil
         isLoadingTMDB = false
+
+        // Warm disk + memory image cache for visible hero backdrops and first-row posters.
+        let prefetchURLs: [URL] =
+            heroCandidates.compactMap { TMDBImageURL.backdrop($0.backdropPath) } +
+            (trendingTitles.prefix(12) + popularMovies.prefix(10) + popularSeries.prefix(10))
+                .compactMap { TMDBImageURL.poster($0.posterPath) }
+        VesperImageCache.shared.prefetch(urls: prefetchURLs)
+
+        if !heroCandidates.isEmpty {
+            let enriched = await enrichHeroTitles(heroCandidates, client: client)
+            if !Task.isCancelled {
+                heroTitles = enriched
+            }
+        }
     }
 
     private func loadCinemetaFallback(fallbackFailureMessage: String? = nil) async {

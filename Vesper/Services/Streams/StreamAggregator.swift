@@ -7,15 +7,31 @@ public enum StreamBatchSource: Sendable, Equatable, Hashable {
     case completion
 }
 
+public enum StreamSourceOutcome: Sendable, Equatable, Hashable {
+    case loaded(count: Int)
+    case timedOut
+    case failed(String)
+}
+
 /// Incremental batch of Stream candidates emitted as each source responds.
 public struct StreamBatch: Sendable, Equatable {
     public var source: StreamBatchSource
+    public var sourceName: String?
     public var streams: [Stream]
+    public var outcome: StreamSourceOutcome?
     public var isFinal: Bool
 
-    public init(source: StreamBatchSource, streams: [Stream], isFinal: Bool = false) {
+    public init(
+        source: StreamBatchSource,
+        sourceName: String? = nil,
+        streams: [Stream],
+        outcome: StreamSourceOutcome? = nil,
+        isFinal: Bool = false
+    ) {
         self.source = source
+        self.sourceName = sourceName
         self.streams = streams
+        self.outcome = outcome
         self.isFinal = isFinal
     }
 }
@@ -38,7 +54,7 @@ public struct StreamAggregator: Sendable {
         pluginRuntime: JSPluginRuntime = JSPluginRuntime(),
         pluginRepositoryManager: PluginRepositoryManager = PluginRepositoryManager(),
         downloadManager: DownloadManager? = nil,
-        perSourceTimeout: TimeInterval = 8,
+        perSourceTimeout: TimeInterval = 22,
         tmdbClient: TMDBClient? = nil
     ) {
         self.profileManager = profileManager
@@ -113,50 +129,44 @@ public struct StreamAggregator: Sendable {
                     requestID = baseID
                 }
 
-                await withTaskGroup(of: (StreamBatchSource, [Stream])?.self) { group in
+                await withTaskGroup(of: StreamBatch.self) { group in
                     for addon in snapshot.addons {
                         group.addTask {
-                            let streams = await self.fetchAddonStreams(
+                            let (streams, outcome) = await self.fetchAddonStreams(
                                 addon: addon,
                                 type: type,
                                 id: requestID
                             )
-                            if streams.isEmpty { return nil }
-                            let result: (StreamBatchSource, [Stream]) = (
-                                StreamBatchSource.addon(id: addon.id),
-                                streams
+                            return StreamBatch(
+                                source: .addon(id: addon.id),
+                                sourceName: addon.name,
+                                streams: streams,
+                                outcome: outcome,
+                                isFinal: false
                             )
-                            return result
                         }
                     }
 
                     for plugin in snapshot.plugins {
                         group.addTask {
-                            let streams = await self.fetchPluginStreams(
+                            let (streams, outcome) = await self.fetchPluginStreams(
                                 plugin: plugin,
                                 title: resolvedTitle,
                                 episode: episode
                             )
-                            if streams.isEmpty { return nil }
-                            let result: (StreamBatchSource, [Stream]) = (
-                                StreamBatchSource.plugin(id: plugin.id),
-                                streams
+                            return StreamBatch(
+                                source: .plugin(id: plugin.id),
+                                sourceName: plugin.name,
+                                streams: streams,
+                                outcome: outcome,
+                                isFinal: false
                             )
-                            return result
                         }
                     }
 
-                    for await result in group {
+                    for await batch in group {
                         if Task.isCancelled { break }
-                        if let result {
-                            continuation.yield(
-                                StreamBatch(
-                                    source: result.0,
-                                    streams: result.1,
-                                    isFinal: false
-                                )
-                            )
-                        }
+                        continuation.yield(batch)
                     }
                 }
 
@@ -183,39 +193,71 @@ public struct StreamAggregator: Sendable {
         addon: Addon,
         type: String,
         id: String
-    ) async -> [Stream] {
+    ) async -> ([Stream], StreamSourceOutcome) {
         let client = stremioClient
-        let result: [Stream]? = await Self.runWithTimeout(perSourceTimeout) {
-            do {
-                return try await client.fetchStreams(addon: addon, type: type, id: id)
-            } catch {
-                return []
+        let result: ([Stream], StreamSourceOutcome)? = await Self.runWithTimeout(perSourceTimeout) {
+            var lastError: Error?
+            for attempt in 0..<2 {
+                do {
+                    let streams = try await client.fetchStreams(addon: addon, type: type, id: id)
+                    return (streams, .loaded(count: streams.count))
+                } catch {
+                    lastError = error
+                    if attempt == 0 && Self.isTransientAddonError(error) && !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                        continue
+                    }
+                    break
+                }
             }
+            return ([], .failed(lastError?.localizedDescription ?? "Request failed"))
         }
-        return result ?? []
+        return result ?? ([], .timedOut)
     }
 
     private func fetchPluginStreams(
         plugin: Plugin,
         title: Title,
         episode: Episode?
-    ) async -> [Stream] {
+    ) async -> ([Stream], StreamSourceOutcome) {
         let runtime = pluginRuntime
         let repository = pluginRepositoryManager
-        let result: [Stream]? = await Self.runWithTimeout(perSourceTimeout) {
+        let result: ([Stream], StreamSourceOutcome)? = await Self.runWithTimeout(perSourceTimeout) {
             do {
                 let script = try repository.loadCachedScript(for: plugin.id)
-                return try await runtime.getStreams(
+                let streams = try await runtime.getStreams(
                     plugin: plugin,
                     script: script,
                     title: title,
                     episode: episode
                 )
+                return (streams, .loaded(count: streams.count))
+            } catch let error as JSPluginError {
+                if case .timeout = error {
+                    return ([], .timedOut)
+                }
+                return ([], .failed(error.localizedDescription))
             } catch {
-                return []
+                return ([], .failed(error.localizedDescription))
             }
         }
-        return result ?? []
+        return result ?? ([], .timedOut)
+    }
+
+    private static func isTransientAddonError(_ error: Error) -> Bool {
+        if let stremioError = error as? StremioError,
+           case .httpStatus(let code) = stremioError {
+            return code == 429 || (500...599).contains(code)
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
     }
 
     private static func resolveIMDbID(

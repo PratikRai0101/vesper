@@ -42,7 +42,8 @@ struct StreamPickerSheet: View {
     @State private var rankedStreams: [RankedStream] = []
     @State private var selectedFilter: StreamPickerFilter = .all
     @State private var isFinished = false
-    @State private var hasStarted = false
+    @State private var searchGeneration = 0
+    @State private var sourceStatuses: [SourceStatusChip] = []
     @State private var downloadStates: [String: DownloadRowState] = [:]
     @State private var downloadError: String?
     @State private var feedbackMessage: String?
@@ -70,6 +71,9 @@ struct StreamPickerSheet: View {
                         VesperMessageBanner(tone: .success, message: feedbackMessage)
                     }
                     filterChips
+                    if !sourceStatuses.isEmpty {
+                        sourceStatusStrip
+                    }
 
                     if filteredStreams.isEmpty {
                         if isFinished {
@@ -104,8 +108,17 @@ struct StreamPickerSheet: View {
                     Button("Close") { dismiss() }
                         .foregroundStyle(VesperTheme.textSecondary)
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        retrySearch()
+                    } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                    }
+                    .foregroundStyle(VesperTheme.accent)
+                    .disabled(!isFinished)
+                }
             }
-            .task {
+            .task(id: searchGeneration) {
                 await consumeStreams()
             }
         }
@@ -215,11 +228,10 @@ struct StreamPickerSheet: View {
             VesperEmptyState(
                 systemImage: "antenna.radiowaves.left.and.right.slash",
                 title: "No Streams found",
-                message: "None of your enabled Addons, Plugins, or Downloads returned a Stream for this \(context.episode == nil ? "Title" : "Episode"). Install an Addon or Plugin Repository in Sources.",
-                actionTitle: "Open Sources",
+                message: emptyDiagnosticMessage,
+                actionTitle: "Retry Search",
                 action: {
-                    dismiss()
-                    router.open(.sources)
+                    retrySearch()
                 }
             )
         } else {
@@ -485,9 +497,61 @@ struct StreamPickerSheet: View {
 
     // MARK: - Live aggregation
 
+    private var emptyDiagnosticMessage: String {
+        let timedOutNames = sourceStatuses.compactMap { chip -> String? in
+            if case .timedOut = chip.outcome { return chip.name }
+            return nil
+        }
+        let failedNames = sourceStatuses.compactMap { chip -> String? in
+            if case .failed = chip.outcome { return chip.name }
+            return nil
+        }
+        if !timedOutNames.isEmpty {
+            return "Timed out waiting for \(timedOutNames.joined(separator: ", ")). Tap Retry Search to try again."
+        }
+        if !failedNames.isEmpty {
+            return "\(failedNames.joined(separator: ", ")) failed to respond. Tap Retry Search or check your connection."
+        }
+        return "None of your enabled Addons, Plugins, or Downloads returned a Stream for this \(context.episode == nil ? "Title" : "Episode"). Install an Addon or Plugin Repository in Sources."
+    }
+
+    private var sourceStatusStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(sourceStatuses) { chip in
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(chip.tint)
+                            .frame(width: 6, height: 6)
+                        Text(chip.label)
+                            .font(VesperFont.micro)
+                            .foregroundStyle(VesperTheme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(VesperTheme.surface, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(VesperTheme.border, lineWidth: 1)
+                    )
+                }
+            }
+        }
+    }
+
+    private func retrySearch() {
+        receivedStreams = []
+        rankedStreams = []
+        sourceStatuses = []
+        isFinished = false
+        downloadError = nil
+        feedbackMessage = nil
+        searchGeneration += 1
+    }
+
     private func consumeStreams() async {
-        guard !hasStarted else { return }
-        hasStarted = true
+        isFinished = false
+        sourceStatuses = []
         let aggregator = container.streamAggregator
         let title = context.title
         let episode = context.episode
@@ -497,6 +561,21 @@ struct StreamPickerSheet: View {
             if !batch.streams.isEmpty {
                 receivedStreams.append(contentsOf: batch.streams)
                 rankedStreams = container.rankStreams(receivedStreams)
+            }
+            if let outcome = batch.outcome, let name = batch.sourceName {
+                let chipID: String
+                switch batch.source {
+                case .addon(let id): chipID = "addon:\(id)"
+                case .plugin(let id): chipID = "plugin:\(id)"
+                case .localDownload: chipID = "local"
+                case .completion: chipID = "completion"
+                }
+                let chip = SourceStatusChip(id: chipID, name: name, outcome: outcome)
+                if let existingIndex = sourceStatuses.firstIndex(where: { $0.id == chipID }) {
+                    sourceStatuses[existingIndex] = chip
+                } else {
+                    sourceStatuses.append(chip)
+                }
             }
             if batch.isFinal {
                 isFinished = true
@@ -547,6 +626,34 @@ struct StreamPickerSheet: View {
                 downloadStates[stream.id] = nil
                 downloadError = error.localizedDescription
             }
+        }
+    }
+}
+
+private struct SourceStatusChip: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let outcome: StreamSourceOutcome
+
+    var label: String {
+        switch outcome {
+        case .loaded(let count):
+            return "\(name) · \(count)"
+        case .timedOut:
+            return "\(name) · Timed out"
+        case .failed:
+            return "\(name) · Failed"
+        }
+    }
+
+    var tint: Color {
+        switch outcome {
+        case .loaded(let count):
+            return count > 0 ? VesperTheme.success : VesperTheme.textTertiary
+        case .timedOut:
+            return VesperTheme.warning
+        case .failed:
+            return VesperTheme.danger
         }
     }
 }

@@ -6,7 +6,7 @@ public struct StremioAddonClient: Sendable {
     public let session: URLSession
     public let perAddonTimeout: TimeInterval
 
-    public init(session: URLSession = .shared, perAddonTimeout: TimeInterval = 8) {
+    public init(session: URLSession = .shared, perAddonTimeout: TimeInterval = 15) {
         self.session = session
         self.perAddonTimeout = perAddonTimeout
     }
