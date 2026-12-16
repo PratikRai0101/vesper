@@ -34,6 +34,7 @@ private struct StremioSearchHit: Identifiable, Hashable {
 private struct SearchTaskKey: Equatable {
     let query: String
     let apiKey: String
+    let baseURL: String
     let nonce: Int
 }
 
@@ -47,6 +48,7 @@ struct SearchView: View {
     @State private var stremioHits: [StremioSearchHit] = []
     @State private var isSearching = false
     @State private var errorMessage: String?
+    @State private var usingCinemetaFallback = false
     @State private var searchNonce = 0
     @State private var alertMessage: String?
 
@@ -60,7 +62,12 @@ struct SearchView: View {
     }
 
     private var taskKey: SearchTaskKey {
-        SearchTaskKey(query: query, apiKey: tmdbKey, nonce: searchNonce)
+        SearchTaskKey(
+            query: query,
+            apiKey: tmdbKey,
+            baseURL: container.profileManager.settings.tmdbBaseURL,
+            nonce: searchNonce
+        )
     }
 
     private var filteredResults: [Title] {
@@ -96,9 +103,18 @@ struct SearchView: View {
                         .font(VesperFont.caption)
                         .foregroundStyle(VesperTheme.textTertiary)
                 } else if !trimmedQuery.isEmpty {
-                    Text("TMDB API key not set — searching installed Stremio Catalog Addons instead.")
+                    Text("TMDB API key not set — searching Cinemeta catalog.")
                         .font(VesperFont.caption)
                         .foregroundStyle(VesperTheme.textTertiary)
+                }
+
+                if usingCinemetaFallback {
+                    VesperMessageBanner(
+                        tone: .warning,
+                        message: "TMDB unreachable — showing Cinemeta catalog",
+                        actionTitle: "Retry",
+                        action: { searchNonce += 1 }
+                    )
                 }
 
                 if let errorMessage {
@@ -126,7 +142,7 @@ struct SearchView: View {
                             .foregroundStyle(VesperTheme.textSecondary)
                     }
                     .padding(.vertical, 24)
-                } else if !tmdbKey.isEmpty {
+                } else if !tmdbKey.isEmpty || usingCinemetaFallback {
                     if filteredResults.isEmpty && !isSearching {
                         VesperEmptyState(
                             systemImage: "film",
@@ -269,6 +285,7 @@ struct SearchView: View {
             results = []
             stremioHits = []
             errorMessage = nil
+            usingCinemetaFallback = false
             isSearching = false
             return
         }
@@ -287,16 +304,41 @@ struct SearchView: View {
                 guard !Task.isCancelled else { return }
                 results = found
                 stremioHits = []
+                usingCinemetaFallback = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                do {
+                    let fallback = try await container.cinemetaClient.search(query: raw)
+                    guard !Task.isCancelled else { return }
+                    results = fallback
+                    stremioHits = []
+                    usingCinemetaFallback = true
+                    errorMessage = nil
+                } catch let fallbackError {
+                    guard !Task.isCancelled else { return }
+                    results = []
+                    stremioHits = []
+                    usingCinemetaFallback = false
+                    errorMessage = "TMDB search failed: \(error.localizedDescription) Cinemeta fallback failed: \(fallbackError.localizedDescription)"
+                }
+            }
+        } else {
+            do {
+                let fallback = try await container.cinemetaClient.search(query: raw)
+                guard !Task.isCancelled else { return }
+                results = fallback
+                stremioHits = []
+                usingCinemetaFallback = true
+                errorMessage = nil
             } catch {
                 guard !Task.isCancelled else { return }
                 results = []
-                errorMessage = error.localizedDescription
+                let hits = await searchStremioCatalogs(query: raw)
+                guard !Task.isCancelled else { return }
+                stremioHits = hits
+                usingCinemetaFallback = false
+                errorMessage = "Cinemeta search failed: \(error.localizedDescription)"
             }
-        } else {
-            results = []
-            let hits = await searchStremioCatalogs(query: raw)
-            guard !Task.isCancelled else { return }
-            stremioHits = hits
         }
 
         isSearching = false

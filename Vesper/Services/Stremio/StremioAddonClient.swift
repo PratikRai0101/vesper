@@ -14,7 +14,9 @@ public struct StremioAddonClient: Sendable {
     // MARK: - Manifest
 
     public func fetchManifest(from manifestURL: URL) async throws -> Addon {
-        let normalizedURL = Self.normalizedManifestURL(manifestURL)
+        let normalizedURL = AddonURLNormalizer.normalizedManifestURL(
+            AddonURLNormalizer.normalize(manifestURL.absoluteString) ?? manifestURL
+        )
         let data = try await fetchData(url: normalizedURL, allowNotFound: false)
         guard let data else { throw StremioError.invalidResponse }
         let json = try Self.jsonObject(from: data)
@@ -258,27 +260,6 @@ public struct StremioAddonClient: Sendable {
 
     // MARK: - URL construction
 
-    private static func normalizedManifestURL(_ url: URL) -> URL {
-        if url.lastPathComponent == "manifest.json" {
-            return url
-        }
-        if var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            var path = components.path
-            if path.isEmpty {
-                path = "/manifest.json"
-            } else if path.hasSuffix("/") {
-                path += "manifest.json"
-            } else {
-                path += "/manifest.json"
-            }
-            components.path = path
-            if let normalized = components.url {
-                return normalized
-            }
-        }
-        return url.appendingPathComponent("manifest.json")
-    }
-
     private func baseURL(for addon: Addon) -> URL {
         let url = addon.manifestURL
         if url.lastPathComponent == "manifest.json" {
@@ -336,6 +317,7 @@ public struct StremioAddonClient: Sendable {
         request.httpMethod = "GET"
         request.timeoutInterval = max(1, perAddonTimeout)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(AddonURLNormalizer.browserUserAgent, forHTTPHeaderField: "User-Agent")
 
         let data: Data
         let response: URLResponse

@@ -27,6 +27,7 @@ struct SourcesView: View {
     @State private var successMessage: String?
     @State private var pendingAddonDeletion: Addon?
     @State private var pendingRepositoryDeletion: PluginRepository?
+    @State private var showImportSheet = false
 
     private var addons: [Addon] {
         container.profileManager.addons.sorted {
@@ -47,6 +48,24 @@ struct SourcesView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("One-Tap Import")
+                            .font(VesperFont.headline)
+                            .foregroundStyle(VesperTheme.textPrimary)
+                        Text("Import Addons and Plugin Repositories from a Nuvio backup, Stremio account, or pasted URLs.")
+                            .font(VesperFont.caption)
+                            .foregroundStyle(VesperTheme.textSecondary)
+                    }
+                    Spacer(minLength: 8)
+                    Button {
+                        showImportSheet = true
+                    } label: {
+                        Label("Import", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(VesperPrimaryButtonStyle())
+                }
+
                 Picker("Source type", selection: $selectedTab) {
                     ForEach(SourcesTab.allCases) { tab in
                         Text(tab.title).tag(tab)
@@ -115,6 +134,9 @@ struct SourcesView: View {
             Button("Cancel", role: .cancel) {}
         } message: { repository in
             Text("Removing this Plugin Repository also removes its installed Plugins from this iPad.")
+        }
+        .sheet(isPresented: $showImportSheet) {
+            ImportSourcesSheet()
         }
     }
 

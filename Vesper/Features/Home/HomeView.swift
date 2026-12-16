@@ -14,6 +14,7 @@ struct HomeView: View {
 
     @State private var isLoadingTMDB = false
     @State private var isLoadingStremio = false
+    @State private var usingCinemetaFallback = false
     @State private var isAggregatingTitleID: String?
     @State private var resolvingPreviewID: String?
     @State private var tmdbError: String?
@@ -30,6 +31,10 @@ struct HomeView: View {
     }
 
     private var hasTMDBKey: Bool { !tmdbKey.isEmpty }
+
+    private var tmdbLoadKey: String {
+        "\(tmdbKey)|\(container.profileManager.settings.tmdbBaseURL)"
+    }
 
     private var stremioLoadKey: String {
         container.profileManager.addons.map { addon in
@@ -72,6 +77,16 @@ struct HomeView: View {
                     VesperMessageBanner(
                         tone: .error,
                         message: tmdbError,
+                        actionTitle: "Retry",
+                        action: { Task { await loadTMDB() } }
+                    )
+                    .padding(.horizontal, 24)
+                }
+
+                if usingCinemetaFallback {
+                    VesperMessageBanner(
+                        tone: .warning,
+                        message: "TMDB unreachable — showing Cinemeta catalog",
                         actionTitle: "Retry",
                         action: { Task { await loadTMDB() } }
                     )
@@ -172,7 +187,7 @@ struct HomeView: View {
         .background(VesperTheme.canvas.ignoresSafeArea())
         .navigationTitle("Home")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: tmdbKey) {
+        .task(id: tmdbLoadKey) {
             await loadTMDB()
         }
         .task(id: stremioLoadKey) {
@@ -259,7 +274,7 @@ struct HomeView: View {
     }
 
     private var displayHeroTitles: [Title] {
-        if hasTMDBKey, !heroTitles.isEmpty {
+        if !heroTitles.isEmpty {
             return heroTitles
         }
         var seen = Set<String>()
@@ -307,7 +322,8 @@ struct HomeView: View {
             topRated = []
             heroTitles = []
             tmdbError = nil
-            isLoadingTMDB = false
+            usingCinemetaFallback = false
+            await loadCinemetaFallback()
             return
         }
 
@@ -328,8 +344,22 @@ struct HomeView: View {
         )
         guard !Task.isCancelled else { return }
 
-        switch trending {
-        case .success(let titles):
+        let moviesTitles = try? movies.get()
+        let seriesTitles = try? series.get()
+        let topTitles = try? top.get()
+
+        var primaryFailure: String?
+        if case .failure(let error) = trending {
+            primaryFailure = error.localizedDescription
+        }
+
+        if primaryFailure != nil || (moviesTitles == nil && seriesTitles == nil && topTitles == nil) {
+            await loadCinemetaFallback(fallbackFailureMessage: primaryFailure)
+            return
+        }
+
+        usingCinemetaFallback = false
+        if case .success(let titles) = trending {
             trendingTitles = titles
             let candidates = Array(
                 titles.filter { $0.backdropPath != nil || $0.posterPath != nil }.prefix(5)
@@ -341,13 +371,38 @@ struct HomeView: View {
                     heroTitles = enriched
                 }
             }
-        case .failure(let error):
-            tmdbError = error.localizedDescription
         }
 
-        popularMovies = (try? movies.get()) ?? []
-        popularSeries = (try? series.get()) ?? []
-        topRated = (try? top.get()) ?? []
+        popularMovies = moviesTitles ?? []
+        popularSeries = seriesTitles ?? []
+        topRated = topTitles ?? []
+        tmdbError = nil
+        isLoadingTMDB = false
+    }
+
+    private func loadCinemetaFallback(fallbackFailureMessage: String? = nil) async {
+        isLoadingTMDB = true
+        let client = container.cinemetaClient
+        do {
+            let shelves = try await client.homeShelves(limit: 20)
+            guard !Task.isCancelled else { return }
+            let movies = shelves.movies
+            let series = shelves.series
+            trendingTitles = movies
+            popularMovies = movies
+            popularSeries = series
+            topRated = []
+            let candidates = Array(
+                movies.filter { $0.backdropPath != nil || $0.posterPath != nil }.prefix(5)
+            )
+            heroTitles = candidates
+            usingCinemetaFallback = true
+            tmdbError = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            usingCinemetaFallback = false
+            tmdbError = fallbackFailureMessage ?? error.localizedDescription
+        }
         isLoadingTMDB = false
     }
 
@@ -565,6 +620,20 @@ struct HomeView: View {
         }
     }
 
+    private func resolvePlayableTitle(_ title: Title) async -> Title {
+        let imdbID = title.externalIDs.imdbID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let imdbID, !imdbID.isEmpty { return title }
+        guard !tmdbKey.isEmpty, title.tmdbID > 0 else { return title }
+        if let details = try? await container.tmdbClient.titleDetails(
+            tmdbID: title.tmdbID,
+            kind: title.kind
+        ) {
+            return details.title
+        }
+        return title
+    }
+
     private func handleHeroPlay(_ title: Title) {
         if title.kind == .series {
             router.push(title)
@@ -572,19 +641,45 @@ struct HomeView: View {
         }
         let mode = container.profileManager.activeProfile?.playbackPreferences.streamStartMode
             ?? .picker
+        let needsEnrichment = (title.externalIDs.imdbID?
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            && hasTMDBKey
+            && title.tmdbID > 0
+
         if mode == .picker {
-            pickerContext = StreamPickerContext(
-                title: title,
-                episode: nil,
-                nextEpisode: nil,
-                purpose: .play
-            )
+            if needsEnrichment {
+                guard isAggregatingTitleID == nil else { return }
+                isAggregatingTitleID = title.id
+                Task {
+                    let enriched = await resolvePlayableTitle(title)
+                    isAggregatingTitleID = nil
+                    guard !Task.isCancelled else { return }
+                    pickerContext = StreamPickerContext(
+                        title: enriched,
+                        episode: nil,
+                        nextEpisode: nil,
+                        purpose: .play
+                    )
+                }
+            } else {
+                pickerContext = StreamPickerContext(
+                    title: title,
+                    episode: nil,
+                    nextEpisode: nil,
+                    purpose: .play
+                )
+            }
             return
         }
         guard isAggregatingTitleID == nil else { return }
         isAggregatingTitleID = title.id
         Task {
-            let ranked = await container.collectRankedStreams(for: title)
+            let targetTitle = await resolvePlayableTitle(title)
+            guard !Task.isCancelled else {
+                isAggregatingTitleID = nil
+                return
+            }
+            let ranked = await container.collectRankedStreams(for: targetTitle)
             isAggregatingTitleID = nil
             guard !Task.isCancelled else { return }
             let outcome = StreamStartPolicy.decide(
@@ -594,7 +689,7 @@ struct HomeView: View {
             switch outcome {
             case .autoPlay(let stream, let available):
                 await container.startPlayback(
-                    title: title,
+                    title: targetTitle,
                     episode: nil,
                     nextEpisode: nil,
                     initialStream: stream,
@@ -602,7 +697,7 @@ struct HomeView: View {
                 )
             case .openPicker(let message):
                 pickerContext = StreamPickerContext(
-                    title: title,
+                    title: targetTitle,
                     episode: nil,
                     nextEpisode: nil,
                     purpose: .play,

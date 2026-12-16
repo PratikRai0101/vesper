@@ -9,6 +9,7 @@ struct TitleDetailView: View {
 
     @State private var details: TitleDetails?
     @State private var isLoadingDetails = false
+    @State private var usingCinemetaFallback = false
     @State private var detailsError: String?
     @State private var selectedSeason: Int?
     @State private var episodes: [Episode] = []
@@ -111,6 +112,15 @@ struct TitleDetailView: View {
                         )
                     }
 
+                    if usingCinemetaFallback {
+                        VesperMessageBanner(
+                            tone: .warning,
+                            message: "TMDB unreachable — showing Cinemeta catalog",
+                            actionTitle: "Retry",
+                            action: { Task { await loadDetails(force: true) } }
+                        )
+                    }
+
                     if let detailsError {
                         VStack(alignment: .leading, spacing: 10) {
                             VesperMessageBanner(
@@ -119,7 +129,7 @@ struct TitleDetailView: View {
                                 actionTitle: "Retry",
                                 action: { Task { await loadDetails(force: true) } }
                             )
-                            if tmdbKeyEmpty {
+                            if tmdbKeyEmpty && !usingCinemetaFallback {
                                 Button {
                                     router.open(.settings)
                                 } label: {
@@ -487,7 +497,12 @@ struct TitleDetailView: View {
                 }
             )
         } else if episodes.isEmpty {
-            if detailsError == nil && !tmdbKeyEmpty && details != nil {
+            if usingCinemetaFallback && details != nil {
+                Text("No Episodes are available for this season.")
+                    .font(VesperFont.callout)
+                    .foregroundStyle(VesperTheme.textSecondary)
+                    .padding(.vertical, 8)
+            } else if detailsError == nil && !tmdbKeyEmpty && details != nil {
                 Text("No Episodes are available for this season.")
                     .font(VesperFont.callout)
                     .foregroundStyle(VesperTheme.textSecondary)
@@ -660,47 +675,121 @@ struct TitleDetailView: View {
     // MARK: - Loading
 
     private func loadDetails(force: Bool = false) async {
-        if !force, details != nil || isLoadingDetails { return }
+        if isLoadingDetails { return }
+        if !force, details != nil { return }
         isLoadingDetails = true
         detailsError = nil
+
+        let imdbID = title.externalIDs.imdbID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !tmdbKeyEmpty && title.tmdbID > 0 {
+            do {
+                let loaded = try await container.tmdbClient.titleDetails(
+                    tmdbID: title.tmdbID,
+                    kind: title.kind
+                )
+                guard !Task.isCancelled else {
+                    isLoadingDetails = false
+                    return
+                }
+                usingCinemetaFallback = false
+                await applyLoadedDetails(loaded)
+                isLoadingDetails = false
+                return
+            } catch let tmdbError {
+                guard !Task.isCancelled else {
+                    isLoadingDetails = false
+                    return
+                }
+                await loadCinemetaDetails(
+                    imdbID: imdbID,
+                    fallbackFailureMessage: tmdbError.localizedDescription
+                )
+                return
+            }
+        }
+
+        await loadCinemetaDetails(imdbID: imdbID, fallbackFailureMessage: nil)
+    }
+
+    private func applyLoadedDetails(_ loaded: TitleDetails) async {
+        details = loaded
+
+        if loaded.title.kind == .series {
+            let seasons = loaded.seasons
+            let resumeSeason: Int? = container.profileManager.watchProgress
+                .compactMap { item -> Int? in
+                    guard item.target.titleID == loaded.title.id,
+                          !item.isCompleted,
+                          item.positionSeconds > 0 else { return nil }
+                    if case .episode(_, let season, _) = item.target {
+                        return season
+                    }
+                    return nil
+                }
+                .first
+            let preferred = resumeSeason
+                .flatMap { number in seasons.first(where: { $0.seasonNumber == number }) }
+                ?? seasons.first(where: { $0.seasonNumber > 0 })
+                ?? seasons.first
+            if let preferred {
+                selectedSeason = preferred.seasonNumber
+                await loadEpisodes(
+                    season: preferred.seasonNumber,
+                    tmdbID: loaded.title.tmdbID
+                )
+            }
+        }
+    }
+
+    private func loadCinemetaDetails(
+        imdbID: String?,
+        fallbackFailureMessage: String?
+    ) async {
         do {
-            let loaded = try await container.tmdbClient.titleDetails(
-                tmdbID: title.tmdbID,
-                kind: title.kind
-            )
+            let loaded: TitleDetails?
+            if let imdbID, !imdbID.isEmpty {
+                loaded = try await container.cinemetaClient.titleDetails(
+                    imdbID: imdbID,
+                    kind: title.kind
+                )
+            } else {
+                loaded = try await container.cinemetaClient.titleDetails(matching: title)
+            }
+            guard let loaded else {
+                detailsError = fallbackFailureMessage ?? CinemetaFallbackError.metaUnavailable.localizedDescription
+                isLoadingDetails = false
+                return
+            }
             guard !Task.isCancelled else {
                 isLoadingDetails = false
                 return
             }
-            details = loaded
 
-            if loaded.title.kind == .series {
-                let seasons = loaded.seasons
-                let resumeSeason: Int? = container.profileManager.watchProgress
-                    .compactMap { item -> Int? in
-                        guard item.target.titleID == loaded.title.id,
-                              !item.isCompleted,
-                              item.positionSeconds > 0 else { return nil }
-                        if case .episode(_, let season, _) = item.target {
-                            return season
-                        }
-                        return nil
-                    }
-                    .first
-                let preferred = resumeSeason
-                    .flatMap { number in seasons.first(where: { $0.seasonNumber == number }) }
-                    ?? seasons.first(where: { $0.seasonNumber > 0 })
-                    ?? seasons.first
-                if let preferred {
-                    selectedSeason = preferred.seasonNumber
-                    await loadEpisodes(
-                        season: preferred.seasonNumber,
-                        tmdbID: loaded.title.tmdbID
-                    )
-                }
+            var mergedTitle = loaded.title
+            if title.tmdbID != 0 {
+                mergedTitle.tmdbID = title.tmdbID
             }
+            if mergedTitle.externalIDs.imdbID == nil, let imdbID {
+                mergedTitle.externalIDs.imdbID = imdbID
+            }
+            let merged = TitleDetails(
+                title: mergedTitle,
+                cast: loaded.cast,
+                logoPath: loaded.logoPath,
+                trailerYouTubeKey: loaded.trailerYouTubeKey,
+                seasons: loaded.seasons
+            )
+            usingCinemetaFallback = true
+            detailsError = nil
+            await applyLoadedDetails(merged)
         } catch {
-            detailsError = error.localizedDescription
+            guard !Task.isCancelled else {
+                isLoadingDetails = false
+                return
+            }
+            detailsError = fallbackFailureMessage ?? error.localizedDescription
         }
         isLoadingDetails = false
     }
@@ -709,10 +798,15 @@ struct TitleDetailView: View {
         isLoadingEpisodes = true
         episodesError = nil
         do {
-            let loaded = try await container.tmdbClient.seasonEpisodes(
-                tmdbID: tmdbID,
-                seasonNumber: season
-            )
+            let loaded: [Episode]
+            if usingCinemetaFallback || tmdbKeyEmpty || tmdbID <= 0 {
+                loaded = try await loadCinemetaEpisodes(season: season)
+            } else {
+                loaded = try await container.tmdbClient.seasonEpisodes(
+                    tmdbID: tmdbID,
+                    seasonNumber: season
+                )
+            }
             guard !Task.isCancelled else {
                 isLoadingEpisodes = false
                 return
@@ -732,6 +826,20 @@ struct TitleDetailView: View {
                 isLoadingEpisodes = false
             }
         }
+    }
+
+    private func loadCinemetaEpisodes(season: Int) async throws -> [Episode] {
+        var targetTitle = currentTitle
+        guard let imdbID = targetTitle.externalIDs.imdbID?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !imdbID.isEmpty else {
+            throw CinemetaFallbackError.missingIMDbID
+        }
+        targetTitle.externalIDs.imdbID = imdbID
+        return try await container.cinemetaClient.seasonEpisodes(
+            for: targetTitle,
+            seasonNumber: season
+        )
     }
 
     private func selectSeason(_ seasonNumber: Int) {
@@ -774,6 +882,8 @@ struct TitleDetailView: View {
                 noticeMessage = "Episodes are still loading. Try again in a moment."
             } else if let episodesError {
                 noticeMessage = episodesError
+            } else if usingCinemetaFallback {
+                noticeMessage = "No Episodes are available for this season."
             } else if detailsError != nil || tmdbKeyEmpty {
                 noticeMessage = "Add your TMDB API key in Settings to load Seasons & Episodes for this Series."
             } else {

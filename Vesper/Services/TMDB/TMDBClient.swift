@@ -6,34 +6,106 @@ public struct TMDBClient: Sendable {
     public static let defaultBaseURL = URL(string: "https://api.themoviedb.org/3")!
 
     public let session: URLSession
-    public let baseURL: URL
+    public var baseURL: URL { baseURLProvider() ?? TMDBClient.defaultBaseURL }
     public let language: String
+    public let maxAttempts: Int
+    public let retryDelay: TimeInterval
+    public let requestTimeout: TimeInterval
     private let apiKeyProvider: @Sendable () -> String?
+    private let baseURLProvider: @Sendable () -> URL?
+    private let responseCache: TMDBResponseCache
+    private let cacheEnabled: Bool
 
     public init(
         session: URLSession = .shared,
         baseURL: URL = TMDBClient.defaultBaseURL,
         language: String = "en-US",
-        apiKeyProvider: @escaping @Sendable () -> String?
+        apiKeyProvider: @escaping @Sendable () -> String?,
+        maxAttempts: Int = 3,
+        retryDelay: TimeInterval = 0.35,
+        requestTimeout: TimeInterval = 12,
+        responseCache: TMDBResponseCache = TMDBResponseCache(),
+        cacheEnabled: Bool = true
+    ) {
+        self.init(
+            session: session,
+            language: language,
+            apiKeyProvider: apiKeyProvider,
+            baseURLProvider: { baseURL },
+            maxAttempts: maxAttempts,
+            retryDelay: retryDelay,
+            requestTimeout: requestTimeout,
+            responseCache: responseCache,
+            cacheEnabled: cacheEnabled
+        )
+    }
+
+    public init(
+        session: URLSession = .shared,
+        language: String = "en-US",
+        apiKeyProvider: @escaping @Sendable () -> String?,
+        baseURLProvider: @escaping @Sendable () -> URL?,
+        maxAttempts: Int = 3,
+        retryDelay: TimeInterval = 0.35,
+        requestTimeout: TimeInterval = 12,
+        responseCache: TMDBResponseCache = TMDBResponseCache(),
+        cacheEnabled: Bool = true
     ) {
         self.session = session
-        self.baseURL = baseURL
         self.language = language
         self.apiKeyProvider = apiKeyProvider
+        self.baseURLProvider = baseURLProvider
+        self.maxAttempts = max(1, maxAttempts)
+        self.retryDelay = max(0, retryDelay)
+        self.requestTimeout = max(0.1, requestTimeout)
+        self.responseCache = responseCache
+        self.cacheEnabled = cacheEnabled
     }
 
     public init(
         session: URLSession = .shared,
         baseURL: URL = TMDBClient.defaultBaseURL,
         language: String = "en-US",
-        apiKey: String
+        apiKey: String,
+        maxAttempts: Int = 3,
+        retryDelay: TimeInterval = 0.35,
+        requestTimeout: TimeInterval = 12,
+        responseCache: TMDBResponseCache = TMDBResponseCache(),
+        cacheEnabled: Bool = true
     ) {
         self.init(
             session: session,
             baseURL: baseURL,
             language: language,
-            apiKeyProvider: { apiKey }
+            apiKeyProvider: { apiKey },
+            maxAttempts: maxAttempts,
+            retryDelay: retryDelay,
+            requestTimeout: requestTimeout,
+            responseCache: responseCache,
+            cacheEnabled: cacheEnabled
         )
+    }
+
+    /// Resolves a user-configured TMDB base URL, falling back to the canonical
+    /// API endpoint when the setting is empty or malformed.
+    public static func resolvedBaseURL(from raw: String?) -> URL {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else {
+            return defaultBaseURL
+        }
+        return url
+    }
+
+    /// Detects TMDB v4 Read Access Tokens (JWTs) so they can be sent as
+    /// `Authorization: Bearer` instead of a v3 `api_key` query parameter.
+    static func isV4Token(_ token: String) -> Bool {
+        if token.hasPrefix("eyJ") { return true }
+        if token.filter({ $0 == "." }).count >= 2 { return true }
+        return token.count > 45
     }
 
     // MARK: - Catalog lists
@@ -187,16 +259,18 @@ public struct TMDBClient: Sendable {
             throw TMDBError.missingAPIKey
         }
 
+        let isV4 = Self.isV4Token(apiKey)
         let trimmedBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let trimmedPath = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard var components = URLComponents(string: "\(trimmedBase)/\(trimmedPath)") else {
             throw TMDBError.invalidURL
         }
 
-        var items = [
-            URLQueryItem(name: "api_key", value: apiKey),
-            URLQueryItem(name: "language", value: language)
-        ]
+        var items: [URLQueryItem] = []
+        if !isV4 {
+            items.append(URLQueryItem(name: "api_key", value: apiKey))
+        }
+        items.append(URLQueryItem(name: "language", value: language))
         items.append(contentsOf: queryItems)
         components.queryItems = items
 
@@ -204,25 +278,63 @@ public struct TMDBClient: Sendable {
             throw TMDBError.invalidURL
         }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            throw error
+        let cacheKey = "\(url.absoluteString)|\(isV4 ? "bearer:\(apiKey)" : "v3")"
+        if cacheEnabled, let cachedData = await responseCache.data(for: cacheKey) {
+            return try Self.decodeJSON(cachedData)
         }
 
-        guard let http = response as? HTTPURLResponse else {
-            throw TMDBError.invalidResponse
-        }
-        guard (200...299).contains(http.statusCode) else {
-            throw TMDBError.httpStatus(http.statusCode)
+        let attempts = max(1, maxAttempts)
+        var lastError: Error?
+
+        for attempt in 1...attempts {
+            if Task.isCancelled { throw CancellationError() }
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.timeoutInterval = requestTimeout
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            if isV4 {
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    throw TMDBError.invalidResponse
+                }
+                if (200...299).contains(http.statusCode) {
+                    let dictionary = try Self.decodeJSON(data)
+                    if cacheEnabled {
+                        await responseCache.store(data, for: cacheKey)
+                    }
+                    return dictionary
+                }
+
+                let error = TMDBError.httpStatus(http.statusCode)
+                if Self.isRetryableStatus(http.statusCode), attempt < attempts {
+                    lastError = error
+                    await sleepBeforeRetry(attempt: attempt)
+                    continue
+                }
+                throw error
+            } catch let error as TMDBError {
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Self.isTransientNetworkError(error), attempt < attempts {
+                    lastError = error
+                    await sleepBeforeRetry(attempt: attempt)
+                    continue
+                }
+                throw error
+            }
         }
 
+        throw lastError ?? TMDBError.invalidResponse
+    }
+
+    private static func decodeJSON(_ data: Data) throws -> [String: Any] {
         let decoded: Any
         do {
             decoded = try JSONSerialization.jsonObject(with: data)
@@ -233,6 +345,54 @@ public struct TMDBClient: Sendable {
             throw TMDBError.invalidResponse
         }
         return dictionary
+    }
+
+    private static func isRetryableStatus(_ statusCode: Int) -> Bool {
+        switch statusCode {
+        case 429, 500, 502, 503, 504:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isTransientNetworkError(_ error: Error) -> Bool {
+        let code: URLError.Code?
+        if let urlError = error as? URLError {
+            code = urlError.code
+        } else {
+            let nsError = error as NSError
+            code = nsError.domain == NSURLErrorDomain
+                ? URLError.Code(rawValue: nsError.code)
+                : nil
+        }
+        guard let code else { return false }
+        switch code {
+        case .timedOut,
+             .networkConnectionLost,
+             .cannotConnectToHost,
+             .dnsLookupFailed,
+             .cannotFindHost,
+             .notConnectedToInternet:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func sleepBeforeRetry(attempt: Int) async {
+        let delay: TimeInterval
+        if abs(retryDelay - 0.35) < 0.0001 {
+            delay = attempt == 1 ? 0.35 : 0.8
+        } else {
+            delay = retryDelay * Double(attempt)
+        }
+        guard delay > 0 else { return }
+        do {
+            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        } catch {
+            return
+        }
     }
 
     // MARK: - Mapping

@@ -28,6 +28,8 @@ public enum ProfileManagerError: Error, LocalizedError, Equatable {
 @Observable
 public final class ProfileManager {
     @ObservationIgnored private let store: LocalStore
+    @ObservationIgnored private var sharedMutationInFlight = false
+    @ObservationIgnored private var sharedMutationWaiters: [CheckedContinuation<Void, Never>] = []
 
     public private(set) var profiles: [Profile] = []
     public private(set) var activeProfileID: UUID?
@@ -432,9 +434,30 @@ public final class ProfileManager {
 
     private func mutateSharedState(_ transform: (inout SharedState) -> Void) async throws {
         try await ensureBootstrapped()
+        await acquireSharedMutationLock()
+        defer { releaseSharedMutationLock() }
         var state = sharedState
         transform(&state)
         try await store.saveSharedState(state)
         sharedState = state
+    }
+
+    private func acquireSharedMutationLock() async {
+        if !sharedMutationInFlight {
+            sharedMutationInFlight = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            sharedMutationWaiters.append(continuation)
+        }
+    }
+
+    private func releaseSharedMutationLock() {
+        if sharedMutationWaiters.isEmpty {
+            sharedMutationInFlight = false
+        } else {
+            let next = sharedMutationWaiters.removeFirst()
+            next.resume()
+        }
     }
 }

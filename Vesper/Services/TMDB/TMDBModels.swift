@@ -119,10 +119,10 @@ public enum TMDBImageURL {
     }
 
     private static func imageURL(_ path: String?, size: String) -> URL? {
-        guard let path, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
-        }
-        if path.hasPrefix("http://") || path.hasPrefix("https://") {
+        guard let rawPath = path else { return nil }
+        let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return nil }
+        if path.lowercased().hasPrefix("http://") || path.lowercased().hasPrefix("https://") {
             return URL(string: path)
         }
         let normalizedSize = size.hasSuffix("/") ? String(size.dropLast()) : size

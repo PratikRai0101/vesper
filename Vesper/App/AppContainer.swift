@@ -123,6 +123,7 @@ final class AppContainer {
     let localStore: LocalStore
     let profileManager: ProfileManager
     let tmdbClient: TMDBClient
+    let cinemetaClient: CinemetaFallbackClient
     let stremioClient: StremioAddonClient
     let jsPluginRuntime: JSPluginRuntime
     let pluginRepositoryManager: PluginRepositoryManager
@@ -195,12 +196,20 @@ final class AppContainer {
             downloadsDirectory: resolvedDownloadsDirectory
         )
 
+        let tmdb = TMDBClient(
+            apiKeyProvider: { box.settings.tmdbAPIKey },
+            baseURLProvider: {
+                TMDBClient.resolvedBaseURL(from: box.settings.tmdbBaseURL)
+            }
+        )
+
         let aggregator = StreamAggregator(
             profileManager: manager,
             stremioClient: stremioClient,
             pluginRuntime: pluginRuntime,
             pluginRepositoryManager: repoManager,
-            downloadManager: downloader
+            downloadManager: downloader,
+            tmdbClient: tmdb
         )
 
         let config: TrackerClientConfiguration
@@ -219,7 +228,8 @@ final class AppContainer {
         self.localStore = store
         self.profileManager = manager
         self.settingsBox = box
-        self.tmdbClient = TMDBClient(apiKeyProvider: { box.settings.tmdbAPIKey })
+        self.tmdbClient = tmdb
+        self.cinemetaClient = CinemetaFallbackClient(stremioClient: stremioClient)
         self.stremioClient = stremioClient
         self.jsPluginRuntime = pluginRuntime
         self.pluginRepositoryManager = repoManager
@@ -312,7 +322,13 @@ final class AppContainer {
     func validateTMDBKey(_ rawKey: String) async -> TMDBKeyValidation {
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return .empty }
-        let client = TMDBClient(apiKey: key)
+        let baseURL = TMDBClient.resolvedBaseURL(from: profileManager.settings.tmdbBaseURL)
+        let client = TMDBClient(
+            baseURL: baseURL,
+            apiKey: key,
+            maxAttempts: 1,
+            requestTimeout: 12
+        )
         do {
             _ = try await client.trending(kind: .movie, page: 1)
             return .valid
@@ -338,11 +354,7 @@ final class AppContainer {
 
     @discardableResult
     func installAddon(from rawURL: String) async throws -> Addon {
-        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              url.host != nil else {
+        guard let url = AddonURLNormalizer.manifestURL(from: rawURL) else {
             throw AppContainerError.invalidURL
         }
         var addon = try await stremioClient.fetchManifest(from: url)
@@ -357,11 +369,7 @@ final class AppContainer {
 
     @discardableResult
     func addPluginRepository(from rawURL: String) async throws -> PluginRepository {
-        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              url.host != nil else {
+        guard let url = AddonURLNormalizer.normalize(rawURL) else {
             throw AppContainerError.invalidURL
         }
         let repository = PluginRepository(

@@ -23,6 +23,8 @@ struct SettingsView: View {
     @State private var revealTMDBKey = false
     @State private var tmdbValidation: TMDBKeyValidation = .empty
     @State private var didLoadTMDBKey = false
+    @State private var tmdbBaseURLInput = AppSettings.defaultTMDBBaseURL
+    @State private var showAdvancedTMDB = false
 
     @State private var networkSnapshot = P2PNetworkSnapshot()
 
@@ -76,7 +78,9 @@ struct SettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             guard !didLoadTMDBKey else { return }
-            tmdbKeyInput = container.profileManager.settings.tmdbAPIKey
+            let settings = container.profileManager.settings
+            tmdbKeyInput = settings.tmdbAPIKey
+            tmdbBaseURLInput = settings.tmdbBaseURL
             didLoadTMDBKey = true
         }
         .task {
@@ -352,6 +356,64 @@ struct SettingsView: View {
 
                         Spacer(minLength: 0)
                     }
+
+                    Divider()
+                        .overlay(VesperTheme.borderSubtle)
+
+                    DisclosureGroup(isExpanded: $showAdvancedTMDB) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("TMDB Base URL")
+                                .font(VesperFont.callout)
+                                .foregroundStyle(VesperTheme.textPrimary)
+
+                            TextField(AppSettings.defaultTMDBBaseURL, text: $tmdbBaseURLInput)
+                                .font(VesperFont.body)
+                                .foregroundStyle(VesperTheme.textPrimary)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .keyboardType(.URL)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 11)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(VesperTheme.surfaceElevated)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(VesperTheme.border, lineWidth: 1)
+                                )
+
+                            Text("Point to a TMDB v3 mirror or proxy if your network throttles api.themoviedb.org. Leave the default unless you use a custom mirror.")
+                                .font(VesperFont.caption)
+                                .foregroundStyle(VesperTheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    saveTMDBBaseURL()
+                                } label: {
+                                    Label("Save Base URL", systemImage: "checkmark.circle")
+                                }
+                                .buttonStyle(VesperSecondaryButtonStyle(tint: VesperTheme.accent))
+
+                                Button {
+                                    tmdbBaseURLInput = AppSettings.defaultTMDBBaseURL
+                                    saveTMDBBaseURL()
+                                } label: {
+                                    Label("Reset to Default", systemImage: "arrow.counterclockwise")
+                                }
+                                .buttonStyle(VesperSecondaryButtonStyle())
+
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .padding(.top, 10)
+                    } label: {
+                        Label("Advanced: TMDB Base URL", systemImage: "gearshape.2")
+                            .font(VesperFont.callout)
+                            .foregroundStyle(VesperTheme.textSecondary)
+                    }
+                    .tint(VesperTheme.accent)
                 }
             }
         }
@@ -1032,6 +1094,24 @@ struct SettingsView: View {
         }
     }
 
+    private func saveTMDBBaseURL() {
+        let trimmed = tmdbBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = trimmed.isEmpty ? AppSettings.defaultTMDBBaseURL : trimmed
+        tmdbBaseURLInput = resolved
+        Task {
+            try? await container.updateSettings { $0.tmdbBaseURL = resolved }
+            let key = container.profileManager.settings.tmdbAPIKey
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else {
+                tmdbValidation = .empty
+                return
+            }
+            tmdbValidation = .checking
+            let result = await container.validateTMDBKey(key)
+            tmdbValidation = result
+        }
+    }
+
     private func exportBackup() {
         backupError = nil
         backupMessage = nil
@@ -1063,6 +1143,7 @@ struct SettingsView: View {
                     let data = try Data(contentsOf: url)
                     try await container.importBackup(data)
                     tmdbKeyInput = container.profileManager.settings.tmdbAPIKey
+                    tmdbBaseURLInput = container.profileManager.settings.tmdbBaseURL
                     didLoadTMDBKey = true
                     backupError = nil
                     backupMessage = "Backup restored. Profiles, Library, Watch Progress, Sources, and Settings were replaced."

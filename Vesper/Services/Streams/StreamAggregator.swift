@@ -30,6 +30,7 @@ public struct StreamAggregator: Sendable {
     private let pluginRepositoryManager: PluginRepositoryManager
     private let downloadManager: DownloadManager?
     private let perSourceTimeout: TimeInterval
+    private let tmdbClient: TMDBClient?
 
     public init(
         profileManager: ProfileManager,
@@ -37,7 +38,8 @@ public struct StreamAggregator: Sendable {
         pluginRuntime: JSPluginRuntime = JSPluginRuntime(),
         pluginRepositoryManager: PluginRepositoryManager = PluginRepositoryManager(),
         downloadManager: DownloadManager? = nil,
-        perSourceTimeout: TimeInterval = 8
+        perSourceTimeout: TimeInterval = 8,
+        tmdbClient: TMDBClient? = nil
     ) {
         self.profileManager = profileManager
         self.stremioClient = stremioClient
@@ -45,6 +47,7 @@ public struct StreamAggregator: Sendable {
         self.pluginRepositoryManager = pluginRepositoryManager
         self.downloadManager = downloadManager
         self.perSourceTimeout = max(0.05, perSourceTimeout)
+        self.tmdbClient = tmdbClient
     }
 
     public func streams(for title: Title, episode: Episode? = nil) -> AsyncStream<StreamBatch> {
@@ -75,10 +78,30 @@ public struct StreamAggregator: Sendable {
                 }
 
                 let type = title.kind == .movie ? "movie" : "series"
-                let imdbID = title.externalIDs.imdbID?
+                var resolvedIMDbID = title.externalIDs.imdbID?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
+                if resolvedIMDbID?.isEmpty == true {
+                    resolvedIMDbID = nil
+                }
+
+                if resolvedIMDbID == nil,
+                   let tmdbClient,
+                   title.tmdbID > 0 {
+                    resolvedIMDbID = await Self.resolveIMDbID(
+                        tmdbClient: tmdbClient,
+                        tmdbID: title.tmdbID,
+                        kind: title.kind,
+                        timeout: 4
+                    )
+                }
+
+                var resolvedTitle = title
+                if let resolvedIMDbID, !resolvedIMDbID.isEmpty {
+                    resolvedTitle.externalIDs.imdbID = resolvedIMDbID
+                }
+
                 let baseID: String
-                if let imdbID, !imdbID.isEmpty {
+                if let imdbID = resolvedIMDbID, !imdbID.isEmpty {
                     baseID = imdbID
                 } else {
                     baseID = "tmdb:\(title.tmdbID)"
@@ -111,7 +134,7 @@ public struct StreamAggregator: Sendable {
                         group.addTask {
                             let streams = await self.fetchPluginStreams(
                                 plugin: plugin,
-                                title: title,
+                                title: resolvedTitle,
                                 episode: episode
                             )
                             if streams.isEmpty { return nil }
@@ -193,6 +216,38 @@ public struct StreamAggregator: Sendable {
             }
         }
         return result ?? []
+    }
+
+    private static func resolveIMDbID(
+        tmdbClient: TMDBClient,
+        tmdbID: Int,
+        kind: TitleKind,
+        timeout: TimeInterval
+    ) async -> String? {
+        await withTaskGroup(of: String?.self) { group in
+            group.addTask {
+                do {
+                    let details = try await tmdbClient.titleDetails(tmdbID: tmdbID, kind: kind)
+                    let imdbID = details.title.externalIDs.imdbID?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let imdbID, !imdbID.isEmpty else { return nil }
+                    return imdbID
+                } catch {
+                    return nil
+                }
+            }
+            group.addTask {
+                let nanoseconds = UInt64(max(0.001, timeout) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanoseconds)
+                return nil
+            }
+            guard let first = await group.next() else {
+                group.cancelAll()
+                return nil
+            }
+            group.cancelAll()
+            return first
+        }
     }
 
     private static func runWithTimeout<T: Sendable>(
