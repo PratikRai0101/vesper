@@ -13,7 +13,12 @@ final class TMDBClientTests: XCTestCase {
     }
 
     private func makeClient(apiKey: String = "test-key") -> TMDBClient {
-        TMDBClient(session: MockURLProtocol.makeSession(), apiKey: apiKey)
+        TMDBClient(
+            session: MockURLProtocol.makeSession(),
+            apiKey: apiKey,
+            responseCache: TMDBResponseCache(diskDirectory: nil),
+            networkPathObserver: nil
+        )
     }
 
     func testTrendingPopularAndTopRatedMapTitlesAndPaths() async throws {
@@ -237,7 +242,12 @@ final class TMDBClientTests: XCTestCase {
         }
         let box = KeyBox("first-key")
         let session = MockURLProtocol.makeSession()
-        let dynamicClient = TMDBClient(session: session, apiKeyProvider: { box.key })
+        let dynamicClient = TMDBClient(
+            session: session,
+            apiKeyProvider: { box.key },
+            responseCache: TMDBResponseCache(diskDirectory: nil),
+            networkPathObserver: nil
+        )
 
         MockURLProtocol.setHandler { _ in
             .json("{\"results\":[]}")
@@ -248,7 +258,12 @@ final class TMDBClientTests: XCTestCase {
         _ = try await dynamicClient.popular(kind: .movie)
         XCTAssertEqual(MockURLProtocol.requests.last?.queryValue("api_key"), "second-key")
 
-        MockURLProtocol.setHandler { _ in .json("{}", status: 401) }
+        MockURLProtocol.setHandler { _ in
+            .json(
+                #"{"success":false,"status_code":7,"status_message":"Invalid API key"}"#,
+                status: 401
+            )
+        }
         do {
             _ = try await dynamicClient.topRated(kind: .movie)
             XCTFail("Expected HTTP failure")
@@ -258,7 +273,12 @@ final class TMDBClientTests: XCTestCase {
         }
 
         MockURLProtocol.reset()
-        let missingKeyClient = TMDBClient(session: MockURLProtocol.makeSession(), apiKey: "")
+        let missingKeyClient = TMDBClient(
+            session: MockURLProtocol.makeSession(),
+            apiKey: "",
+            responseCache: TMDBResponseCache(diskDirectory: nil),
+            networkPathObserver: nil
+        )
         do {
             _ = try await missingKeyClient.trending(kind: nil)
             XCTFail("Expected missing API key failure")

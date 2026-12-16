@@ -7,19 +7,25 @@ struct TitleDetailView: View {
     @Environment(AppRouter.self) private var router
     @Environment(\.openURL) private var openURL
 
-    @State private var details: TitleDetails?
-    @State private var isLoadingDetails = false
-    @State private var usingCinemetaFallback = false
-    @State private var detailsError: String?
+    @State private var loader: TitleDetailLoader?
     @State private var selectedSeason: Int?
     @State private var episodes: [Episode] = []
     @State private var isLoadingEpisodes = false
     @State private var episodesError: String?
+    @State private var episodeLoadGeneration = 0
+    @State private var appliedDetailsVersion = 0
     @State private var pickerContext: StreamPickerContext?
     @State private var pendingPickerPlayback: PendingPlayback?
     @State private var noticeMessage: String?
     @State private var isAggregating = false
     @State private var libraryBusy = false
+
+    // MARK: - Loader state
+
+    private var details: TitleDetails? { loader?.details }
+    private var isLoadingDetails: Bool { loader?.isLoadingDetails ?? false }
+    private var usingCinemetaFallback: Bool { loader?.usingCinemetaFallback ?? false }
+    private var detailsError: String? { loader?.detailsError }
 
     // MARK: - Derived state
 
@@ -112,12 +118,12 @@ struct TitleDetailView: View {
                         )
                     }
 
-                    if usingCinemetaFallback {
+                    if usingCinemetaFallback && !tmdbKeyEmpty {
                         VesperMessageBanner(
                             tone: .warning,
                             message: "TMDB unreachable — showing Cinemeta catalog",
                             actionTitle: "Retry",
-                            action: { Task { await loadDetails(force: true) } }
+                            action: { Task { await loader?.reload() } }
                         )
                     }
 
@@ -127,7 +133,7 @@ struct TitleDetailView: View {
                                 tone: .error,
                                 message: detailsError,
                                 actionTitle: "Retry",
-                                action: { Task { await loadDetails(force: true) } }
+                                action: { Task { await loader?.reload() } }
                             )
                             if tmdbKeyEmpty && !usingCinemetaFallback {
                                 Button {
@@ -167,7 +173,26 @@ struct TitleDetailView: View {
         .navigationTitle(currentTitle.name)
         .navigationBarTitleDisplayMode(.inline)
         .task(id: title.id) {
-            await loadDetails()
+            // Returning from the player or a pushed Title re-runs this task;
+            // keep the loaded details instead of starting over.
+            if let loader, loader.title.id == title.id, loader.title.kind == title.kind {
+                await loader.loadIfNeeded()
+                return
+            }
+            loader?.cancel()
+            appliedDetailsVersion = 0
+            let newLoader = container.makeTitleDetailLoader(for: title)
+            loader = newLoader
+            await newLoader.loadIfNeeded()
+        }
+        .task(id: loader?.detailsVersion) {
+            guard let version = loader?.detailsVersion, version > 0,
+                  version != appliedDetailsVersion,
+                  let loaded = loader?.details else { return }
+            await applyLoadedDetails(loaded)
+            if !Task.isCancelled {
+                appliedDetailsVersion = version
+            }
         }
         .sheet(item: $pickerContext, onDismiss: launchPendingPickerPlayback) { context in
             StreamPickerSheet(context: context) { stream, available in
@@ -674,172 +699,96 @@ struct TitleDetailView: View {
 
     // MARK: - Loading
 
-    private func loadDetails(force: Bool = false) async {
-        if isLoadingDetails { return }
-        if !force, details != nil { return }
-        isLoadingDetails = true
-        detailsError = nil
-
-        let imdbID = title.externalIDs.imdbID?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if !tmdbKeyEmpty && title.tmdbID > 0 {
-            do {
-                let loaded = try await container.tmdbClient.titleDetails(
-                    tmdbID: title.tmdbID,
-                    kind: title.kind
-                )
-                guard !Task.isCancelled else {
-                    isLoadingDetails = false
-                    return
-                }
-                usingCinemetaFallback = false
-                await applyLoadedDetails(loaded)
-                isLoadingDetails = false
-                return
-            } catch let tmdbError {
-                guard !Task.isCancelled else {
-                    isLoadingDetails = false
-                    return
-                }
-                await loadCinemetaDetails(
-                    imdbID: imdbID,
-                    fallbackFailureMessage: tmdbError.localizedDescription
-                )
-                return
-            }
-        }
-
-        await loadCinemetaDetails(imdbID: imdbID, fallbackFailureMessage: nil)
-    }
-
     private func applyLoadedDetails(_ loaded: TitleDetails) async {
-        details = loaded
-
-        if loaded.title.kind == .series {
-            let seasons = loaded.seasons
-            let resumeSeason: Int? = container.profileManager.watchProgress
-                .compactMap { item -> Int? in
-                    guard item.target.titleID == loaded.title.id,
-                          !item.isCompleted,
-                          item.positionSeconds > 0 else { return nil }
-                    if case .episode(_, let season, _) = item.target {
-                        return season
-                    }
-                    return nil
+        guard loaded.title.kind == .series else { return }
+        let seasons = loaded.seasons
+        let resumeSeason: Int? = container.profileManager.watchProgress
+            .compactMap { item -> Int? in
+                guard item.target.titleID == loaded.title.id,
+                      !item.isCompleted,
+                      item.positionSeconds > 0 else { return nil }
+                if case .episode(_, let season, _) = item.target {
+                    return season
                 }
-                .first
-            let preferred = resumeSeason
-                .flatMap { number in seasons.first(where: { $0.seasonNumber == number }) }
-                ?? seasons.first(where: { $0.seasonNumber > 0 })
-                ?? seasons.first
-            if let preferred {
-                selectedSeason = preferred.seasonNumber
-                await loadEpisodes(
-                    season: preferred.seasonNumber,
-                    tmdbID: loaded.title.tmdbID
-                )
+                return nil
             }
-        }
-    }
-
-    private func loadCinemetaDetails(
-        imdbID: String?,
-        fallbackFailureMessage: String?
-    ) async {
-        do {
-            let loaded: TitleDetails?
-            if let imdbID, !imdbID.isEmpty {
-                loaded = try await container.cinemetaClient.titleDetails(
-                    imdbID: imdbID,
-                    kind: title.kind
-                )
-            } else {
-                loaded = try await container.cinemetaClient.titleDetails(matching: title)
-            }
-            guard let loaded else {
-                detailsError = fallbackFailureMessage ?? CinemetaFallbackError.metaUnavailable.localizedDescription
-                isLoadingDetails = false
-                return
-            }
-            guard !Task.isCancelled else {
-                isLoadingDetails = false
-                return
-            }
-
-            var mergedTitle = loaded.title
-            if title.tmdbID != 0 {
-                mergedTitle.tmdbID = title.tmdbID
-            }
-            if mergedTitle.externalIDs.imdbID == nil, let imdbID {
-                mergedTitle.externalIDs.imdbID = imdbID
-            }
-            let merged = TitleDetails(
-                title: mergedTitle,
-                cast: loaded.cast,
-                logoPath: loaded.logoPath,
-                trailerYouTubeKey: loaded.trailerYouTubeKey,
-                seasons: loaded.seasons
+            .first
+        // A Cinemeta → TMDB upgrade must not undo a season the viewer picked.
+        let keptSeason = selectedSeason
+            .flatMap { number in seasons.first(where: { $0.seasonNumber == number }) }
+        let preferred = keptSeason ?? resumeSeason
+            .flatMap { number in seasons.first(where: { $0.seasonNumber == number }) }
+            ?? seasons.first(where: { $0.seasonNumber > 0 })
+            ?? seasons.first
+        if let preferred {
+            selectedSeason = preferred.seasonNumber
+            await loadEpisodes(
+                season: preferred.seasonNumber,
+                tmdbID: loaded.title.tmdbID
             )
-            usingCinemetaFallback = true
-            detailsError = nil
-            await applyLoadedDetails(merged)
-        } catch {
-            guard !Task.isCancelled else {
-                isLoadingDetails = false
-                return
-            }
-            detailsError = fallbackFailureMessage ?? error.localizedDescription
         }
-        isLoadingDetails = false
     }
 
     private func loadEpisodes(season: Int, tmdbID: Int) async {
+        episodeLoadGeneration += 1
+        let generation = episodeLoadGeneration
         isLoadingEpisodes = true
         episodesError = nil
+        defer {
+            if generation == episodeLoadGeneration {
+                isLoadingEpisodes = false
+            }
+        }
+
         do {
             let loaded: [Episode]
             if usingCinemetaFallback || tmdbKeyEmpty || tmdbID <= 0 {
                 loaded = try await loadCinemetaEpisodes(season: season)
             } else {
-                loaded = try await container.tmdbClient.seasonEpisodes(
-                    tmdbID: tmdbID,
-                    seasonNumber: season
-                )
+                do {
+                    loaded = try await container.tmdbClient.seasonEpisodes(
+                        tmdbID: tmdbID,
+                        seasonNumber: season
+                    )
+                } catch let tmdbError {
+                    guard !Task.isCancelled else { throw tmdbError }
+                    let fallback: [Episode]?
+                    do {
+                        fallback = try await loadCinemetaEpisodesIfPossible(season: season)
+                    } catch {
+                        throw tmdbError
+                    }
+                    guard let fallback, !fallback.isEmpty else { throw tmdbError }
+                    loaded = fallback
+                }
             }
-            guard !Task.isCancelled else {
-                isLoadingEpisodes = false
-                return
-            }
-            if selectedSeason == season {
-                episodes = loaded
-                isLoadingEpisodes = false
-            }
+            guard !Task.isCancelled, generation == episodeLoadGeneration else { return }
+            episodes = loaded
+            episodesError = nil
         } catch {
-            guard !Task.isCancelled else {
-                isLoadingEpisodes = false
-                return
-            }
-            if selectedSeason == season {
-                episodes = []
-                episodesError = error.localizedDescription
-                isLoadingEpisodes = false
-            }
+            guard !Task.isCancelled, generation == episodeLoadGeneration else { return }
+            episodes = []
+            episodesError = error.localizedDescription
         }
     }
 
-    private func loadCinemetaEpisodes(season: Int) async throws -> [Episode] {
+    private func loadCinemetaEpisodesIfPossible(season: Int) async throws -> [Episode]? {
+        let rawIMDb = (currentTitle.externalIDs.imdbID ?? title.externalIDs.imdbID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let imdbID = rawIMDb, !imdbID.isEmpty else { return nil }
         var targetTitle = currentTitle
-        guard let imdbID = targetTitle.externalIDs.imdbID?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-            !imdbID.isEmpty else {
-            throw CinemetaFallbackError.missingIMDbID
-        }
         targetTitle.externalIDs.imdbID = imdbID
         return try await container.cinemetaClient.seasonEpisodes(
             for: targetTitle,
             seasonNumber: season
         )
+    }
+
+    private func loadCinemetaEpisodes(season: Int) async throws -> [Episode] {
+        guard let loaded = try await loadCinemetaEpisodesIfPossible(season: season) else {
+            throw CinemetaFallbackError.missingIMDbID
+        }
+        return loaded
     }
 
     private func selectSeason(_ seasonNumber: Int) {

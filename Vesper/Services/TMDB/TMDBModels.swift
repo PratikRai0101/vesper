@@ -6,6 +6,7 @@ public enum TMDBError: Error, LocalizedError, Equatable {
     case httpStatus(Int)
     case invalidResponse
     case decodingFailed(String)
+    case unreachable(String)
 
     public var errorDescription: String? {
         switch self {
@@ -19,6 +20,8 @@ public enum TMDBError: Error, LocalizedError, Equatable {
             return "TMDB returned an unexpected response."
         case .decodingFailed(let message):
             return "Could not decode TMDB response: \(message)"
+        case .unreachable(let message):
+            return "Could not reach TMDB: \(message)"
         }
     }
 }

@@ -135,7 +135,9 @@ final class SourceImporterAndReliabilityTests: XCTestCase {
         let tmdb = TMDBClient(
             session: MockURLProtocol.makeSession(),
             apiKey: "test-key",
-            maxAttempts: 1
+            maxAttempts: 1,
+            responseCache: TMDBResponseCache(diskDirectory: nil),
+            networkPathObserver: nil
         )
         let aggregator = StreamAggregator(
             profileManager: profileManager,
@@ -192,7 +194,11 @@ final class SourceImporterAndReliabilityTests: XCTestCase {
             }
         }
 
-        let jwtClient = TMDBClient(session: MockURLProtocol.makeSession(), apiKey: jwt)
+        let jwtClient = TMDBClient(
+            session: MockURLProtocol.makeSession(),
+            apiKey: jwt,
+            responseCache: TMDBResponseCache(diskDirectory: nil)
+        )
         _ = try await jwtClient.trending(kind: .movie)
 
         let firstRequest = try XCTUnwrap(MockURLProtocol.requests.first)
@@ -200,7 +206,11 @@ final class SourceImporterAndReliabilityTests: XCTestCase {
         XCTAssertNil(firstRequest.queryValue("api_key"))
         XCTAssertEqual(firstRequest.queryValue("language"), "en-US")
 
-        let opaqueClient = TMDBClient(session: MockURLProtocol.makeSession(), apiKey: longOpaqueToken)
+        let opaqueClient = TMDBClient(
+            session: MockURLProtocol.makeSession(),
+            apiKey: longOpaqueToken,
+            responseCache: TMDBResponseCache(diskDirectory: nil)
+        )
         _ = try await opaqueClient.popular(kind: .movie)
 
         let secondRequest = try XCTUnwrap(MockURLProtocol.requests.last)
@@ -228,7 +238,10 @@ final class SourceImporterAndReliabilityTests: XCTestCase {
                 """)
             case "/3/movie/popular":
                 if attempt == 1 {
-                    return .json("{}", status: 503)
+                    return .json(
+                        #"{"status_code":11,"status_message":"Internal error"}"#,
+                        status: 503
+                    )
                 }
                 return .json("""
                 {"results":[{"id":13,"title":"Forrest Gump"}]}
@@ -242,7 +255,8 @@ final class SourceImporterAndReliabilityTests: XCTestCase {
             session: MockURLProtocol.makeSession(),
             apiKey: "test-key",
             maxAttempts: 3,
-            retryDelay: 0.001
+            retryDelay: 0.001,
+            responseCache: TMDBResponseCache(diskDirectory: nil)
         )
 
         let trending = try await client.trending(kind: .movie)
@@ -267,7 +281,11 @@ final class SourceImporterAndReliabilityTests: XCTestCase {
         }
 
         MockURLProtocol.setHandler(handler)
-        let cachedClient = TMDBClient(session: MockURLProtocol.makeSession(), apiKey: "test-key")
+        let cachedClient = TMDBClient(
+            session: MockURLProtocol.makeSession(),
+            apiKey: "test-key",
+            responseCache: TMDBResponseCache(diskDirectory: nil)
+        )
         let first = try await cachedClient.trending(kind: .movie)
         let second = try await cachedClient.trending(kind: .movie)
         XCTAssertEqual(first.map(\.name), ["Fight Club"])
@@ -278,6 +296,7 @@ final class SourceImporterAndReliabilityTests: XCTestCase {
         let uncachedClient = TMDBClient(
             session: MockURLProtocol.makeSession(),
             apiKey: "test-key",
+            responseCache: TMDBResponseCache(diskDirectory: nil),
             cacheEnabled: false
         )
         _ = try await uncachedClient.trending(kind: .movie)

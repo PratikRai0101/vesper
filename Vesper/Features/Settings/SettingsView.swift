@@ -383,7 +383,7 @@ struct SettingsView: View {
                                         .strokeBorder(VesperTheme.border, lineWidth: 1)
                                 )
 
-                            Text("Point to a TMDB v3 mirror or proxy if your network throttles api.themoviedb.org. Leave the default unless you use a custom mirror.")
+                            Text("By default Vesper automatically fails over between api.themoviedb.org and api.tmdb.org when one is slow or blocked. Point to a TMDB v3 mirror or proxy only for a custom host; a custom Base URL contacts only that host. Leave the default unless you need a custom mirror.")
                                 .font(VesperFont.caption)
                                 .foregroundStyle(VesperTheme.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)

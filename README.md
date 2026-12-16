@@ -125,7 +125,7 @@ Vesper has no backend server, analytics, or telemetry. Everything stays on your 
 | Data | Where it goes |
 | --- | --- |
 | Profiles, Watch Progress, Library, Stream Cache, Downloads | Local Application Support / Caches on your iPad only (no CloudKit) |
-| Title metadata & artwork | `api.themoviedb.org` using your own TMDB API key |
+| Title metadata & artwork | `api.themoviedb.org` with automatic failover to `api.tmdb.org` using your own TMDB API key; `v3-cinemeta.strem.io` when TMDB is unreachable or no TMDB API key is set |
 | Streams, catalogs & external subtitles | Only the Stremio Addons and Nuvio Plugin Repositories you install |
 | Watch Progress & Library sync (optional) | Trakt or Simkl API when signed in on a Profile |
 | Skip Segments | IntroDB and AniSkip lookup endpoints |

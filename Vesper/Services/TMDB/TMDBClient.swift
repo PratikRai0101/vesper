@@ -4,6 +4,9 @@ import Foundation
 /// dynamically so Settings changes take effect without rebuilding the client.
 public struct TMDBClient: Sendable {
     public static let defaultBaseURL = URL(string: "https://api.themoviedb.org/3")!
+    /// TMDB's second official API hostname, used as the failover candidate
+    /// when the configured base URL is the default.
+    public static let alternateBaseURL = URL(string: "https://api.tmdb.org/3")!
 
     public let session: URLSession
     public var baseURL: URL { baseURLProvider() ?? TMDBClient.defaultBaseURL }
@@ -11,10 +14,14 @@ public struct TMDBClient: Sendable {
     public let maxAttempts: Int
     public let retryDelay: TimeInterval
     public let requestTimeout: TimeInterval
+    public let hedgeDelay: TimeInterval
+    public let overallTimeout: TimeInterval
+    public let retryAfterCap: TimeInterval
     private let apiKeyProvider: @Sendable () -> String?
     private let baseURLProvider: @Sendable () -> URL?
     private let responseCache: TMDBResponseCache
     private let cacheEnabled: Bool
+    let failoverState: TMDBHostFailoverState
 
     public init(
         session: URLSession = .shared,
@@ -25,7 +32,11 @@ public struct TMDBClient: Sendable {
         retryDelay: TimeInterval = 0.35,
         requestTimeout: TimeInterval = 12,
         responseCache: TMDBResponseCache = TMDBResponseCache(),
-        cacheEnabled: Bool = true
+        cacheEnabled: Bool = true,
+        hedgeDelay: TimeInterval = 1.5,
+        overallTimeout: TimeInterval = 10,
+        retryAfterCap: TimeInterval = 2,
+        networkPathObserver: NetworkPathObserver? = .shared
     ) {
         self.init(
             session: session,
@@ -36,7 +47,11 @@ public struct TMDBClient: Sendable {
             retryDelay: retryDelay,
             requestTimeout: requestTimeout,
             responseCache: responseCache,
-            cacheEnabled: cacheEnabled
+            cacheEnabled: cacheEnabled,
+            hedgeDelay: hedgeDelay,
+            overallTimeout: overallTimeout,
+            retryAfterCap: retryAfterCap,
+            networkPathObserver: networkPathObserver
         )
     }
 
@@ -49,7 +64,11 @@ public struct TMDBClient: Sendable {
         retryDelay: TimeInterval = 0.35,
         requestTimeout: TimeInterval = 12,
         responseCache: TMDBResponseCache = TMDBResponseCache(),
-        cacheEnabled: Bool = true
+        cacheEnabled: Bool = true,
+        hedgeDelay: TimeInterval = 1.5,
+        overallTimeout: TimeInterval = 10,
+        retryAfterCap: TimeInterval = 2,
+        networkPathObserver: NetworkPathObserver? = .shared
     ) {
         self.session = session
         self.language = language
@@ -58,8 +77,12 @@ public struct TMDBClient: Sendable {
         self.maxAttempts = max(1, maxAttempts)
         self.retryDelay = max(0, retryDelay)
         self.requestTimeout = max(0.1, requestTimeout)
+        self.hedgeDelay = max(0, hedgeDelay)
+        self.overallTimeout = max(0.1, overallTimeout)
+        self.retryAfterCap = max(0, retryAfterCap)
         self.responseCache = responseCache
         self.cacheEnabled = cacheEnabled
+        self.failoverState = TMDBHostFailoverState(observer: networkPathObserver)
     }
 
     public init(
@@ -71,7 +94,11 @@ public struct TMDBClient: Sendable {
         retryDelay: TimeInterval = 0.35,
         requestTimeout: TimeInterval = 12,
         responseCache: TMDBResponseCache = TMDBResponseCache(),
-        cacheEnabled: Bool = true
+        cacheEnabled: Bool = true,
+        hedgeDelay: TimeInterval = 1.5,
+        overallTimeout: TimeInterval = 10,
+        retryAfterCap: TimeInterval = 2,
+        networkPathObserver: NetworkPathObserver? = .shared
     ) {
         self.init(
             session: session,
@@ -82,7 +109,11 @@ public struct TMDBClient: Sendable {
             retryDelay: retryDelay,
             requestTimeout: requestTimeout,
             responseCache: responseCache,
-            cacheEnabled: cacheEnabled
+            cacheEnabled: cacheEnabled,
+            hedgeDelay: hedgeDelay,
+            overallTimeout: overallTimeout,
+            retryAfterCap: retryAfterCap,
+            networkPathObserver: networkPathObserver
         )
     }
 
@@ -141,6 +172,80 @@ public struct TMDBClient: Sendable {
         )
         let results = Self.dictionaryArray(json["results"])
         return results.compactMap { Self.title(from: $0, defaultKind: kind) }
+    }
+
+    public func nowPlaying(kind: TitleKind = .movie, page: Int = 1) async throws -> [Title] {
+        let path = kind == .movie ? "movie/now_playing" : "tv/on_the_air"
+        let json = try await request(
+            path: path,
+            queryItems: [URLQueryItem(name: "page", value: String(max(1, page)))]
+        )
+        return Self.titles(from: json, defaultKind: kind)
+    }
+
+    public func upcoming(kind: TitleKind = .movie, page: Int = 1) async throws -> [Title] {
+        let path = kind == .movie ? "movie/upcoming" : "tv/on_the_air"
+        let json = try await request(
+            path: path,
+            queryItems: [URLQueryItem(name: "page", value: String(max(1, page)))]
+        )
+        return Self.titles(from: json, defaultKind: kind)
+    }
+
+    public func discover(kind: TitleKind, genreID: Int, page: Int = 1) async throws -> [Title] {
+        let json = try await request(
+            path: "discover/\(Self.pathSegment(for: kind))",
+            queryItems: [
+                URLQueryItem(name: "with_genres", value: String(genreID)),
+                URLQueryItem(name: "sort_by", value: "popularity.desc"),
+                URLQueryItem(name: "page", value: String(max(1, page)))
+            ]
+        )
+        return Self.titles(from: json, defaultKind: kind)
+    }
+
+    /// Fetches any TMDB list endpoint returning a `results` array.
+    func listTitles(
+        path: String,
+        queryItems: [URLQueryItem],
+        defaultKind: TitleKind?
+    ) async throws -> (titles: [Title], origin: ResponseOrigin) {
+        let response = try await requestWithOrigin(path: path, queryItems: queryItems)
+        return (Self.titles(from: response.json, defaultKind: defaultKind), response.origin)
+    }
+
+    /// Returns cached JSON (fresh first, then stale from disk) without hitting
+    /// the network. Used to show cached shelves immediately on Home.
+    func cachedJSON(
+        path: String,
+        queryItems: [URLQueryItem],
+        allowStale: Bool = true
+    ) async -> [String: Any]? {
+        guard cacheEnabled,
+              let apiKey = apiKeyProvider()?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !apiKey.isEmpty else {
+            return nil
+        }
+        let trimmedPath = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let isV4 = Self.isV4Token(apiKey)
+        let key = Self.cacheKey(
+            path: trimmedPath,
+            language: language,
+            queryItems: queryItems,
+            apiKey: apiKey,
+            isV4: isV4
+        )
+        let freshTTL = Self.freshTTL(for: trimmedPath)
+        if let fresh = await responseCache.freshData(for: key, maxAge: freshTTL),
+           let json = try? Self.decodeJSON(fresh) {
+            return json
+        }
+        guard allowStale,
+              let stale = await responseCache.staleData(for: key),
+              let json = try? Self.decodeJSON(stale) else {
+            return nil
+        }
+        return json
     }
 
     public func search(query: String, page: Int = 1) async throws -> [Title] {
@@ -250,22 +355,486 @@ public struct TMDBClient: Sendable {
 
     // MARK: - Networking
 
+    enum ResponseOrigin: Sendable {
+        case freshCache
+        case network
+        case staleCache
+    }
+
+    private enum HostAttemptOutcome: @unchecked Sendable {
+        case response(
+            hostKey: String,
+            statusCode: Int,
+            contentType: String?,
+            retryAfter: TimeInterval?,
+            data: Data
+        )
+        case failure(hostKey: String, error: Error)
+    }
+
+    private enum HostRaceEvent: @unchecked Sendable {
+        case attempt(HostAttemptOutcome)
+        case hedgeTimer
+        case hostChanged
+        case deadline
+        case cancelled
+    }
+
+    private enum ResponseClassification {
+        case tmdbJSON([String: Any])
+        case notTMDB
+    }
+
+    private enum HostRaceOutcome: @unchecked Sendable {
+        case success(json: [String: Any], data: Data, hostKey: String)
+        case authoritative(status: Int, hostKey: String)
+        case retryable(status: Int, retryAfter: TimeInterval?, hostKey: String)
+    }
+
+    struct HostCandidate: Sendable {
+        let baseURL: URL
+        let hostKey: String
+    }
+
     func request(
         path: String,
         queryItems: [URLQueryItem]
     ) async throws -> [String: Any] {
+        let response = try await requestWithOrigin(path: path, queryItems: queryItems)
+        return response.json
+    }
+
+    func requestWithOrigin(
+        path: String,
+        queryItems: [URLQueryItem]
+    ) async throws -> (json: [String: Any], origin: ResponseOrigin) {
         guard let apiKey = apiKeyProvider()?.trimmingCharacters(in: .whitespacesAndNewlines),
               !apiKey.isEmpty else {
             throw TMDBError.missingAPIKey
         }
 
         let isV4 = Self.isV4Token(apiKey)
-        let trimmedBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let trimmedPath = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard var components = URLComponents(string: "\(trimmedBase)/\(trimmedPath)") else {
-            throw TMDBError.invalidURL
+        let configuredBase = baseURL
+        let cacheKey = Self.cacheKey(
+            path: trimmedPath,
+            language: language,
+            queryItems: queryItems,
+            apiKey: apiKey,
+            isV4: isV4
+        )
+        let freshTTL = Self.freshTTL(for: trimmedPath)
+
+        if cacheEnabled,
+           let cachedData = await responseCache.freshData(for: cacheKey, maxAge: freshTTL) {
+            if let json = try? Self.decodeJSON(cachedData) {
+                return (json, .freshCache)
+            }
+            await responseCache.removeData(for: cacheKey)
         }
 
+        do {
+            let fetched = try await fetchFromNetwork(
+                configuredBase: configuredBase,
+                path: trimmedPath,
+                queryItems: queryItems,
+                apiKey: apiKey,
+                isV4: isV4
+            )
+            if cacheEnabled {
+                await responseCache.store(fetched.data, for: cacheKey)
+            }
+            return (fetched.json, .network)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            if cacheEnabled,
+               Self.canServeStaleCache(for: error),
+               let staleData = await responseCache.staleData(for: cacheKey),
+               let json = try? Self.decodeJSON(staleData) {
+                return (json, .staleCache)
+            }
+            throw error
+        }
+    }
+
+    private static func canServeStaleCache(for error: Error) -> Bool {
+        if error is URLError { return true }
+        guard let tmdbError = error as? TMDBError else { return false }
+        switch tmdbError {
+        case .unreachable, .invalidResponse, .decodingFailed:
+            return true
+        case .httpStatus(let code) where code == 429 || (500...599).contains(code):
+            // Transient server throttling/outages can fall back to last-good data.
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func fetchFromNetwork(
+        configuredBase: URL,
+        path: String,
+        queryItems: [URLQueryItem],
+        apiKey: String,
+        isV4: Bool
+    ) async throws -> (json: [String: Any], data: Data) {
+        let candidates = Self.candidateHosts(for: configuredBase)
+        let attempts = max(1, maxAttempts)
+        let deadline = Date().addingTimeInterval(overallTimeout)
+        var lastError: Error?
+
+        for attempt in 1...attempts {
+            if Task.isCancelled { throw CancellationError() }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.05 else {
+                throw lastError ?? URLError(.timedOut)
+            }
+
+            let outcome = try await raceHosts(
+                candidates: candidates,
+                path: path,
+                queryItems: queryItems,
+                apiKey: apiKey,
+                isV4: isV4,
+                deadline: deadline
+            )
+
+            switch outcome {
+            case .success(let json, let data, _):
+                return (json, data)
+            case .authoritative(let status, _):
+                throw TMDBError.httpStatus(status)
+            case .retryable(let status, let retryAfter, _):
+                let error = TMDBError.httpStatus(status)
+                lastError = error
+                guard attempt < attempts else { throw error }
+                let delay = retryDelayFor(attempt: attempt, retryAfter: retryAfter)
+                let remainingBudget = deadline.timeIntervalSinceNow
+                guard delay < remainingBudget - 0.05 else { throw error }
+                if delay > 0 {
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    } catch {
+                        throw CancellationError()
+                    }
+                }
+                if Task.isCancelled { throw CancellationError() }
+            }
+        }
+
+        throw lastError ?? TMDBError.invalidResponse
+    }
+
+    private func raceHosts(
+        candidates: [HostCandidate],
+        path: String,
+        queryItems: [URLQueryItem],
+        apiKey: String,
+        isV4: Bool,
+        deadline: Date
+    ) async throws -> HostRaceOutcome {
+        let snapshot = failoverState.snapshot()
+        let ordered = Self.orderedCandidates(candidates, rememberedHostKey: snapshot.rememberedHostKey)
+        guard let primary = ordered.first else { throw TMDBError.invalidURL }
+        let alternate = ordered.count > 1 ? ordered[1] : nil
+
+        var urls: [String: URL] = [:]
+        for candidate in ordered {
+            urls[candidate.hostKey] = try Self.buildURL(
+                baseURL: candidate.baseURL,
+                path: path,
+                language: language,
+                queryItems: queryItems,
+                apiKey: apiKey,
+                isV4: isV4
+            )
+        }
+
+        let session = self.session
+        let requestTimeout = self.requestTimeout
+        let hedgeDelay = self.hedgeDelay
+        let failoverState = self.failoverState
+
+        return try await withThrowingTaskGroup(of: HostRaceEvent.self) { group in
+            var pendingAttempts: [HostCandidate] = [primary]
+            var startedKeys: Set<String> = []
+            var activeCount = 0
+            var lastError: Error?
+
+            if alternate != nil {
+                let hedgeNanoseconds = UInt64(max(0, hedgeDelay) * 1_000_000_000)
+                group.addTask {
+                    if hedgeNanoseconds > 0 {
+                        do {
+                            try await Task.sleep(nanoseconds: hedgeNanoseconds)
+                        } catch {
+                            return .cancelled
+                        }
+                    }
+                    return .hedgeTimer
+                }
+                let alternateKey = alternate?.hostKey ?? ""
+                let primaryKey = primary.hostKey
+                let startEpoch = snapshot.epoch
+                group.addTask {
+                    while !Task.isCancelled {
+                        do {
+                            try await Task.sleep(nanoseconds: 50_000_000)
+                        } catch {
+                            return .cancelled
+                        }
+                        let current = failoverState.snapshot()
+                        if current.epoch != startEpoch { return .cancelled }
+                        if let remembered = current.rememberedHostKey,
+                           remembered == alternateKey,
+                           remembered != primaryKey {
+                            return .hostChanged
+                        }
+                    }
+                    return .cancelled
+                }
+            }
+
+            let deadlineNanoseconds = UInt64(max(0, deadline.timeIntervalSinceNow) * 1_000_000_000)
+            group.addTask {
+                if deadlineNanoseconds > 0 {
+                    do {
+                        try await Task.sleep(nanoseconds: deadlineNanoseconds)
+                    } catch {
+                        return .cancelled
+                    }
+                }
+                return .deadline
+            }
+
+            while true {
+                while !pendingAttempts.isEmpty {
+                    let candidate = pendingAttempts.removeFirst()
+                    guard !startedKeys.contains(candidate.hostKey),
+                          let url = urls[candidate.hostKey] else { continue }
+                    startedKeys.insert(candidate.hostKey)
+                    activeCount += 1
+                    let timeout = min(requestTimeout, max(0.05, deadline.timeIntervalSinceNow))
+                    group.addTask {
+                        let outcome = await Self.performHostAttempt(
+                            session: session,
+                            url: url,
+                            hostKey: candidate.hostKey,
+                            apiKey: apiKey,
+                            isV4: isV4,
+                            timeout: timeout
+                        )
+                        return .attempt(outcome)
+                    }
+                }
+
+                guard let event = try await group.next() else { break }
+                if Task.isCancelled {
+                    group.cancelAll()
+                    throw CancellationError()
+                }
+
+                switch event {
+                case .cancelled:
+                    continue
+                case .deadline:
+                    group.cancelAll()
+                    if activeCount > 0 || lastError == nil {
+                        throw URLError(.timedOut)
+                    }
+                    throw lastError ?? URLError(.timedOut)
+                case .hedgeTimer, .hostChanged:
+                    if let alternate, !startedKeys.contains(alternate.hostKey) {
+                        pendingAttempts.append(alternate)
+                    }
+                case .attempt(let outcome):
+                    switch outcome {
+                    case .failure(let hostKey, let error):
+                        if Self.isCancellationError(error) {
+                            activeCount -= 1
+                            continue
+                        }
+                        activeCount -= 1
+                        failoverState.forget(hostKey: hostKey)
+                        lastError = error
+                        if hostKey == primary.hostKey,
+                           let alternate,
+                           !startedKeys.contains(alternate.hostKey) {
+                            pendingAttempts.append(alternate)
+                            continue
+                        }
+                        if activeCount == 0 {
+                            group.cancelAll()
+                            throw error
+                        }
+                    case .response(let hostKey, let statusCode, let contentType, let retryAfter, let data):
+                        activeCount -= 1
+                        switch Self.classifyResponse(
+                            statusCode: statusCode,
+                            contentType: contentType,
+                            data: data
+                        ) {
+                        case .tmdbJSON(let json):
+                            failoverState.remember(hostKey: hostKey, epoch: snapshot.epoch)
+                            group.cancelAll()
+                            if (200...299).contains(statusCode) {
+                                return .success(json: json, data: data, hostKey: hostKey)
+                            }
+                            if Self.isRetryableStatus(statusCode) {
+                                return .retryable(status: statusCode, retryAfter: retryAfter, hostKey: hostKey)
+                            }
+                            return .authoritative(status: statusCode, hostKey: hostKey)
+                        case .notTMDB:
+                            let error = TMDBError.unreachable(
+                                "The server response was not valid TMDB JSON."
+                            )
+                            failoverState.forget(hostKey: hostKey)
+                            lastError = error
+                            if hostKey == primary.hostKey,
+                               let alternate,
+                               !startedKeys.contains(alternate.hostKey) {
+                                pendingAttempts.append(alternate)
+                                continue
+                            }
+                            if activeCount <= 0 {
+                                group.cancelAll()
+                                throw error
+                            }
+                        }
+                    }
+                }
+            }
+
+            throw lastError ?? URLError(.timedOut)
+        }
+    }
+
+    private static func performHostAttempt(
+        session: URLSession,
+        url: URL,
+        hostKey: String,
+        apiKey: String,
+        isV4: Bool,
+        timeout: TimeInterval
+    ) async -> HostAttemptOutcome {
+        if Task.isCancelled {
+            return .failure(hostKey: hostKey, error: CancellationError())
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = max(0.05, timeout)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if isV4 {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return .failure(
+                    hostKey: hostKey,
+                    error: TMDBError.unreachable("The server returned a non-HTTP response.")
+                )
+            }
+            return .response(
+                hostKey: hostKey,
+                statusCode: http.statusCode,
+                contentType: http.value(forHTTPHeaderField: "Content-Type"),
+                retryAfter: parseRetryAfter(http.value(forHTTPHeaderField: "Retry-After")),
+                data: data
+            )
+        } catch {
+            return .failure(hostKey: hostKey, error: error)
+        }
+    }
+
+    private static func classifyResponse(
+        statusCode: Int,
+        contentType: String?,
+        data: Data
+    ) -> ResponseClassification {
+        let contentTypeLower = contentType?.lowercased() ?? ""
+        if contentTypeLower.contains("html") {
+            return .notTMDB
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .notTMDB
+        }
+        // Reject arbitrary JSON from captive portals or block pages that
+        // happen to use the `application/json` content type.
+        let tmdbKeys: Set<String> = [
+            "status_code", "status_message", "success", "results", "id", "page",
+            "total_results", "movie_results", "tv_results", "seasons", "episodes",
+            "genres", "keywords", "cast"
+        ]
+        guard tmdbKeys.contains(where: { object[$0] != nil }) else {
+            return .notTMDB
+        }
+        return .tmdbJSON(object)
+    }
+
+    private static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+    }
+
+    // MARK: - Host selection helpers
+
+    static func normalizedBaseString(_ url: URL) -> String {
+        var value = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        while value.hasSuffix("/") {
+            value.removeLast()
+        }
+        return value.lowercased()
+    }
+
+    static func isDefaultBaseURL(_ url: URL) -> Bool {
+        normalizedBaseString(url) == normalizedBaseString(defaultBaseURL)
+    }
+
+    static func candidateHosts(for configuredBase: URL) -> [HostCandidate] {
+        let urls: [URL]
+        if isDefaultBaseURL(configuredBase) {
+            urls = [defaultBaseURL, alternateBaseURL]
+        } else {
+            urls = [configuredBase]
+        }
+        return urls.map {
+            HostCandidate(baseURL: $0, hostKey: normalizedBaseString($0))
+        }
+    }
+
+    private static func orderedCandidates(
+        _ candidates: [HostCandidate],
+        rememberedHostKey: String?
+    ) -> [HostCandidate] {
+        guard candidates.count > 1, let rememberedHostKey else { return candidates }
+        guard let rememberedIndex = candidates.firstIndex(where: { $0.hostKey == rememberedHostKey }),
+              rememberedIndex != 0 else {
+            return candidates
+        }
+        var reordered = candidates
+        let remembered = reordered.remove(at: rememberedIndex)
+        reordered.insert(remembered, at: 0)
+        return reordered
+    }
+
+    private static func buildURL(
+        baseURL: URL,
+        path: String,
+        language: String,
+        queryItems: [URLQueryItem],
+        apiKey: String,
+        isV4: Bool
+    ) throws -> URL {
+        let trimmedBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard var components = URLComponents(string: "\(trimmedBase)/\(path)") else {
+            throw TMDBError.invalidURL
+        }
         var items: [URLQueryItem] = []
         if !isV4 {
             items.append(URLQueryItem(name: "api_key", value: apiKey))
@@ -273,65 +842,75 @@ public struct TMDBClient: Sendable {
         items.append(URLQueryItem(name: "language", value: language))
         items.append(contentsOf: queryItems)
         components.queryItems = items
-
         guard let url = components.url else {
             throw TMDBError.invalidURL
         }
+        return url
+    }
 
-        let cacheKey = "\(url.absoluteString)|\(isV4 ? "bearer:\(apiKey)" : "v3")"
-        if cacheEnabled, let cachedData = await responseCache.data(for: cacheKey) {
-            return try Self.decodeJSON(cachedData)
+    static func freshTTL(for path: String) -> TimeInterval {
+        let lowered = path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        if lowered.hasPrefix("search/") {
+            return 15 * 60
         }
-
-        let attempts = max(1, maxAttempts)
-        var lastError: Error?
-
-        for attempt in 1...attempts {
-            if Task.isCancelled { throw CancellationError() }
-
-            var request = URLRequest(url: url)
-            request.httpMethod = "GET"
-            request.timeoutInterval = requestTimeout
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            if isV4 {
-                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-            }
-
-            do {
-                let (data, response) = try await session.data(for: request)
-                guard let http = response as? HTTPURLResponse else {
-                    throw TMDBError.invalidResponse
-                }
-                if (200...299).contains(http.statusCode) {
-                    let dictionary = try Self.decodeJSON(data)
-                    if cacheEnabled {
-                        await responseCache.store(data, for: cacheKey)
-                    }
-                    return dictionary
-                }
-
-                let error = TMDBError.httpStatus(http.statusCode)
-                if Self.isRetryableStatus(http.statusCode), attempt < attempts {
-                    lastError = error
-                    await sleepBeforeRetry(attempt: attempt)
-                    continue
-                }
-                throw error
-            } catch let error as TMDBError {
-                throw error
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                if Self.isTransientNetworkError(error), attempt < attempts {
-                    lastError = error
-                    await sleepBeforeRetry(attempt: attempt)
-                    continue
-                }
-                throw error
-            }
+        if lowered.hasPrefix("find/") {
+            return 24 * 60 * 60
         }
+        let parts = lowered.split(separator: "/")
+        if parts.count == 2, (parts[0] == "movie" || parts[0] == "tv"), Int(parts[1]) != nil {
+            return 24 * 60 * 60
+        }
+        if parts.count >= 4, parts[0] == "tv", Int(parts[1]) != nil, parts[2] == "season" {
+            return 24 * 60 * 60
+        }
+        return 6 * 60 * 60
+    }
 
-        throw lastError ?? TMDBError.invalidResponse
+    /// Cache keys are host-independent and include only a SHA-256 digest of
+    /// the credential, never the raw API key or bearer token.
+    static func cacheKey(
+        path: String,
+        language: String,
+        queryItems: [URLQueryItem],
+        apiKey: String,
+        isV4: Bool
+    ) -> String {
+        var allItems = queryItems.filter { $0.name.lowercased() != "api_key" }
+        allItems.append(URLQueryItem(name: "language", value: language))
+        let canonicalQuery = allItems
+            .map { "\($0.name)=\($0.value ?? "")" }
+            .sorted()
+            .joined(separator: "&")
+        let credential = "\(isV4 ? "bearer" : "v3"):\(apiKey)"
+        let credentialDigest = TMDBResponseCache.sha256Hex(credential)
+        return "tmdb.v2|\(path)|\(canonicalQuery)|\(credentialDigest)"
+    }
+
+    private static func parseRetryAfter(_ raw: String?) -> TimeInterval? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if let seconds = TimeInterval(raw) {
+            return max(0, seconds)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        if let date = formatter.date(from: raw) {
+            return max(0, date.timeIntervalSinceNow)
+        }
+        return nil
+    }
+
+    private func retryDelayFor(attempt: Int, retryAfter: TimeInterval?) -> TimeInterval {
+        if let retryAfter {
+            return min(max(0, retryAfter), retryAfterCap)
+        }
+        if abs(retryDelay - 0.35) < 0.0001 {
+            return attempt == 1 ? 0.35 : 0.8
+        }
+        return retryDelay * Double(attempt)
     }
 
     private static func decodeJSON(_ data: Data) throws -> [String: Any] {
@@ -356,42 +935,9 @@ public struct TMDBClient: Sendable {
         }
     }
 
-    private static func isTransientNetworkError(_ error: Error) -> Bool {
-        let code: URLError.Code?
-        if let urlError = error as? URLError {
-            code = urlError.code
-        } else {
-            let nsError = error as NSError
-            code = nsError.domain == NSURLErrorDomain
-                ? URLError.Code(rawValue: nsError.code)
-                : nil
-        }
-        guard let code else { return false }
-        switch code {
-        case .timedOut,
-             .networkConnectionLost,
-             .cannotConnectToHost,
-             .dnsLookupFailed,
-             .cannotFindHost,
-             .notConnectedToInternet:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private func sleepBeforeRetry(attempt: Int) async {
-        let delay: TimeInterval
-        if abs(retryDelay - 0.35) < 0.0001 {
-            delay = attempt == 1 ? 0.35 : 0.8
-        } else {
-            delay = retryDelay * Double(attempt)
-        }
-        guard delay > 0 else { return }
-        do {
-            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-        } catch {
-            return
+    static func titles(from json: [String: Any], defaultKind: TitleKind?) -> [Title] {
+        dictionaryArray(json["results"]).compactMap {
+            title(from: $0, defaultKind: defaultKind)
         }
     }
 

@@ -50,11 +50,27 @@ public struct CinemetaFallbackClient: Sendable {
     // MARK: - Catalogs
 
     public func topTitles(kind: TitleKind, limit: Int = 20) async throws -> [Title] {
+        try await catalogTitles(kind: kind, catalogID: "top", limit: limit)
+    }
+
+    /// Fetches one of Cinemeta's real catalogs: `top`, `imdbRating`, or `top`
+    /// with a `genre=<Name>` extra (for example `genre=Action`).
+    public func catalogTitles(
+        kind: TitleKind,
+        catalogID: String,
+        genre: String? = nil,
+        limit: Int = 20
+    ) async throws -> [Title] {
         let type = kind == .movie ? "movie" : "series"
+        var extra: [String: String] = [:]
+        if let genre = genre?.trimmingCharacters(in: .whitespacesAndNewlines), !genre.isEmpty {
+            extra["genre"] = genre
+        }
         let previews = try await stremioClient.fetchCatalog(
             addon: Self.addon,
             type: type,
-            catalogID: "top"
+            catalogID: catalogID,
+            extra: extra
         )
         return previews.prefix(max(0, limit)).map { preview in
             title(from: preview, kindHint: kind)

@@ -124,6 +124,8 @@ final class AppContainer {
     let profileManager: ProfileManager
     let tmdbClient: TMDBClient
     let cinemetaClient: CinemetaFallbackClient
+    let homeFeedLoader: HomeFeedLoader
+    let searchLoader: SearchLoader
     let stremioClient: StremioAddonClient
     let jsPluginRuntime: JSPluginRuntime
     let pluginRepositoryManager: PluginRepositoryManager
@@ -204,6 +206,24 @@ final class AppContainer {
                 TMDBClient.resolvedBaseURL(from: box.settings.tmdbBaseURL)
             }
         )
+        let cinemeta = CinemetaFallbackClient(
+            stremioClient: StremioAddonClient(session: .shared, perAddonTimeout: 5)
+        )
+        let homeFeedLoader = HomeFeedLoader(
+            tmdbClient: tmdb,
+            cinemetaClient: cinemeta,
+            tmdbKeyProvider: { box.settings.tmdbAPIKey },
+            loadKeyProvider: {
+                let settings = box.settings
+                let base = TMDBClient.resolvedBaseURL(from: settings.tmdbBaseURL).absoluteString
+                return "\(settings.tmdbAPIKey)|\(base)"
+            }
+        )
+        let searchLoader = SearchLoader(
+            tmdbKeyProvider: { box.settings.tmdbAPIKey },
+            tmdbSearch: { try await tmdb.search(query: $0) },
+            cinemetaSearch: { try await cinemeta.search(query: $0) }
+        )
 
         let aggregator = StreamAggregator(
             profileManager: manager,
@@ -231,7 +251,9 @@ final class AppContainer {
         self.profileManager = manager
         self.settingsBox = box
         self.tmdbClient = tmdb
-        self.cinemetaClient = CinemetaFallbackClient(stremioClient: stremioClient)
+        self.cinemetaClient = cinemeta
+        self.homeFeedLoader = homeFeedLoader
+        self.searchLoader = searchLoader
         self.stremioClient = stremioClient
         self.jsPluginRuntime = pluginRuntime
         self.pluginRepositoryManager = repoManager
@@ -321,35 +343,40 @@ final class AppContainer {
 
     // MARK: - TMDB key validation
 
-    func validateTMDBKey(_ rawKey: String) async -> TMDBKeyValidation {
-        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return .empty }
+    func validateTMDBKey(
+        _ rawKey: String,
+        session: URLSession = .shared
+    ) async -> TMDBKeyValidation {
         let baseURL = TMDBClient.resolvedBaseURL(from: profileManager.settings.tmdbBaseURL)
-        let client = TMDBClient(
+        return await TMDBKeyValidator.validate(
+            key: rawKey,
             baseURL: baseURL,
-            apiKey: key,
-            maxAttempts: 1,
-            requestTimeout: 12
+            session: session
         )
-        do {
-            _ = try await client.trending(kind: .movie, page: 1)
-            return .valid
-        } catch let error as TMDBError {
-            switch error {
-            case .missingAPIKey:
-                return .empty
-            case .httpStatus(401):
-                return .invalid("TMDB rejected this API key (HTTP 401).")
-            case .httpStatus(let code):
-                return .invalid("TMDB returned HTTP status \(code).")
-            default:
-                return .invalid(error.localizedDescription)
+    }
+
+    // MARK: - Title details loader
+
+    func makeTitleDetailLoader(for title: Title) -> TitleDetailLoader {
+        let tmdb = tmdbClient
+        let cinemeta = cinemetaClient
+        let box = settingsBox
+        return TitleDetailLoader(
+            title: title,
+            tmdbKeyProvider: { box.settings.tmdbAPIKey },
+            tmdbDetails: { tmdbID, kind in
+                try await tmdb.titleDetails(tmdbID: tmdbID, kind: kind)
+            },
+            tmdbResolveExternalID: { imdbID in
+                try await tmdb.resolveExternalID(imdbID: imdbID)
+            },
+            cinemetaDetailsByIMDb: { imdbID, kind in
+                try await cinemeta.titleDetails(imdbID: imdbID, kind: kind)
+            },
+            cinemetaDetailsMatching: { title in
+                try await cinemeta.titleDetails(matching: title)
             }
-        } catch let error as URLError {
-            return .unreachable(error.localizedDescription)
-        } catch {
-            return .unreachable(error.localizedDescription)
-        }
+        )
     }
 
     // MARK: - Sources: Addons & Plugin Repositories

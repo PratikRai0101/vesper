@@ -3,25 +3,22 @@ import SwiftUI
 struct HomeView: View {
     @Environment(AppContainer.self) private var container
     @Environment(AppRouter.self) private var router
+    @Environment(\.scenePhase) private var scenePhase
 
-    @State private var trendingTitles: [Title] = []
-    @State private var popularMovies: [Title] = []
-    @State private var popularSeries: [Title] = []
-    @State private var topRated: [Title] = []
-    @State private var heroTitles: [Title] = []
     @State private var stremioShelves: [StremioShelf] = []
     @State private var continueItems: [ContinueWatchingEntry] = []
 
-    @State private var isLoadingTMDB = false
     @State private var isLoadingStremio = false
-    @State private var usingCinemetaFallback = false
     @State private var isAggregatingTitleID: String?
     @State private var resolvingPreviewID: String?
-    @State private var tmdbError: String?
     @State private var stremioAlertMessage: String?
 
     @State private var pickerContext: StreamPickerContext?
     @State private var pendingPickerPlayback: PendingPlayback?
+
+    private var loader: HomeFeedLoader {
+        container.homeFeedLoader
+    }
 
     // MARK: - Reload keys
 
@@ -73,22 +70,22 @@ struct HomeView: View {
                         .padding(.top, 16)
                 }
 
-                if let tmdbError {
+                if let errorMessage = loader.errorMessage {
                     VesperMessageBanner(
                         tone: .error,
-                        message: tmdbError,
+                        message: errorMessage,
                         actionTitle: "Retry",
-                        action: { Task { await loadTMDB() } }
+                        action: { Task { await loader.refresh() } }
                     )
                     .padding(.horizontal, 24)
                 }
 
-                if usingCinemetaFallback {
+                if loader.showsTMDBUnreachableBanner {
                     VesperMessageBanner(
                         tone: .warning,
                         message: "TMDB unreachable — showing Cinemeta catalog",
                         actionTitle: "Retry",
-                        action: { Task { await loadTMDB() } }
+                        action: { Task { await loader.refresh() } }
                     )
                     .padding(.horizontal, 24)
                 }
@@ -119,6 +116,8 @@ struct HomeView: View {
                         onRemove: { entry in removeWatchProgress(entry) }
                     )
 
+                    // Home discovery shelves are inserted directly below
+                    // Continue Watching. Keep new rows anchored here.
                     DownloadShelfRow(
                         downloads: completedDownloads,
                         onPlay: { item in
@@ -126,20 +125,19 @@ struct HomeView: View {
                         }
                     )
 
-                    PosterShelfRow(title: "Trending Now", titles: trendingTitles) { title in
-                        router.push(title)
-                    }
-
-                    PosterShelfRow(title: "Popular Movies", titles: popularMovies) { title in
-                        router.push(title)
-                    }
-
-                    PosterShelfRow(title: "Popular Series", titles: popularSeries) { title in
-                        router.push(title)
-                    }
-
-                    PosterShelfRow(title: "Top Rated", titles: topRated) { title in
-                        router.push(title)
+                    ForEach(loader.shelfSlots) { slot in
+                        Group {
+                            if let shelf = slot.shelf {
+                                PosterShelfRow(title: shelf.title, titles: shelf.titles) { title in
+                                    router.push(title)
+                                }
+                            } else if loader.loadCycle == 0 || loader.isLoading {
+                                HomeShelfLoadingPlaceholder(title: slot.title)
+                            }
+                        }
+                        .task(id: loader.loadCycle) {
+                            loader.loadShelfIfNeeded(id: slot.id)
+                        }
                     }
 
                     ForEach(stremioShelves) { shelf in
@@ -159,22 +157,13 @@ struct HomeView: View {
                         }
                     }
 
-                    if isLoadingTMDB && trendingTitles.isEmpty {
-                        HStack(spacing: 10) {
-                            ProgressView().tint(VesperTheme.textSecondary)
-                            Text("Loading TMDB shelves…")
-                                .font(VesperFont.callout)
-                                .foregroundStyle(VesperTheme.textSecondary)
-                        }
-                    }
-
                     if showsEmptyState {
                         VesperEmptyState(
                             systemImage: "film.stack",
                             title: "Nothing here yet",
                             message: hasTMDBKey
-                                ? "Install a Stremio Addon or Nuvio Plugin Repository in Sources to discover Streams and shelves."
-                                : "Add your free TMDB API key in Settings, or install a Stremio Catalog Addon in Sources to see shelves here."
+                                ? "Check your connection and pull to refresh, or install a Stremio Catalog Addon in Sources to discover Streams and shelves."
+                                : "Add your free TMDB API key in Settings to unlock discovery & metadata, or install a Stremio Catalog Addon in Sources to see shelves here."
                         )
                         .padding(.top, 8)
                     }
@@ -188,7 +177,7 @@ struct HomeView: View {
         .navigationTitle("Home")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: tmdbLoadKey) {
-            await loadTMDB()
+            await loader.loadIfNeeded()
         }
         .task(id: stremioLoadKey) {
             await loadStremioShelves()
@@ -196,8 +185,12 @@ struct HomeView: View {
         .task(id: continueLoadKey) {
             await loadContinueWatching()
         }
+        .onChange(of: scenePhase) { _, newPhase in
+            guard newPhase == .active else { return }
+            Task { await loader.handleForeground() }
+        }
         .refreshable {
-            await loadTMDB()
+            await loader.refresh()
             await loadStremioShelves()
             await loadContinueWatching()
         }
@@ -249,7 +242,7 @@ struct HomeView: View {
                 Text("Unlock discovery & metadata")
                     .font(VesperFont.headline)
                     .foregroundStyle(VesperTheme.textPrimary)
-                Text("Add your free TMDB API key in Settings to unlock discovery & metadata, including posters, cast, trailers, and Seasons & Episodes.")
+                Text("Add your free TMDB API key in Settings to unlock discovery & metadata, including posters, cast, trailers, and Seasons & Episodes. Without a key, Home shows the Cinemeta catalog.")
                     .font(VesperFont.callout)
                     .foregroundStyle(VesperTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -274,8 +267,8 @@ struct HomeView: View {
     }
 
     private var displayHeroTitles: [Title] {
-        if !heroTitles.isEmpty {
-            return heroTitles
+        if !loader.heroTitles.isEmpty {
+            return loader.heroTitles
         }
         var seen = Set<String>()
         var fallback: [Title] = []
@@ -292,149 +285,12 @@ struct HomeView: View {
         displayHeroTitles.isEmpty
             && continueItems.isEmpty
             && container.downloadManager.downloads.filter { $0.state == .completed }.isEmpty
-            && trendingTitles.isEmpty
-            && popularMovies.isEmpty
-            && popularSeries.isEmpty
-            && topRated.isEmpty
+            && loader.shelves.isEmpty
             && stremioShelves.isEmpty
-            && !isLoadingTMDB
+            && loader.loadCycle > 0
+            && !loader.isLoading
             && !isLoadingStremio
-            && tmdbError == nil
-    }
-
-    // MARK: - TMDB loading
-
-    private func capture<T>(_ operation: @escaping () async throws -> T) async -> Result<T, Error> {
-        do {
-            return .success(try await operation())
-        } catch {
-            return .failure(error)
-        }
-    }
-
-    private func loadTMDB() async {
-        let key = container.profileManager.settings.tmdbAPIKey
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            trendingTitles = []
-            popularMovies = []
-            popularSeries = []
-            topRated = []
-            heroTitles = []
-            tmdbError = nil
-            usingCinemetaFallback = false
-            await loadCinemetaFallback()
-            return
-        }
-
-        let client = container.tmdbClient
-        isLoadingTMDB = true
-        tmdbError = nil
-
-        async let trendingResult = capture { try await client.trending() }
-        async let moviesResult = capture { try await client.popular(kind: .movie) }
-        async let seriesResult = capture { try await client.popular(kind: .series) }
-        async let topResult = capture { try await client.topRated(kind: .movie) }
-
-        let (trending, movies, series, top) = await (
-            trendingResult,
-            moviesResult,
-            seriesResult,
-            topResult
-        )
-        guard !Task.isCancelled else { return }
-
-        let moviesTitles = try? movies.get()
-        let seriesTitles = try? series.get()
-        let topTitles = try? top.get()
-
-        var primaryFailure: String?
-        if case .failure(let error) = trending {
-            primaryFailure = error.localizedDescription
-        }
-
-        if primaryFailure != nil || (moviesTitles == nil && seriesTitles == nil && topTitles == nil) {
-            await loadCinemetaFallback(fallbackFailureMessage: primaryFailure)
-            return
-        }
-
-        usingCinemetaFallback = false
-        popularMovies = moviesTitles ?? []
-        popularSeries = seriesTitles ?? []
-        topRated = topTitles ?? []
-
-        var heroCandidates: [Title] = []
-        if case .success(let titles) = trending {
-            trendingTitles = titles
-            heroCandidates = Array(
-                titles.filter { $0.backdropPath != nil || $0.posterPath != nil }.prefix(5)
-            )
-            heroTitles = heroCandidates
-        }
-
-        tmdbError = nil
-        isLoadingTMDB = false
-
-        // Warm disk + memory image cache for visible hero backdrops and first-row posters.
-        let prefetchURLs: [URL] =
-            heroCandidates.compactMap { TMDBImageURL.backdrop($0.backdropPath) } +
-            (trendingTitles.prefix(12) + popularMovies.prefix(10) + popularSeries.prefix(10))
-                .compactMap { TMDBImageURL.poster($0.posterPath) }
-        VesperImageCache.shared.prefetch(urls: prefetchURLs)
-
-        if !heroCandidates.isEmpty {
-            let enriched = await enrichHeroTitles(heroCandidates, client: client)
-            if !Task.isCancelled {
-                heroTitles = enriched
-            }
-        }
-    }
-
-    private func loadCinemetaFallback(fallbackFailureMessage: String? = nil) async {
-        isLoadingTMDB = true
-        let client = container.cinemetaClient
-        do {
-            let shelves = try await client.homeShelves(limit: 20)
-            guard !Task.isCancelled else { return }
-            let movies = shelves.movies
-            let series = shelves.series
-            trendingTitles = movies
-            popularMovies = movies
-            popularSeries = series
-            topRated = []
-            let candidates = Array(
-                movies.filter { $0.backdropPath != nil || $0.posterPath != nil }.prefix(5)
-            )
-            heroTitles = candidates
-            usingCinemetaFallback = true
-            tmdbError = nil
-        } catch {
-            guard !Task.isCancelled else { return }
-            usingCinemetaFallback = false
-            tmdbError = fallbackFailureMessage ?? error.localizedDescription
-        }
-        isLoadingTMDB = false
-    }
-
-    private func enrichHeroTitles(_ candidates: [Title], client: TMDBClient) async -> [Title] {
-        await withTaskGroup(of: (Int, Title).self) { group in
-            for (index, candidate) in candidates.enumerated() {
-                group.addTask {
-                    if let details = try? await client.titleDetails(
-                        tmdbID: candidate.tmdbID,
-                        kind: candidate.kind
-                    ) {
-                        return (index, details.title)
-                    }
-                    return (index, candidate)
-                }
-            }
-            var pairs: [(Int, Title)] = []
-            for await pair in group {
-                pairs.append(pair)
-            }
-            return pairs.sorted { $0.0 < $1.0 }.map(\.1)
-        }
+            && loader.errorMessage == nil
     }
 
     // MARK: - Stremio shelves
@@ -500,51 +356,63 @@ struct HomeView: View {
     private func openStremioPreview(_ preview: StremioMetaPreview, shelf: StremioShelf) {
         guard resolvingPreviewID == nil else { return }
         let rawID = preview.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind: TitleKind = shelf.type == "movie" ? .movie : .series
+        let hasKey = hasTMDBKey
+        let tmdbClient = container.tmdbClient
+        let cinemetaClient = container.cinemetaClient
 
+        enum Resolution {
+            case imdb(String)
+            case tmdb(Int)
+        }
+
+        let resolution: Resolution
         if rawID.hasPrefix("tt") {
-            guard !tmdbKey.isEmpty else {
-                stremioAlertMessage = "Add your free TMDB API key in Settings to resolve this Stremio Catalog Title into a canonical TMDB Title."
-                return
-            }
-            resolvingPreviewID = preview.id
-            let client = container.tmdbClient
-            Task {
-                defer { resolvingPreviewID = nil }
-                do {
-                    if let title = try await client.resolveExternalID(imdbID: rawID) {
-                        router.push(title)
-                    } else {
-                        stremioAlertMessage = "TMDB could not resolve \(preview.name) from IMDb ID \(rawID)."
-                    }
-                } catch {
-                    stremioAlertMessage = error.localizedDescription
-                }
-            }
+            resolution = .imdb(rawID)
+        } else if let tmdbID = AppContainer.tmdbID(from: rawID) {
+            resolution = .tmdb(tmdbID)
+        } else {
+            stremioAlertMessage = "This Stremio Catalog entry (\(rawID)) has no IMDb or TMDB ID, so it cannot be mapped to a canonical Title. Install an Addon whose catalog uses IMDb IDs."
             return
         }
 
-        if AppContainer.tmdbID(from: rawID) != nil {
-            guard !tmdbKey.isEmpty else {
-                stremioAlertMessage = "Add your free TMDB API key in Settings to open this Stremio Catalog Title."
-                return
-            }
-            resolvingPreviewID = preview.id
-            let client = container.tmdbClient
-            let kind: TitleKind = shelf.type == "movie" ? .movie : .series
-            let tmdbID = AppContainer.tmdbID(from: rawID) ?? 0
-            Task {
-                defer { resolvingPreviewID = nil }
-                do {
-                    let details = try await client.titleDetails(tmdbID: tmdbID, kind: kind)
-                    router.push(details.title)
-                } catch {
-                    stremioAlertMessage = error.localizedDescription
+        let previewName = preview.name
+        resolvingPreviewID = preview.id
+        Task {
+            defer { resolvingPreviewID = nil }
+            let tmdbOperation: @Sendable () async throws -> Title? = {
+                guard hasKey else { return nil }
+                switch resolution {
+                case .imdb(let imdbID):
+                    return try await tmdbClient.resolveExternalID(imdbID: imdbID)
+                case .tmdb(let tmdbID):
+                    return try await tmdbClient.titleDetails(tmdbID: tmdbID, kind: kind).title
                 }
             }
-            return
+            let cinemetaOperation: @Sendable () async throws -> Title? = {
+                switch resolution {
+                case .imdb(let imdbID):
+                    return try await cinemetaClient.titleDetails(imdbID: imdbID, kind: kind)?.title
+                case .tmdb(let tmdbID):
+                    let probe = Title(tmdbID: tmdbID, name: previewName, kind: kind)
+                    return try await cinemetaClient.titleDetails(matching: probe)?.title
+                }
+            }
+            let resolved = await PreviewTitleResolver.resolve(
+                hasTMDBKey: hasKey,
+                hedgeDelay: 1.0,
+                tmdb: tmdbOperation,
+                cinemeta: cinemetaOperation
+            )
+            guard !Task.isCancelled else { return }
+            if let title = resolved {
+                router.push(title)
+            } else {
+                stremioAlertMessage = hasKey
+                    ? "TMDB and Cinemeta could not resolve \(previewName). Try again when you are online, or search for it instead."
+                    : "Cinemeta could not resolve \(previewName). Check your connection, or add your free TMDB API key in Settings."
+            }
         }
-
-        stremioAlertMessage = "This Stremio Catalog entry (\(rawID)) has no IMDb or TMDB ID, so it cannot be mapped to a canonical Title. Install an Addon whose catalog uses IMDb IDs."
     }
 
     // MARK: - Continue Watching
@@ -727,6 +595,38 @@ struct HomeView: View {
                 nextEpisode: pending.nextEpisode,
                 initialStream: pending.stream,
                 availableStreams: pending.availableStreams
+            )
+        }
+    }
+}
+
+// MARK: - Shelf placeholder
+
+private struct HomeShelfLoadingPlaceholder: View {
+    let title: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title)
+                .font(VesperFont.section)
+                .foregroundStyle(VesperTheme.textPrimary)
+
+            HStack(spacing: 10) {
+                ProgressView().tint(VesperTheme.textSecondary)
+                Text("Loading \(title)…")
+                    .font(VesperFont.callout)
+                    .foregroundStyle(VesperTheme.textSecondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 28)
+            .padding(.horizontal, 16)
+            .background(
+                RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
+                    .fill(VesperTheme.surface.opacity(0.6))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
+                    .strokeBorder(VesperTheme.border, lineWidth: 1)
             )
         }
     }
