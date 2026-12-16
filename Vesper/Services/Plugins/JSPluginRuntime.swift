@@ -51,7 +51,7 @@ public struct JSPluginRuntime: Sendable {
 
     public init(
         session: URLSession = .shared,
-        timeout: TimeInterval = 10,
+        timeout: TimeInterval = 22,
         userAgent: String = "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
         logHandler: (@Sendable (PluginLogEntry) -> Void)? = nil
     ) {
@@ -467,6 +467,10 @@ public struct JSPluginRuntime: Sendable {
         } else if let dictionary = parsed as? [String: Any] {
             if let streams = dictionary["streams"] as? [[String: Any]] {
                 rawStreams = streams
+            } else if let stream = dictionary["streams"] as? [String: Any] {
+                rawStreams = [stream]
+            } else if dictionary["streams"] is NSNull {
+                rawStreams = []
             } else {
                 rawStreams = [dictionary]
             }
@@ -476,7 +480,7 @@ public struct JSPluginRuntime: Sendable {
 
         var streams: [Stream] = []
         for (index, item) in rawStreams.enumerated() {
-            guard let urlString = nonEmptyString(item["url"]),
+            guard let urlString = firstNonEmptyString(in: item, keys: ["url", "directUrl", "file", "link", "src"]),
                   let url = URL(string: urlString),
                   let scheme = url.scheme?.lowercased(),
                   scheme == "http" || scheme == "https" else {
@@ -484,11 +488,19 @@ public struct JSPluginRuntime: Sendable {
             }
 
             var headers: [String: String] = [:]
-            if let headerDict = item["headers"] as? [String: Any] {
-                for (key, value) in headerDict {
-                    if let string = stringValue(value) {
-                        headers[key] = string
+            for headerKey in ["headers", "httpHeaders"] {
+                if let headerDict = item[headerKey] as? [String: Any] {
+                    for (key, value) in headerDict {
+                        if let string = stringValue(value) {
+                            headers[key] = string
+                        }
                     }
+                }
+            }
+            if let referer = nonEmptyString(item["referer"]) ?? nonEmptyString(item["referrer"]) {
+                let hasReferer = headers.keys.contains { $0.lowercased() == "referer" }
+                if !hasReferer {
+                    headers["Referer"] = referer
                 }
             }
 
@@ -570,9 +582,18 @@ public struct JSPluginRuntime: Sendable {
     }
 
     private static func nonEmptyString(_ value: Any?) -> String? {
-        guard let string = value as? String else { return nil }
+        guard let string = value as? String, !string.isEmpty else { return nil }
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func firstNonEmptyString(in dictionary: [String: Any], keys: [String]) -> String? {
+        for key in keys {
+            if let value = nonEmptyString(dictionary[key]) {
+                return value
+            }
+        }
+        return nil
     }
 
     private static func stringValue(_ value: Any?) -> String? {

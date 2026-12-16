@@ -146,6 +146,311 @@ TextDecoder.prototype.decode = function(input) {
   return out;
 };
 
+/* ---------- Buffer ---------- */
+function __utf8EncodeBytes(str) {
+  var encoded = new TextEncoder().encode(str);
+  var bytes = [];
+  for (var i = 0; i < encoded.length; i++) bytes.push(encoded[i] & 255);
+  return bytes;
+}
+function __utf8DecodeBytes(bytes) {
+  var arr = [];
+  for (var i = 0; i < bytes.length; i++) arr.push(bytes[i] & 255);
+  return new TextDecoder().decode(arr);
+}
+function __base64EncodeBytes(bytes, urlSafe, includePadding) {
+  var out = '';
+  var len = bytes.length;
+  for (var i = 0; i < len; i += 3) {
+    var b0 = bytes[i] & 255;
+    var hasB = i + 1 < len;
+    var hasC = i + 2 < len;
+    var b1 = hasB ? (bytes[i + 1] & 255) : 0;
+    var b2 = hasC ? (bytes[i + 2] & 255) : 0;
+    out += __b64chars.charAt(b0 >> 2);
+    out += __b64chars.charAt(((b0 & 3) << 4) | (b1 >> 4));
+    if (hasB) {
+      out += __b64chars.charAt(((b1 & 15) << 2) | (b2 >> 6));
+    } else if (includePadding) {
+      out += '=';
+    }
+    if (hasC) {
+      out += __b64chars.charAt(b2 & 63);
+    } else if (includePadding) {
+      out += '=';
+    }
+  }
+  if (urlSafe) {
+    out = out.replace(/\+/g, '-').replace(/\//g, '_');
+  }
+  return out;
+}
+function __base64DecodeBytes(input) {
+  var str = String(input).replace(/[\t\n\f\r ]/g, '');
+  str = str.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+  if (str.length % 4 === 1) throw new Error('Invalid base64 string');
+  var bytes = [];
+  var acc = 0;
+  var bits = 0;
+  for (var i = 0; i < str.length; i++) {
+    var val = __b64chars.indexOf(str.charAt(i));
+    if (val === -1) throw new Error('Invalid base64 string');
+    acc = (acc << 6) | val;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((acc >> bits) & 255);
+    }
+  }
+  return bytes;
+}
+function __hexEncodeBytes(bytes) {
+  var out = '';
+  for (var i = 0; i < bytes.length; i++) {
+    var h = (bytes[i] & 255).toString(16);
+    out += h.length === 1 ? '0' + h : h;
+  }
+  return out;
+}
+function __hexDecodeBytes(input) {
+  var str = String(input).replace(/\s+/g, '');
+  if (str.length % 2 !== 0) throw new Error('Invalid hex string');
+  var bytes = [];
+  for (var i = 0; i < str.length; i += 2) {
+    var value = parseInt(str.slice(i, i + 2), 16);
+    if (isNaN(value)) throw new Error('Invalid hex string');
+    bytes.push(value);
+  }
+  return bytes;
+}
+function __normalizeEncoding(encoding) {
+  var name = (encoding === undefined || encoding === null) ? 'utf8' : String(encoding).toLowerCase();
+  if (name === 'utf-8') return 'utf8';
+  return name;
+}
+function __bufferEncodeString(str, encoding) {
+  var enc = __normalizeEncoding(encoding);
+  if (enc === 'utf8') return __utf8EncodeBytes(str);
+  if (enc === 'base64' || enc === 'base64url') return __base64DecodeBytes(str);
+  if (enc === 'hex') return __hexDecodeBytes(str);
+  if (enc === 'latin1' || enc === 'binary' || enc === 'ascii') {
+    var bytes = [];
+    for (var i = 0; i < str.length; i++) bytes.push(str.charCodeAt(i) & 255);
+    return bytes;
+  }
+  throw new Error('Unknown encoding: ' + encoding);
+}
+function __bufferDecodeBytes(bytes, encoding) {
+  var enc = __normalizeEncoding(encoding);
+  if (enc === 'utf8') return __utf8DecodeBytes(bytes);
+  if (enc === 'base64') return __base64EncodeBytes(bytes, false, true);
+  if (enc === 'base64url') return __base64EncodeBytes(bytes, true, false);
+  if (enc === 'hex') return __hexEncodeBytes(bytes);
+  if (enc === 'latin1' || enc === 'binary' || enc === 'ascii') {
+    var out = '';
+    for (var i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i] & 255);
+    return out;
+  }
+  throw new Error('Unknown encoding: ' + encoding);
+}
+function __makeBuffer(bytes) {
+  var buf = new Uint8Array(bytes.length);
+  for (var i = 0; i < bytes.length; i++) buf[i] = bytes[i] & 255;
+  Object.defineProperty(buf, '__isBuffer', { value: true, enumerable: false, configurable: false });
+  Object.defineProperty(buf, 'toString', {
+    value: function(encoding, start, end) {
+      var length = this.length;
+      var from = start === undefined ? 0 : (Number(start) || 0);
+      var to = end === undefined ? length : Number(end);
+      if (isNaN(to)) to = length;
+      if (from < 0) from = 0;
+      if (to > length) to = length;
+      if (to < from) to = from;
+      var slice = [];
+      for (var i = from; i < to; i++) slice.push(this[i]);
+      return __bufferDecodeBytes(slice, encoding);
+    },
+    enumerable: false,
+    configurable: true,
+    writable: true
+  });
+  Object.defineProperty(buf, 'toJSON', {
+    value: function() {
+      var data = [];
+      for (var i = 0; i < this.length; i++) data.push(this[i]);
+      return { type: 'Buffer', data: data };
+    },
+    enumerable: false,
+    configurable: true,
+    writable: true
+  });
+  return buf;
+}
+function Buffer() {
+  throw new TypeError('Buffer is not a constructor; use Buffer.from() or Buffer.alloc()');
+}
+Buffer.from = function(input, encoding) {
+  if (typeof input === 'string') {
+    return __makeBuffer(__bufferEncodeString(input, encoding));
+  }
+  if (input === undefined || input === null) {
+    throw new TypeError('The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array');
+  }
+  if (typeof input === 'object') {
+    if (input instanceof ArrayBuffer) {
+      var abView = new Uint8Array(input);
+      var abBytes = [];
+      for (var a = 0; a < abView.length; a++) abBytes.push(abView[a]);
+      return __makeBuffer(abBytes);
+    }
+    if (typeof input.length === 'number') {
+      var bytes = [];
+      for (var i = 0; i < input.length; i++) bytes.push(Number(input[i]) & 255);
+      return __makeBuffer(bytes);
+    }
+    if (input.buffer instanceof ArrayBuffer) {
+      var view = new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength);
+      var copied = [];
+      for (var j = 0; j < view.length; j++) copied.push(view[j]);
+      return __makeBuffer(copied);
+    }
+    if (input.data && typeof input.data.length === 'number') {
+      return Buffer.from(input.data);
+    }
+  }
+  throw new TypeError('Unsupported input for Buffer.from');
+};
+Buffer.alloc = function(size, fill) {
+  var length = Math.floor(Number(size));
+  if (isNaN(length) || length < 0) length = 0;
+  var fillValue = 0;
+  if (typeof fill === 'number') {
+    fillValue = fill & 255;
+  } else if (typeof fill === 'string' && fill.length > 0) {
+    fillValue = fill.charCodeAt(0) & 255;
+  }
+  var bytes = [];
+  for (var i = 0; i < length; i++) bytes.push(fillValue);
+  return __makeBuffer(bytes);
+};
+Buffer.isBuffer = function(value) {
+  return !!(value && typeof value === 'object' && value.__isBuffer === true);
+};
+Buffer.isEncoding = function(encoding) {
+  var enc = __normalizeEncoding(encoding);
+  return enc === 'utf8' || enc === 'base64' || enc === 'base64url' || enc === 'hex' ||
+    enc === 'latin1' || enc === 'binary' || enc === 'ascii';
+};
+Buffer.byteLength = function(input, encoding) {
+  if (typeof input === 'string') return __bufferEncodeString(input, encoding).length;
+  if (input && typeof input.length === 'number') return input.length;
+  return 0;
+};
+Buffer.concat = function(list, totalLength) {
+  if (!Array.isArray(list)) throw new TypeError('The "list" argument must be an Array of Buffers');
+  var bytes = [];
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i];
+    if (item === undefined || item === null) continue;
+    for (var j = 0; j < item.length; j++) bytes.push(item[j] & 255);
+  }
+  if (totalLength !== undefined) {
+    var limit = Math.floor(Number(totalLength));
+    if (!isNaN(limit) && limit >= 0) {
+      bytes = bytes.slice(0, limit);
+      while (bytes.length < limit) bytes.push(0);
+    }
+  }
+  return __makeBuffer(bytes);
+};
+__global.Buffer = Buffer;
+
+/* ---------- AbortController / AbortSignal ---------- */
+function __makeAbortError(message) {
+  var err = new Error(message || 'The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+function __abortReasonError(signal) {
+  var reason = signal ? signal.reason : undefined;
+  if (reason instanceof Error) return reason;
+  if (reason !== undefined && reason !== null) {
+    var err = new Error(String(reason));
+    err.name = 'AbortError';
+    return err;
+  }
+  return __makeAbortError('The operation was aborted.');
+}
+function AbortSignal() {
+  this.aborted = false;
+  this.reason = undefined;
+  this.onabort = null;
+  this._listeners = [];
+}
+AbortSignal.prototype.addEventListener = function(type, listener) {
+  if (String(type) !== 'abort' || !listener) return;
+  if (this._listeners.indexOf(listener) === -1) this._listeners.push(listener);
+};
+AbortSignal.prototype.removeEventListener = function(type, listener) {
+  if (String(type) !== 'abort') return;
+  var idx = this._listeners.indexOf(listener);
+  if (idx !== -1) this._listeners.splice(idx, 1);
+};
+AbortSignal.prototype.dispatchEvent = function(event) {
+  if (event && String(event.type) === 'abort' && !this.aborted) __fireAbort(this);
+  return true;
+};
+AbortSignal.prototype.throwIfAborted = function() {
+  if (this.aborted) throw __abortReasonError(this);
+};
+function __fireAbort(signal) {
+  signal.aborted = true;
+  var listeners = signal._listeners.slice();
+  signal._listeners = [];
+  var event = { type: 'abort', target: signal, currentTarget: signal };
+  for (var i = 0; i < listeners.length; i++) {
+    try {
+      if (typeof listeners[i] === 'function') listeners[i].call(signal, event);
+      else if (listeners[i] && typeof listeners[i].handleEvent === 'function') listeners[i].handleEvent(event);
+    } catch (e) {
+      console.error(e && e.stack ? e.stack : e);
+    }
+  }
+  if (typeof signal.onabort === 'function') {
+    try { signal.onabort.call(signal, event); } catch (e) { console.error(e && e.stack ? e.stack : e); }
+  }
+}
+function __abortSignalWithReason(signal, reason) {
+  if (!signal || signal.aborted) return;
+  signal.reason = reason !== undefined ? reason : __makeAbortError('The operation was aborted.');
+  __fireAbort(signal);
+}
+AbortSignal.abort = function(reason) {
+  var signal = new AbortSignal();
+  __abortSignalWithReason(signal, reason);
+  return signal;
+};
+AbortSignal.timeout = function(milliseconds) {
+  var controller = new AbortController();
+  var delay = Number(milliseconds);
+  if (isNaN(delay) || delay < 0) delay = 0;
+  setTimeout(function() {
+    var err = new Error('The operation timed out.');
+    err.name = 'TimeoutError';
+    controller.abort(err);
+  }, delay);
+  return controller.signal;
+};
+function AbortController() {
+  if (!(this instanceof AbortController)) return new AbortController();
+  this.signal = new AbortSignal();
+}
+AbortController.prototype.abort = function(reason) {
+  __abortSignalWithReason(this.signal, reason);
+};
+__global.AbortSignal = AbortSignal;
+__global.AbortController = AbortController;
+
 /* ---------- URLSearchParams / URL ---------- */
 function __decodeQuery(value) {
   try {
@@ -1000,7 +1305,16 @@ var module = { exports: {} };
 var exports = module.exports;
 function require(name) {
   var moduleName = String(name);
-  if (moduleName === 'cheerio') return __cheerioModule;
+  if (moduleName === 'cheerio' ||
+      moduleName === 'cheerio-without-node-native' ||
+      moduleName === 'cheerio-without-node-native/lib/slim' ||
+      moduleName === 'cheerio/lib/slim' ||
+      moduleName === 'cheerio/lib/slim.js' ||
+      moduleName === 'cheerio/lib/index' ||
+      moduleName === 'cheerio/lib/index.js') {
+    return __cheerioModule;
+  }
+  if (moduleName === 'axios') return __axiosModule;
   throw new Error("Cannot find module '" + moduleName + "'");
 }
 
@@ -1051,7 +1365,9 @@ function __normalizeHeaders(headers) {
   }
   if (typeof headers === 'object') {
     Object.keys(headers).forEach(function(key) {
-      out[String(key)] = String(headers[key]);
+      var value = headers[key];
+      if (value === undefined || value === null) return;
+      out[String(key)] = String(value);
     });
   }
   return out;
@@ -1109,6 +1425,7 @@ function fetch(input, init) {
   var url = (input && typeof input === 'object' && input.href) ? input.href : String(input);
   var method = String(init.method || 'GET').toUpperCase();
   var headers = __normalizeHeaders(init.headers);
+  var signal = init.signal || null;
   var body = init.body;
   if (body !== undefined && body !== null) {
     if (body instanceof URLSearchParams) {
@@ -1128,20 +1445,448 @@ function fetch(input, init) {
     }
   }
   return new Promise(function(resolve, reject) {
+    var settled = false;
+    function settleResolve(value) {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    }
+    function settleReject(error) {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    }
+    if (signal && signal.aborted) {
+      settleReject(__abortReasonError(signal));
+      return;
+    }
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', function() {
+        settleReject(__abortReasonError(signal));
+      });
+    }
     try {
       __nativeFetch(
         url,
         method,
         JSON.stringify(headers),
         (body === undefined || body === null) ? '' : String(body),
-        resolve,
-        reject
+        settleResolve,
+        settleReject
       );
     } catch (e) {
-      reject(e);
+      settleReject(e);
     }
   });
 }
+
+/* ---------- axios ---------- */
+function __axiosGetHeader(headersObj, name) {
+  if (!headersObj) return undefined;
+  var target = String(name).toLowerCase();
+  var keys = Object.keys(headersObj);
+  for (var i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === target) return headersObj[keys[i]];
+  }
+  return undefined;
+}
+function __axiosSetHeader(headersObj, name, value) {
+  var target = String(name).toLowerCase();
+  var keys = Object.keys(headersObj);
+  for (var i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === target) delete headersObj[keys[i]];
+  }
+  headersObj[String(name)] = value;
+}
+function __axiosFlattenHeaders(headers, method) {
+  var out = {};
+  if (!headers || typeof headers !== 'object') return out;
+  var skipKeys = { common: 1, get: 1, post: 1, put: 1, 'delete': 1, patch: 1, head: 1, options: 1 };
+  function applyHeaders(source) {
+    if (!source || typeof source !== 'object') return;
+    Object.keys(source).forEach(function(key) {
+      if (skipKeys[key.toLowerCase()]) return;
+      var value = source[key];
+      if (value === undefined || value === null) return;
+      __axiosSetHeader(out, key, value);
+    });
+  }
+  if (headers.common) applyHeaders(headers.common);
+  var methodKey = String(method || 'get').toLowerCase();
+  if (headers[methodKey]) applyHeaders(headers[methodKey]);
+  applyHeaders(headers);
+  return out;
+}
+function __axiosMergeConfig(defaults, config) {
+  defaults = defaults || {};
+  config = config || {};
+  var merged = {};
+  var skip = { headers: 1, params: 1 };
+  Object.keys(defaults).forEach(function(key) {
+    if (skip[key]) return;
+    merged[key] = defaults[key];
+  });
+  Object.keys(config).forEach(function(key) {
+    if (skip[key]) return;
+    if (config[key] !== undefined) merged[key] = config[key];
+  });
+  var method = String(config.method || defaults.method || 'get');
+  merged.method = method.toUpperCase();
+  var baseHeaders = __axiosFlattenHeaders(defaults.headers, method);
+  var callHeaders = __axiosFlattenHeaders(config.headers, method);
+  var mergedHeaders = {};
+  Object.keys(baseHeaders).forEach(function(key) {
+    __axiosSetHeader(mergedHeaders, key, baseHeaders[key]);
+  });
+  Object.keys(callHeaders).forEach(function(key) {
+    __axiosSetHeader(mergedHeaders, key, callHeaders[key]);
+  });
+  merged.headers = mergedHeaders;
+  var params = null;
+  if (defaults.params !== undefined && defaults.params !== null &&
+      config.params !== undefined && config.params !== null) {
+    if (typeof defaults.params === 'object' && typeof config.params === 'object' &&
+        !Array.isArray(defaults.params) && !Array.isArray(config.params) &&
+        !(defaults.params instanceof URLSearchParams) && !(config.params instanceof URLSearchParams)) {
+      var combinedParams = {};
+      Object.keys(defaults.params).forEach(function(key) {
+        combinedParams[key] = defaults.params[key];
+      });
+      Object.keys(config.params).forEach(function(key) {
+        combinedParams[key] = config.params[key];
+      });
+      params = combinedParams;
+    } else {
+      params = config.params;
+    }
+  } else if (config.params !== undefined && config.params !== null) {
+    params = config.params;
+  } else if (defaults.params !== undefined && defaults.params !== null) {
+    params = defaults.params;
+  }
+  if (params !== null) merged.params = params;
+  return merged;
+}
+function __axiosMergeDefaults(base, extra) {
+  var merged = {};
+  base = base || {};
+  extra = extra || {};
+  Object.keys(base).forEach(function(key) {
+    if (key === 'headers' && base.headers && typeof base.headers === 'object') {
+      var baseHeadersCopy = {};
+      Object.keys(base.headers).forEach(function(hk) {
+        var hv = base.headers[hk];
+        if (hv && typeof hv === 'object' && !Array.isArray(hv)) {
+          var nested = {};
+          Object.keys(hv).forEach(function(nk) { nested[nk] = hv[nk]; });
+          baseHeadersCopy[hk] = nested;
+        } else {
+          baseHeadersCopy[hk] = hv;
+        }
+      });
+      merged.headers = baseHeadersCopy;
+    } else if (key === 'params' && base.params && typeof base.params === 'object' &&
+               !Array.isArray(base.params) && !(base.params instanceof URLSearchParams)) {
+      var baseParamsCopy = {};
+      Object.keys(base.params).forEach(function(pk) { baseParamsCopy[pk] = base.params[pk]; });
+      merged.params = baseParamsCopy;
+    } else {
+      merged[key] = base[key];
+    }
+  });
+  Object.keys(extra).forEach(function(key) {
+    var value = extra[key];
+    if (value === undefined) return;
+    if (key === 'headers' && value && typeof value === 'object') {
+      var headers = merged.headers && typeof merged.headers === 'object' ? merged.headers : {};
+      Object.keys(value).forEach(function(hk) {
+        var hv = value[hk];
+        if (hv && typeof hv === 'object' && !Array.isArray(hv)) {
+          var existing = (headers[hk] && typeof headers[hk] === 'object' && !Array.isArray(headers[hk])) ? headers[hk] : {};
+          Object.keys(hv).forEach(function(nk) { existing[nk] = hv[nk]; });
+          headers[hk] = existing;
+        } else {
+          headers[hk] = hv;
+        }
+      });
+      merged.headers = headers;
+    } else if (key === 'params' && value && typeof value === 'object' &&
+               !Array.isArray(value) && !(value instanceof URLSearchParams) &&
+               merged.params && typeof merged.params === 'object' &&
+               !Array.isArray(merged.params) && !(merged.params instanceof URLSearchParams)) {
+      var params = {};
+      Object.keys(merged.params).forEach(function(pk) { params[pk] = merged.params[pk]; });
+      Object.keys(value).forEach(function(pk) { params[pk] = value[pk]; });
+      merged.params = params;
+    } else {
+      merged[key] = value;
+    }
+  });
+  return merged;
+}
+function __axiosAppendParams(url, params) {
+  if (params === undefined || params === null) return url;
+  var query = '';
+  if (typeof params === 'string') {
+    query = params.charAt(0) === '?' ? params.slice(1) : params;
+  } else if (params instanceof URLSearchParams) {
+    query = params.toString();
+  } else if (typeof params === 'object') {
+    var search = new URLSearchParams();
+    Object.keys(params).forEach(function(key) {
+      var value = params[key];
+      if (value === undefined || value === null || typeof value === 'function') return;
+      if (Array.isArray(value)) {
+        for (var i = 0; i < value.length; i++) {
+          var item = value[i];
+          if (item === undefined || item === null) continue;
+          if (typeof item === 'object') {
+            item = Object.prototype.toString.call(item) === '[object Date]' ? item.toISOString() : JSON.stringify(item);
+          }
+          search.append(key + '[]', String(item));
+        }
+      } else if (typeof value === 'object') {
+        search.append(key, Object.prototype.toString.call(value) === '[object Date]' ? value.toISOString() : JSON.stringify(value));
+      } else {
+        search.append(key, String(value));
+      }
+    });
+    query = search.toString();
+  }
+  if (!query) return url;
+  var hash = '';
+  var hashIdx = url.indexOf('#');
+  if (hashIdx !== -1) {
+    hash = url.slice(hashIdx);
+    url = url.slice(0, hashIdx);
+  }
+  return url + (url.indexOf('?') === -1 ? '?' : '&') + query + hash;
+}
+function __axiosCombineURL(baseURL, url) {
+  var target = (url === undefined || url === null) ? '' : String(url);
+  if (!baseURL) return target;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) return target;
+  var base = String(baseURL).replace(/\/+$/, '');
+  if (!target) return base;
+  return base + '/' + target.replace(/^\/+/, '');
+}
+function __axiosRequest(config) {
+  config = config || {};
+  var method = String(config.method || 'get').toUpperCase();
+  var finalURL = __axiosAppendParams(__axiosCombineURL(config.baseURL, config.url), config.params);
+  var headers = __normalizeHeaders(config.headers);
+  var data = config.data;
+  var body;
+  if (data !== undefined && data !== null) {
+    if (typeof data === 'string') {
+      body = data;
+    } else if (data instanceof URLSearchParams) {
+      body = data.toString();
+      if (!__hasHeader(headers, 'content-type')) {
+        headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
+      }
+    } else if (typeof data === 'object' && !(data instanceof ArrayBuffer) &&
+               !(typeof Uint8Array !== 'undefined' && data instanceof Uint8Array)) {
+      var contentType = __axiosGetHeader(headers, 'content-type');
+      if (contentType && String(contentType).toLowerCase().indexOf('application/x-www-form-urlencoded') !== -1) {
+        var form = new URLSearchParams();
+        Object.keys(data).forEach(function(key) {
+          var value = data[key];
+          if (value === undefined || value === null) return;
+          if (Array.isArray(value)) {
+            value.forEach(function(item) {
+              if (item !== undefined && item !== null) form.append(key, String(item));
+            });
+          } else if (typeof value === 'object') {
+            form.append(key, JSON.stringify(value));
+          } else {
+            form.append(key, String(value));
+          }
+        });
+        body = form.toString();
+      } else {
+        body = JSON.stringify(data);
+        if (!__hasHeader(headers, 'content-type')) headers['Content-Type'] = 'application/json';
+      }
+    } else {
+      body = data;
+    }
+  }
+  var requestConfig = {};
+  Object.keys(config).forEach(function(key) { requestConfig[key] = config[key]; });
+  requestConfig.method = method;
+  requestConfig.url = config.url;
+  requestConfig.baseURL = config.baseURL;
+  requestConfig.headers = headers;
+  requestConfig.data = body !== undefined ? body : data;
+  if (config.params !== undefined) requestConfig.params = config.params;
+
+  var fetchInit = { method: method, headers: headers };
+  if (body !== undefined && body !== null) fetchInit.body = body;
+  if (config.signal) fetchInit.signal = config.signal;
+
+  return fetch(finalURL, fetchInit).then(function(res) {
+    return res.text().then(function(text) {
+      var dataValue = text;
+      if (config.responseType !== 'text' && text !== '') {
+        var trimmed = text.replace(/^\s+|\s+$/g, '');
+        if (trimmed !== '') {
+          try {
+            dataValue = JSON.parse(trimmed);
+          } catch (e) {
+            dataValue = text;
+          }
+        }
+      }
+      var responseHeaders = {};
+      if (res.headers && res.headers.raw) {
+        var raw = res.headers.raw;
+        Object.keys(raw).forEach(function(key) {
+          responseHeaders[String(key).toLowerCase()] = String(raw[key]);
+        });
+      } else if (res.headers && typeof res.headers.forEach === 'function') {
+        res.headers.forEach(function(value, key) {
+          responseHeaders[String(key).toLowerCase()] = String(value);
+        });
+      }
+      var response = {
+        data: dataValue,
+        status: res.status,
+        statusText: res.statusText,
+        headers: responseHeaders,
+        config: requestConfig,
+        request: {
+          res: {
+            responseUrl: res.url
+          }
+        }
+      };
+      var validate = config.validateStatus;
+      var accepted;
+      if (validate === null) {
+        accepted = true;
+      } else if (typeof validate === 'function') {
+        accepted = !!validate(res.status);
+      } else {
+        accepted = res.status >= 200 && res.status < 300;
+      }
+      if (!accepted) {
+        var error = new Error('Request failed with status code ' + res.status);
+        error.name = 'AxiosError';
+        error.isAxiosError = true;
+        error.config = requestConfig;
+        error.response = response;
+        error.status = res.status;
+        error.code = res.status >= 500 ? 'ERR_BAD_RESPONSE' : 'ERR_BAD_REQUEST';
+        throw error;
+      }
+      return response;
+    });
+  }, function(reason) {
+    var error = (reason instanceof Error) ? reason : new Error(String(reason));
+    error.isAxiosError = true;
+    if (!error.config) error.config = requestConfig;
+    throw error;
+  });
+}
+function __axiosMake(defaults) {
+  defaults = defaults || {};
+  if (!defaults.headers || typeof defaults.headers !== 'object') {
+    defaults.headers = { common: {} };
+  } else if (!defaults.headers.common || typeof defaults.headers.common !== 'object') {
+    defaults.headers.common = {};
+  }
+  function instance(configOrUrl, maybeConfig) {
+    var callConfig;
+    if (typeof configOrUrl === 'string') {
+      callConfig = {};
+      if (maybeConfig && typeof maybeConfig === 'object') {
+        Object.keys(maybeConfig).forEach(function(key) { callConfig[key] = maybeConfig[key]; });
+      }
+      callConfig.url = configOrUrl;
+    } else {
+      callConfig = configOrUrl || {};
+    }
+    return __axiosRequest(__axiosMergeConfig(instance.defaults, callConfig));
+  }
+  instance.defaults = defaults;
+  instance.request = function(configOrUrl, maybeConfig) {
+    if (typeof configOrUrl === 'string') return instance(configOrUrl, maybeConfig);
+    return instance(configOrUrl || {});
+  };
+  instance.get = function(url, config) {
+    var cfg = {};
+    if (config && typeof config === 'object') {
+      Object.keys(config).forEach(function(key) { cfg[key] = config[key]; });
+    }
+    cfg.url = url;
+    cfg.method = 'get';
+    return instance(cfg);
+  };
+  instance['delete'] = function(url, config) {
+    var cfg = {};
+    if (config && typeof config === 'object') {
+      Object.keys(config).forEach(function(key) { cfg[key] = config[key]; });
+    }
+    cfg.url = url;
+    cfg.method = 'delete';
+    return instance(cfg);
+  };
+  instance.head = function(url, config) {
+    var cfg = {};
+    if (config && typeof config === 'object') {
+      Object.keys(config).forEach(function(key) { cfg[key] = config[key]; });
+    }
+    cfg.url = url;
+    cfg.method = 'head';
+    return instance(cfg);
+  };
+  instance.options = function(url, config) {
+    var cfg = {};
+    if (config && typeof config === 'object') {
+      Object.keys(config).forEach(function(key) { cfg[key] = config[key]; });
+    }
+    cfg.url = url;
+    cfg.method = 'options';
+    return instance(cfg);
+  };
+  instance.post = function(url, data, config) {
+    var cfg = {};
+    if (config && typeof config === 'object') {
+      Object.keys(config).forEach(function(key) { cfg[key] = config[key]; });
+    }
+    cfg.url = url;
+    cfg.method = 'post';
+    cfg.data = data;
+    return instance(cfg);
+  };
+  instance.put = function(url, data, config) {
+    var cfg = {};
+    if (config && typeof config === 'object') {
+      Object.keys(config).forEach(function(key) { cfg[key] = config[key]; });
+    }
+    cfg.url = url;
+    cfg.method = 'put';
+    cfg.data = data;
+    return instance(cfg);
+  };
+  instance.patch = function(url, data, config) {
+    var cfg = {};
+    if (config && typeof config === 'object') {
+      Object.keys(config).forEach(function(key) { cfg[key] = config[key]; });
+    }
+    cfg.url = url;
+    cfg.method = 'patch';
+    cfg.data = data;
+    return instance(cfg);
+  };
+  instance.create = function(instanceDefaults) {
+    return __axiosMake(__axiosMergeDefaults(instance.defaults, instanceDefaults || {}));
+  };
+  return instance;
+}
+var __axiosModule = __axiosMake({});
+__global.axios = __axiosModule;
 
 /* ---------- result plumbing ---------- */
 function __vesperResolveGetStreams() {
