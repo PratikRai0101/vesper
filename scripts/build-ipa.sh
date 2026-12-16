@@ -14,6 +14,7 @@
 # Environment:
 #   VESPER_CLONED_SOURCE_PACKAGES_DIR  Optional path passed to xcodebuild as
 #                                      -clonedSourcePackagesDirPath
+#   VESPER_BUILD_NUMBER   Optional CFBundleVersion override (CI passes the run number)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -95,6 +96,11 @@ if [[ "$OUTPUT_SPECIFIED" -eq 1 && "$OUTPUT_IPA" != /* ]]; then
   OUTPUT_IPA="$PWD/$OUTPUT_IPA"
 fi
 
+if [[ -n "${VESPER_BUILD_NUMBER:-}" && ! "${VESPER_BUILD_NUMBER}" =~ ^[0-9]+$ ]]; then
+  echo "error: VESPER_BUILD_NUMBER must be numeric (got: ${VESPER_BUILD_NUMBER})" >&2
+  exit 2
+fi
+
 for tool in xcodegen xcodebuild lipo file zip unzip shasum python3; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "error: required tool '$tool' not found in PATH" >&2
@@ -137,6 +143,7 @@ XCODEBUILD_ARGS=(
   CODE_SIGNING_REQUIRED=NO
   CODE_SIGN_IDENTITY=""
   DEVELOPMENT_TEAM=""
+  CURRENT_PROJECT_VERSION="${VESPER_BUILD_NUMBER:-1}"
   AD_HOC_CODE_SIGNING_ALLOWED=NO
 )
 if [[ -n "${VESPER_CLONED_SOURCE_PACKAGES_DIR:-}" ]]; then

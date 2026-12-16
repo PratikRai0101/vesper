@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-ipa-${{ github.ref }}
@@ -20,6 +20,8 @@ jobs:
   build:
     name: Build Vesper.ipa
     runs-on: macos-15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -57,6 +59,8 @@ jobs:
         run: cargo test
 
       - name: Build unsigned IPA
+        env:
+          VESPER_BUILD_NUMBER: ${{ github.run_number }}
         run: ./scripts/build-ipa.sh --release --output build/Vesper.ipa
 
       - name: Compute SHA-256 checksum
@@ -65,6 +69,24 @@ jobs:
           shasum -a 256 Vesper.ipa > Vesper.ipa.sha256
           cat Vesper.ipa.sha256
 
+      - name: Generate SideStore source.json
+        run: |
+          APP_PLIST="build/DerivedData/Build/Products/Release-iphoneos/Vesper.app/Info.plist"
+          VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP_PLIST")"
+          BUILD_VERSION="$(plutil -extract CFBundleVersion raw "$APP_PLIST")"
+          SIZE="$(stat -f%z build/Vesper.ipa)"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          DOWNLOAD_URL="https://github.com/PratikRai0101/vesper/releases/download/build-${GITHUB_RUN_NUMBER}/Vesper.ipa"
+          python3 scripts/generate-source-json.py \
+            --template sideStore/source.json \
+            --output build/source.json \
+            --version "$VERSION" \
+            --build "$BUILD_VERSION" \
+            --date "$DATE" \
+            --size "$SIZE" \
+            --download-url "$DOWNLOAD_URL"
+          cat build/source.json
+
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
@@ -72,10 +94,53 @@ jobs:
           path: |
             build/Vesper.ipa
             build/Vesper.ipa.sha256
+            build/source.json
           if-no-files-found: error
 
+  publish-main:
+    name: Publish latest build release
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Vesper-unsigned-ipa
+          path: build
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: Vesper build ${{ github.run_number }}
+          make_latest: "true"
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            build/Vesper.ipa
+            build/Vesper.ipa.sha256
+            build/source.json
+
+  publish-tag:
+    name: Publish v* tag release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Vesper-unsigned-ipa
+          path: build
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |

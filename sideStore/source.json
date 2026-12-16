@@ -6,7 +6,7 @@
   "website": "https://github.com/PratikRai0101/vesper",
   "tintColor": "#E6AA5A",
   "identifier": "app.vesper.source",
-  "sourceURL": "https://raw.githubusercontent.com/PratikRai0101/vesper/main/sideStore/source.json",
+  "sourceURL": "https://github.com/PratikRai0101/vesper/releases/latest/download/source.json",
   "featuredApps": [
     "app.vesper.ipad"
   ],

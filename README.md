@@ -77,11 +77,29 @@ Vesper puts the entire pipeline on the iPad itself: a pure-Rust `librqbit` BitTo
 
 ### SideStore source feed (recommended)
 
-Add Vesper's source feed in SideStore once to receive one-tap updates from GitHub Releases:
+Add Vesper's source feed in SideStore once to receive one-tap updates from GitHub Releases. The feed is published with each Release, so it always points at the latest build:
 
 ```text
-https://raw.githubusercontent.com/PratikRai0101/vesper/main/sideStore/source.json
+https://github.com/PratikRai0101/vesper/releases/latest/download/source.json
 ```
+
+### Automatic updates from a Mac
+
+Every push to `main` publishes a GitHub Release tagged `build-<run_number>` (marked latest) with `Vesper.ipa`, its SHA-256 checksum and a generated `source.json`. An optional LaunchAgent on a Mac can then re-sign the latest IPA with Xcode's free Personal Team (renewing the 7-day provisioning profile) and install it on a paired iPad with `devicectl`, with no manual step:
+
+```bash
+# Personal Team ID: Xcode > Settings > Accounts. Device UDID: xcrun devicectl list devices
+./scripts/auto-update/install.sh --team <TEAM_ID> --device <DEVICE_UDID>
+```
+
+Limits, stated plainly:
+
+- The Mac must be awake and signed in to Xcode with the Personal Team that owns the app.
+- The iPad must be paired to that Mac and reachable over USB or the same Wi-Fi network.
+- An update is postponed while Vesper is open on an unlocked iPad; the next run retries in 10 minutes.
+- Free-account signatures expire after 7 days; the updater renews the signature automatically once under 3 days remain.
+
+See [`scripts/auto-update/README.md`](scripts/auto-update/README.md) for flags, status, logs and uninstall.
 
 ### Build an unsigned `.ipa` locally
 
@@ -137,7 +155,7 @@ IntroDB / AniSkip ─► SkipResolver┘                              │
 | `Vesper/Services/` | TMDB, Stremio protocol, `JavaScriptCore` Plugin runtime, Torrent bridge, Cache/Downloads, Keep-Alive, P2P guardrails, Trakt/Simkl, IntroDB/AniSkip |
 | `Vesper/Player/` | `KSPlayer` wrapper, floating PiP, gestures, keyboard shortcuts, Skip UI, subtitle styling, Stream switcher |
 | `Vesper/Features/` | iPad-native SwiftUI screens (Home, Search, Detail, Library, Downloads, Sources, Settings) |
-| `scripts/` · `sideStore/` | Rust `XCFramework` build, one-command unsigned `.ipa` builder, SideStore feed |
+| `scripts/` · `sideStore/` | Rust `XCFramework` build, one-command unsigned `.ipa` builder, SideStore feed generator, Mac → iPad auto-updater |
 
 ## Project status
 
