@@ -116,6 +116,102 @@ enum VesperFormat {
     }
 }
 
+// MARK: - Cached artwork
+
+/// Artwork view backed by `VesperImageCache.shared`.
+///
+/// L1 memory-cache hits render synchronously on the very first frame (zero placeholder
+/// flash when scrolling back or switching tabs). Uncached artwork loads through the
+/// two-tier cache and fades in over 0.18s while the dark placeholder stays visible.
+struct VesperCachedImage<Placeholder: View>: View {
+    let url: URL?
+    private let placeholder: Placeholder
+    @State private var loadedImage: UIImage?
+    @State private var loadedURL: URL?
+
+    init(url: URL?, @ViewBuilder placeholder: () -> Placeholder) {
+        self.url = url
+        self.placeholder = placeholder()
+        if let url, let cached = VesperImageCache.shared.cachedImage(for: url) {
+            _loadedImage = State(initialValue: cached)
+            _loadedURL = State(initialValue: url)
+        } else {
+            _loadedImage = State(initialValue: nil)
+            _loadedURL = State(initialValue: nil)
+        }
+    }
+
+    /// Prefers the state-bound image for the current URL, falling back to a synchronous
+    /// L1 lookup so first-frame renders never flash a placeholder for cached artwork.
+    private var currentImage: UIImage? {
+        guard let url else { return nil }
+        if let loadedImage, loadedURL == url {
+            return loadedImage
+        }
+        return VesperImageCache.shared.cachedImage(for: url)
+    }
+
+    var body: some View {
+        Color.clear
+            .overlay {
+                ZStack {
+                    if let image = currentImage {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .transition(.opacity)
+                    } else {
+                        placeholder
+                            .transition(.opacity)
+                    }
+                }
+            }
+            .clipped()
+            .task(id: url) {
+                await load(url)
+            }
+    }
+
+    @MainActor
+    private func load(_ targetURL: URL?) async {
+        guard let targetURL else {
+            loadedImage = nil
+            loadedURL = nil
+            return
+        }
+
+        let cache = VesperImageCache.shared
+        if let cached = cache.cachedImage(for: targetURL) {
+            if loadedURL != targetURL || loadedImage !== cached {
+                loadedImage = cached
+                loadedURL = targetURL
+            }
+            return
+        }
+
+        if loadedURL != targetURL {
+            loadedImage = nil
+            loadedURL = nil
+        }
+
+        let image = await cache.image(for: targetURL)
+        guard !Task.isCancelled else { return }
+
+        guard let image else {
+            if loadedURL == targetURL {
+                loadedImage = nil
+                loadedURL = nil
+            }
+            return
+        }
+
+        withAnimation(.easeOut(duration: 0.18)) {
+            loadedImage = image
+            loadedURL = targetURL
+        }
+    }
+}
+
 // MARK: - Async artwork
 
 struct AsyncPosterImage: View {
@@ -138,20 +234,8 @@ struct AsyncPosterImage: View {
             .overlay {
                 ZStack {
                     VesperTheme.surfaceElevated
-                    AsyncImage(
-                        url: url,
-                        transaction: Transaction(animation: .easeInOut(duration: 0.2))
-                    ) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image.resizable().scaledToFill()
-                        case .failure:
-                            placeholder
-                        case .empty:
-                            placeholder.opacity(0.72)
-                        @unknown default:
-                            placeholder
-                        }
+                    VesperCachedImage(url: url) {
+                        placeholder
                     }
                 }
             }
@@ -197,20 +281,8 @@ struct AsyncBackdropImage: View {
             .overlay {
                 ZStack {
                     VesperTheme.surfaceElevated
-                    AsyncImage(
-                        url: url,
-                        transaction: Transaction(animation: .easeInOut(duration: 0.2))
-                    ) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image.resizable().scaledToFill()
-                        case .failure:
-                            placeholder
-                        case .empty:
-                            placeholder.opacity(0.72)
-                        @unknown default:
-                            placeholder
-                        }
+                    VesperCachedImage(url: url) {
+                        placeholder
                     }
                 }
             }
