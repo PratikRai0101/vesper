@@ -200,6 +200,9 @@ public protocol TorrentEngineProtocol: Sendable {
     func pause(torrentID: Int) async throws
     func resume(torrentID: Int) async throws
     func remove(torrentID: Int, deleteFiles: Bool) async throws
+    /// Sorted, non-overlapping spans of one file that are fully downloaded and
+    /// verified on disk, as 0...1 fractions of the file's length.
+    func cachedRanges(torrentID: Int, fileIndex: Int) async throws -> [ClosedRange<Double>]
     func stop() async
 }
 
@@ -207,6 +210,7 @@ public extension TorrentEngineProtocol {
     /// Default no-op so lightweight test doubles only implement the calls
     /// their test actually exercises.
     func selectOnlyFile(torrentID: Int, fileIndex: Int) async throws {}
+    func cachedRanges(torrentID: Int, fileIndex: Int) async throws -> [ClosedRange<Double>] { [] }
 }
 
 // MARK: - Video file selection
