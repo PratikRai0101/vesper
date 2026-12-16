@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -108,6 +109,46 @@ impl VesperEngineHandle {
             "http://127.0.0.1:{}/torrents/{}/stream/{}",
             self.http_port, torrent_id, file_index
         ))
+    }
+
+    /// Restricts download/upload piece selection to a single file inside the
+    /// torrent. This keeps a multi-file movie or season pack from spending
+    /// swarm bandwidth on files the viewer is not streaming.
+    pub fn select_only_file(&self, torrent_id: usize, file_index: usize) -> Result<()> {
+        let handle = self
+            .session
+            .get(TorrentIdOrHash::Id(torrent_id))
+            .with_context(|| format!("torrent {torrent_id} not found"))?;
+        let file_count = handle
+            .with_metadata(|m| m.info.iter_file_details().count())
+            .with_context(|| format!("torrent {torrent_id} metadata is not available"))?;
+        if file_count == 0 {
+            bail!("torrent {torrent_id} has no files");
+        }
+        if file_index >= file_count {
+            bail!(
+                "file index {file_index} out of range (torrent {torrent_id} has {file_count} files)"
+            );
+        }
+
+        let only_files = HashSet::from([file_index]);
+        self.runtime_handle.block_on(async {
+            // A freshly added torrent runs an initial file check before it can
+            // accept a selection update; wait for it instead of failing the
+            // caller's request during that short window.
+            tokio::time::timeout(Duration::from_secs(15), handle.wait_until_initialized())
+                .await
+                .map_err(|_| {
+                    anyhow!("timed out waiting for torrent {torrent_id} to initialize")
+                })?
+                .with_context(|| format!("torrent {torrent_id} failed to initialize"))?;
+            self.session
+                .update_only_files(&handle, &only_files)
+                .await
+                .with_context(|| {
+                    format!("failed to select file {file_index} for torrent {torrent_id}")
+                })
+        })
     }
 
     pub fn status(&self, torrent_id: usize) -> Result<TorrentStatusDto> {
@@ -318,7 +359,9 @@ pub fn start(config: EngineConfig) -> Result<VesperEngineHandle> {
         fastresume: false,
         persistence: None,
         listen: Some(ListenerOptions {
-            mode: ListenerMode::TcpOnly,
+            // uTP alongside TCP lets librqbit reach peers on NAT/residential
+            // networks that block or throttle plain TCP swarm connections.
+            mode: ListenerMode::TcpAndUtp,
             listen_addr: SocketAddr::from(([0, 0, 0, 0], config.listen_port)),
             ipv4_only: config.ipv4_only,
             ..Default::default()

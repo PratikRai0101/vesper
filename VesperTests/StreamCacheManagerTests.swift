@@ -24,7 +24,7 @@ final class StreamCacheManagerTests: XCTestCase {
     }
 
     private func makeManager(
-        engine: FakeTorrentEngine,
+        engine: TorrentEngineProtocol,
         cacheDirectory: URL
     ) async throws -> (ProfileManager, StreamCacheManager) {
         let storeDirectory = try makeDirectory("store-\(UUID().uuidString)")
@@ -307,5 +307,185 @@ final class StreamCacheManagerTests: XCTestCase {
         XCTAssertEqual(cache.totalCacheBytes(), 0)
         let listAfterClear = try await engine.list()
         XCTAssertTrue(listAfterClear.isEmpty)
+    }
+
+    func testPrepareStreamSelectsOnlyActiveFileOnMultiFileTorrent() async throws {
+        let cacheDirectory = try makeDirectory("cache-multi-file")
+        let base = FakeTorrentEngine()
+        await base.configure(files: [
+            TorrentFile(index: 0, name: "Show.S01E01.1080p.mkv", length: 2_000_000_000),
+            TorrentFile(index: 1, name: "Show.S01E02.1080p.mkv", length: 2_000_000_000),
+            TorrentFile(index: 2, name: "Show.S01E03.1080p.mkv", length: 500_000_000),
+            TorrentFile(index: 3, name: "readme.nfo", length: 2_000)
+        ])
+        let engine = SelectionRecordingTorrentEngine(base: base)
+        let (_, cache) = try await makeManager(engine: engine, cacheDirectory: cacheDirectory)
+
+        let stream = TorrentTestSupport.torrentStream(
+            id: "stream-multi-explicit",
+            infoHash: hexHash("7"),
+            fileIndex: 1,
+            fileName: "Show.S01E02.1080p.mkv"
+        )
+        let prepared = try await cache.prepareStream(
+            stream: stream,
+            titleID: "tmdb:1396",
+            episodeID: "tmdb:1396:1:2",
+            infoHashOverride: nil
+        )
+        XCTAssertEqual(prepared.fileIndex, 1)
+        XCTAssertEqual(prepared.fileName, "Show.S01E02.1080p.mkv")
+
+        var calls = await engine.selectionCalls
+        XCTAssertEqual(calls, [
+            SelectionRecordingTorrentEngine.SelectionCall(torrentID: prepared.torrentID, fileIndex: 1)
+        ])
+
+        // With no explicit file preference, the largest non-sample video wins
+        // (lower index breaks the tie) and that index is selected.
+        let fallbackStream = TorrentTestSupport.torrentStream(
+            id: "stream-multi-fallback",
+            infoHash: hexHash("6")
+        )
+        let fallbackPrepared = try await cache.prepareStream(
+            stream: fallbackStream,
+            titleID: "tmdb:1396",
+            episodeID: "tmdb:1396:1:1",
+            infoHashOverride: nil
+        )
+        XCTAssertEqual(fallbackPrepared.fileIndex, 0)
+        calls = await engine.selectionCalls
+        XCTAssertEqual(calls, [
+            SelectionRecordingTorrentEngine.SelectionCall(torrentID: prepared.torrentID, fileIndex: 1),
+            SelectionRecordingTorrentEngine.SelectionCall(
+                torrentID: fallbackPrepared.torrentID,
+                fileIndex: 0
+            )
+        ])
+    }
+
+    func testPrepareStreamDoesNotSelectOnlyFileOnSingleFileTorrent() async throws {
+        let cacheDirectory = try makeDirectory("cache-single-file")
+        let base = FakeTorrentEngine()
+        await base.configure(files: [
+            TorrentFile(index: 0, name: "Movie.2024.1080p.mkv", length: 500_000_000)
+        ])
+        let engine = SelectionRecordingTorrentEngine(base: base)
+        let (_, cache) = try await makeManager(engine: engine, cacheDirectory: cacheDirectory)
+
+        let prepared = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "stream-single", infoHash: hexHash("8")),
+            titleID: "tmdb:550",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        XCTAssertEqual(prepared.fileIndex, 0)
+        let calls = await engine.selectionCalls
+        XCTAssertTrue(
+            calls.isEmpty,
+            "Single-file torrents must not request a file-selection update"
+        )
+    }
+
+    func testPrepareStreamToleratesFileSelectionFailure() async throws {
+        let cacheDirectory = try makeDirectory("cache-selection-failure")
+        let base = FakeTorrentEngine()
+        await base.configure(files: [
+            TorrentFile(index: 0, name: "Show.S01E01.mkv", length: 900_000_000),
+            TorrentFile(index: 1, name: "Show.S01E02.mkv", length: 800_000_000)
+        ])
+        let engine = SelectionRecordingTorrentEngine(base: base)
+        await engine.setShouldFailSelection(true)
+        let (_, cache) = try await makeManager(engine: engine, cacheDirectory: cacheDirectory)
+
+        let prepared = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "stream-failure", infoHash: hexHash("5")),
+            titleID: "tmdb:1",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        XCTAssertEqual(prepared.fileIndex, 0)
+        let calls = await engine.selectionCalls
+        XCTAssertEqual(calls.count, 1, "Selection failure must not abort playback preparation")
+    }
+}
+
+/// Wraps `FakeTorrentEngine` to record `selectOnlyFile` calls without
+/// modifying the shared test double used by other suites.
+private actor SelectionRecordingTorrentEngine: TorrentEngineProtocol {
+    struct SelectionCall: Sendable, Equatable {
+        var torrentID: Int
+        var fileIndex: Int
+    }
+
+    private let base: FakeTorrentEngine
+    private(set) var selectionCalls: [SelectionCall] = []
+    private var shouldFailSelection = false
+
+    init(base: FakeTorrentEngine) {
+        self.base = base
+    }
+
+    func setShouldFailSelection(_ value: Bool) {
+        shouldFailSelection = value
+    }
+
+    func start() async throws -> UInt16 {
+        try await base.start()
+    }
+
+    func httpPort() async throws -> UInt16 {
+        try await base.httpPort()
+    }
+
+    func addMagnet(
+        _ magnetURI: String,
+        outputDirectory: String?,
+        paused: Bool
+    ) async throws -> TorrentStatus {
+        try await base.addMagnet(magnetURI, outputDirectory: outputDirectory, paused: paused)
+    }
+
+    func addTorrentBytes(
+        _ data: Data,
+        outputDirectory: String?,
+        paused: Bool
+    ) async throws -> TorrentStatus {
+        try await base.addTorrentBytes(data, outputDirectory: outputDirectory, paused: paused)
+    }
+
+    func streamURL(torrentID: Int, fileIndex: Int) async throws -> URL {
+        try await base.streamURL(torrentID: torrentID, fileIndex: fileIndex)
+    }
+
+    func selectOnlyFile(torrentID: Int, fileIndex: Int) async throws {
+        selectionCalls.append(SelectionCall(torrentID: torrentID, fileIndex: fileIndex))
+        if shouldFailSelection {
+            throw TorrentEngineError.operationFailed("selectOnlyFile: simulated failure")
+        }
+    }
+
+    func status(torrentID: Int) async throws -> TorrentStatus {
+        try await base.status(torrentID: torrentID)
+    }
+
+    func list() async throws -> [TorrentStatus] {
+        try await base.list()
+    }
+
+    func pause(torrentID: Int) async throws {
+        try await base.pause(torrentID: torrentID)
+    }
+
+    func resume(torrentID: Int) async throws {
+        try await base.resume(torrentID: torrentID)
+    }
+
+    func remove(torrentID: Int, deleteFiles: Bool) async throws {
+        try await base.remove(torrentID: torrentID, deleteFiles: deleteFiles)
+    }
+
+    func stop() async {
+        await base.stop()
     }
 }

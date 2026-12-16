@@ -220,4 +220,72 @@ final class TorrentEngineTests: XCTestCase {
 
         await engine.stop()
     }
+
+    func testTorrentEngineConfigDefaultsFavorFastSwarmRampUp() {
+        let config = TorrentEngineConfig.default
+        XCTAssertEqual(config.peerLimit, 80)
+        XCTAssertEqual(config.concurrentInitLimit, 6)
+    }
+
+    func testLiveFFISelectOnlyFileFocusesOneFileAndRejectsInvalidInputs() async throws {
+        let directory = try TorrentTestSupport.makeTemporaryDirectory("TorrentEngineSelectOnly")
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let engine = TorrentEngine(
+            config: TorrentEngineConfig(
+                downloadDir: directory.path,
+                bindPort: 0,
+                listenPort: 0,
+                disableDht: true,
+                disableTrackers: true,
+                ipv4Only: true,
+                peerLimit: 8,
+                concurrentInitLimit: 2
+            )
+        )
+
+        // Minimal valid bencoded two-file torrent ("Show.S1/a.mkv", "Show.S1/b.mkv").
+        let pieces = String(repeating: "0", count: 20)
+        let torrentJSON = "d4:infod5:filesld6:lengthi4e4:pathl5:a.mkveed6:lengthi6e4:pathl5:b.mkveee4:name7:Show.S112:piece lengthi16384e6:pieces20:\(pieces)ee"
+        let added = try await engine.addTorrentBytes(
+            Data(torrentJSON.utf8),
+            outputDirectory: directory.path,
+            paused: false
+        )
+        XCTAssertEqual(added.files.count, 2)
+        XCTAssertTrue(added.files.allSatisfy(\.included))
+        let secondIndex = try XCTUnwrap(added.files.first(where: { $0.name.hasSuffix("b.mkv") })).index
+
+        // Calling right after add must succeed even while librqbit finishes
+        // its initial check.
+        try await engine.selectOnlyFile(torrentID: added.id, fileIndex: secondIndex)
+        let focused = try await engine.status(torrentID: added.id)
+        XCTAssertEqual(focused.files.filter(\.included).map(\.index), [secondIndex])
+
+        // Out-of-range file index fails cleanly without panicking.
+        do {
+            try await engine.selectOnlyFile(torrentID: added.id, fileIndex: 99)
+            XCTFail("Out-of-range file index must throw")
+        } catch let error as TorrentEngineError {
+            guard case .operationFailed(let message) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(message.contains("out of range"), message)
+        }
+
+        // Unknown torrent ID fails cleanly without panicking.
+        do {
+            try await engine.selectOnlyFile(torrentID: 9999, fileIndex: 0)
+            XCTFail("Missing torrent must throw")
+        } catch let error as TorrentEngineError {
+            guard case .operationFailed = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+
+        // The engine remains usable after rejected calls.
+        let status = try await engine.status(torrentID: added.id)
+        XCTAssertEqual(status.files.count, 2)
+        await engine.stop()
+    }
 }

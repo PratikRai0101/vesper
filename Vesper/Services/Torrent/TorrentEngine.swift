@@ -140,8 +140,8 @@ public struct TorrentEngineConfig: Codable, Sendable, Equatable {
         disableDht: Bool = false,
         disableTrackers: Bool = false,
         ipv4Only: Bool = false,
-        peerLimit: Int? = nil,
-        concurrentInitLimit: Int? = 4
+        peerLimit: Int? = 80,
+        concurrentInitLimit: Int? = 6
     ) {
         self.downloadDir = downloadDir
         self.bindPort = bindPort
@@ -194,12 +194,19 @@ public protocol TorrentEngineProtocol: Sendable {
         paused: Bool
     ) async throws -> TorrentStatus
     func streamURL(torrentID: Int, fileIndex: Int) async throws -> URL
+    func selectOnlyFile(torrentID: Int, fileIndex: Int) async throws
     func status(torrentID: Int) async throws -> TorrentStatus
     func list() async throws -> [TorrentStatus]
     func pause(torrentID: Int) async throws
     func resume(torrentID: Int) async throws
     func remove(torrentID: Int, deleteFiles: Bool) async throws
     func stop() async
+}
+
+public extension TorrentEngineProtocol {
+    /// Default no-op so lightweight test doubles only implement the calls
+    /// their test actually exercises.
+    func selectOnlyFile(torrentID: Int, fileIndex: Int) async throws {}
 }
 
 // MARK: - Video file selection
@@ -419,6 +426,13 @@ public actor TorrentEngine: TorrentEngineProtocol {
             throw TorrentEngineError.invalidResponse("streamURL: \(string)")
         }
         return url
+    }
+
+    public func selectOnlyFile(torrentID: Int, fileIndex: Int) async throws {
+        let handle = try startIfNeeded()
+        var errorPointer: UnsafeMutablePointer<CChar>?
+        let success = vesper_engine_select_only_file(handle, torrentID, fileIndex, &errorPointer)
+        try checkBoolResult(success, errorPointer: &errorPointer, operation: "selectOnlyFile")
     }
 
     public func status(torrentID: Int) async throws -> TorrentStatus {

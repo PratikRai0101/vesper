@@ -54,6 +54,13 @@ char *vesper_engine_stream_url(const VesperEngineHandle *handle,
                                size_t file_index,
                                char **err_out);
 
+/// Restricts selecting/downloading to a single file inside the torrent. Returns
+/// true on success, false with `err_out` set on failure.
+bool vesper_engine_select_only_file(const VesperEngineHandle *handle,
+                                    size_t torrent_id,
+                                    size_t file_index,
+                                    char **err_out);
+
 /// Returns an allocated UTF-8 JSON TorrentStatusDto for one torrent, or NULL
 /// with `err_out` set.
 char *vesper_engine_status(const VesperEngineHandle *handle,

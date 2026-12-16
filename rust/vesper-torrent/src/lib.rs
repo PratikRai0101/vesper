@@ -233,6 +233,26 @@ pub unsafe extern "C" fn vesper_engine_stream_url(
     })
 }
 
+/// Restricts download selection to a single file within a torrent. Returns
+/// true on success.
+///
+/// # Safety
+/// `handle` must be a live engine handle and `err_out` null or a valid
+/// out-pointer.
+#[no_mangle]
+pub unsafe extern "C" fn vesper_engine_select_only_file(
+    handle: *const VesperEngineHandle,
+    torrent_id: usize,
+    file_index: usize,
+    err_out: *mut *mut c_char,
+) -> bool {
+    ffi_guard(err_out, false, || {
+        let engine = engine_ref(handle)?;
+        engine.select_only_file(torrent_id, file_index)?;
+        Ok(true)
+    })
+}
+
 /// Returns a JSON [`TorrentStatusDto`] for one torrent.
 ///
 /// # Safety
@@ -662,6 +682,195 @@ mod tests {
 
         unsafe {
             vesper_engine_stop(handle);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&seed_dir);
+    }
+
+    #[test]
+    fn select_only_file_focuses_one_file_and_rejects_invalid_inputs_without_panicking() {
+        let _guard = test_lock();
+        let dir = temp_dir("select-only");
+        let (handle, _port) = start_engine(&dir);
+
+        // Build a multi-file season-pack-like torrent from a directory.
+        let seed_dir = temp_dir("select-only-seed");
+        let season_dir = seed_dir.join("Show.S01");
+        std::fs::create_dir_all(&season_dir).unwrap();
+        std::fs::write(season_dir.join("episode1.mkv"), vec![1u8; 12 * 1024]).unwrap();
+        std::fs::write(season_dir.join("episode2.mkv"), vec![2u8; 8 * 1024]).unwrap();
+        std::fs::write(season_dir.join("readme.nfo"), b"notes").unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let created = runtime
+            .block_on(async {
+                librqbit::create_torrent(
+                    &seed_dir,
+                    librqbit::CreateTorrentOptions {
+                        piece_length: Some(16 * 1024),
+                        ..Default::default()
+                    },
+                    &librqbit::spawn_utils::BlockingSpawner::new(1),
+                )
+                .await
+            })
+            .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap();
+
+        unsafe {
+            let mut err: *mut c_char = ptr::null_mut();
+            let output_dir_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+            let status_ptr = vesper_engine_add_torrent_bytes(
+                handle,
+                torrent_bytes.as_ptr(),
+                torrent_bytes.len(),
+                output_dir_c.as_ptr(),
+                false,
+                &mut err,
+            );
+            assert!(!status_ptr.is_null(), "add failed");
+            if !err.is_null() {
+                panic!("add error: {}", take_error(err));
+            }
+            let status: TorrentStatusDto =
+                serde_json::from_str(&take_string(status_ptr)).unwrap();
+            let torrent_id = status.id;
+            assert_eq!(status.files.len(), 3);
+            assert!(status.files.iter().all(|file| file.included));
+            let episode2_index = status
+                .files
+                .iter()
+                .find(|file| file.name.ends_with("episode2.mkv"))
+                .expect("episode2.mkv must be present")
+                .index;
+            let other_index = status
+                .files
+                .iter()
+                .find(|file| file.index != episode2_index)
+                .unwrap()
+                .index;
+
+            // Selecting immediately after add must wait out librqbit's
+            // initial check instead of failing with "can't update initializing
+            // torrent".
+            let mut err: *mut c_char = ptr::null_mut();
+            let selected =
+                vesper_engine_select_only_file(handle, torrent_id, episode2_index, &mut err);
+            if !err.is_null() {
+                panic!("select_only_file error: {}", take_error(err));
+            }
+            assert!(selected);
+            assert!(err.is_null());
+
+            let mut err: *mut c_char = ptr::null_mut();
+            let refreshed_ptr = vesper_engine_status(handle, torrent_id, &mut err);
+            assert!(err.is_null());
+            let refreshed: TorrentStatusDto =
+                serde_json::from_str(&take_string(refreshed_ptr)).unwrap();
+            let included: Vec<usize> = refreshed
+                .files
+                .iter()
+                .filter(|file| file.included)
+                .map(|file| file.index)
+                .collect();
+            assert_eq!(included, vec![episode2_index]);
+            assert!(refreshed.files[episode2_index]
+                .name
+                .ends_with("episode2.mkv"));
+
+            // Re-selecting a different file replaces the previous selection.
+            let mut err: *mut c_char = ptr::null_mut();
+            assert!(vesper_engine_select_only_file(
+                handle,
+                torrent_id,
+                other_index,
+                &mut err
+            ));
+            assert!(err.is_null());
+            let mut err: *mut c_char = ptr::null_mut();
+            let refreshed_ptr = vesper_engine_status(handle, torrent_id, &mut err);
+            assert!(err.is_null());
+            let refreshed: TorrentStatusDto =
+                serde_json::from_str(&take_string(refreshed_ptr)).unwrap();
+            let included: Vec<usize> = refreshed
+                .files
+                .iter()
+                .filter(|file| file.included)
+                .map(|file| file.index)
+                .collect();
+            assert_eq!(included, vec![other_index]);
+
+            // Invalid file index, missing torrent, and null handle all fail
+            // cleanly with an error string.
+            let mut err: *mut c_char = ptr::null_mut();
+            assert!(!vesper_engine_select_only_file(handle, torrent_id, 99, &mut err));
+            assert!(!err.is_null());
+            let message = take_error(err);
+            assert!(message.contains("out of range"), "{message}");
+
+            let mut err: *mut c_char = ptr::null_mut();
+            assert!(!vesper_engine_select_only_file(handle, 9999, 0, &mut err));
+            assert!(!err.is_null());
+            let _ = take_error(err);
+
+            let mut err: *mut c_char = ptr::null_mut();
+            assert!(!vesper_engine_select_only_file(ptr::null(), 0, 0, &mut err));
+            assert!(!err.is_null());
+            let _ = take_error(err);
+
+            // A single-file torrent accepts file index 0.
+            let single_seed = temp_dir("select-only-single");
+            std::fs::write(single_seed.join("sample.bin"), vec![7u8; 4096]).unwrap();
+            let single_created = runtime
+                .block_on(async {
+                    librqbit::create_torrent(
+                        &single_seed.join("sample.bin"),
+                        librqbit::CreateTorrentOptions {
+                            piece_length: Some(16 * 1024),
+                            ..Default::default()
+                        },
+                        &librqbit::spawn_utils::BlockingSpawner::new(1),
+                    )
+                    .await
+                })
+                .unwrap();
+            let single_bytes = single_created.as_bytes().unwrap();
+            let mut err: *mut c_char = ptr::null_mut();
+            let single_ptr = vesper_engine_add_torrent_bytes(
+                handle,
+                single_bytes.as_ptr(),
+                single_bytes.len(),
+                output_dir_c.as_ptr(),
+                true,
+                &mut err,
+            );
+            assert!(!single_ptr.is_null());
+            assert!(err.is_null(), "single add error: {}", take_error(err));
+            let single_status: TorrentStatusDto =
+                serde_json::from_str(&take_string(single_ptr)).unwrap();
+            assert_eq!(single_status.files.len(), 1);
+
+            let mut err: *mut c_char = ptr::null_mut();
+            assert!(vesper_engine_select_only_file(
+                handle,
+                single_status.id,
+                0,
+                &mut err
+            ));
+            assert!(err.is_null());
+            let mut err: *mut c_char = ptr::null_mut();
+            let single_refreshed_ptr = vesper_engine_status(handle, single_status.id, &mut err);
+            assert!(err.is_null());
+            let single_refreshed: TorrentStatusDto =
+                serde_json::from_str(&take_string(single_refreshed_ptr)).unwrap();
+            assert_eq!(single_refreshed.files.len(), 1);
+            assert!(single_refreshed.files[0].included);
+
+            vesper_engine_stop(handle);
+            let _ = std::fs::remove_dir_all(&single_seed);
         }
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&seed_dir);

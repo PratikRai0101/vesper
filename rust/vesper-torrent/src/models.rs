@@ -30,8 +30,8 @@ impl Default for EngineConfig {
             disable_dht: false,
             disable_trackers: false,
             ipv4_only: false,
-            peer_limit: None,
-            concurrent_init_limit: Some(4),
+            peer_limit: Some(80),
+            concurrent_init_limit: Some(6),
         }
     }
 }
@@ -87,7 +87,8 @@ mod tests {
         let config = EngineConfig::default();
         assert_eq!(config.bind_port, 0);
         assert_eq!(config.listen_port, 0);
-        assert_eq!(config.concurrent_init_limit, Some(4));
+        assert_eq!(config.peer_limit, Some(80));
+        assert_eq!(config.concurrent_init_limit, Some(6));
 
         let json = r#"{"downloadDir":"/tmp/vesper","bindPort":0,"listenPort":6881,"disableDht":true,"disableTrackers":false,"ipv4Only":true,"peerLimit":40,"concurrentInitLimit":2}"#;
         let decoded: EngineConfig = serde_json::from_str(json).unwrap();

@@ -163,6 +163,12 @@ public final class StreamCacheManager {
             throw StreamCacheError.noPlayableVideoFile
         }
 
+        // Focus the whole swarm on the file being streamed so a season pack or
+        // multi-feature torrent does not waste bandwidth on other files.
+        if status.files.count > 1 {
+            try? await engine.selectOnlyFile(torrentID: status.id, fileIndex: fileIndex)
+        }
+
         let selectedFile = status.files.first(where: { $0.index == fileIndex })
         let fileName = selectedFile?.name ?? preferredFileName ?? "video"
         let fileSize = selectedFile?.length ?? status.totalBytes
