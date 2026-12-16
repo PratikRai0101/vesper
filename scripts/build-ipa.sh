@@ -5,10 +5,15 @@
 #   1. Build Rust VesperTorrent.xcframework (unless --skip-rust)
 #   2. Regenerate Vesper.xcodeproj with XcodeGen
 #   3. Build Vesper.app for generic iOS device (arm64, unsigned)
-#   4. Verify the device Mach-O slice, strip signing residue, stage Payload/
+#   4. Verify the device Mach-O slice, run the @Observable init gate (Release),
+#      strip signing residue, stage Payload/
 #   5. Zip into the target .ipa and print path, size, and SHA-256
 #
 # Usage: scripts/build-ipa.sh [--release|--debug] [--skip-rust] [--output <path>]
+#
+# Environment:
+#   VESPER_CLONED_SOURCE_PACKAGES_DIR  Optional path passed to xcodebuild as
+#                                      -clonedSourcePackagesDirPath
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -90,7 +95,7 @@ if [[ "$OUTPUT_SPECIFIED" -eq 1 && "$OUTPUT_IPA" != /* ]]; then
   OUTPUT_IPA="$PWD/$OUTPUT_IPA"
 fi
 
-for tool in xcodegen xcodebuild lipo file zip unzip shasum; do
+for tool in xcodegen xcodebuild lipo file zip unzip shasum python3; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "error: required tool '$tool' not found in PATH" >&2
     exit 1
@@ -121,20 +126,25 @@ echo "==> Generating Vesper.xcodeproj with XcodeGen"
 
 # 3. xcodebuild (generic iPadOS hardware destination, unsigned)
 echo "==> Building Vesper.app ($CONFIGURATION) for generic iOS device"
+XCODEBUILD_ARGS=(
+  -project "$ROOT/Vesper.xcodeproj"
+  -scheme Vesper
+  -configuration "$CONFIGURATION"
+  -sdk iphoneos
+  -destination 'generic/platform=iOS'
+  -derivedDataPath "$DERIVED_DATA"
+  CODE_SIGNING_ALLOWED=NO
+  CODE_SIGNING_REQUIRED=NO
+  CODE_SIGN_IDENTITY=""
+  DEVELOPMENT_TEAM=""
+  AD_HOC_CODE_SIGNING_ALLOWED=NO
+)
+if [[ -n "${VESPER_CLONED_SOURCE_PACKAGES_DIR:-}" ]]; then
+  XCODEBUILD_ARGS+=(-clonedSourcePackagesDirPath "$VESPER_CLONED_SOURCE_PACKAGES_DIR")
+fi
 (
   cd "$ROOT"
-  xcodebuild build \
-    -project "$ROOT/Vesper.xcodeproj" \
-    -scheme Vesper \
-    -configuration "$CONFIGURATION" \
-    -sdk iphoneos \
-    -destination 'generic/platform=iOS' \
-    -derivedDataPath "$DERIVED_DATA" \
-    CODE_SIGNING_ALLOWED=NO \
-    CODE_SIGNING_REQUIRED=NO \
-    CODE_SIGN_IDENTITY="" \
-    DEVELOPMENT_TEAM="" \
-    AD_HOC_CODE_SIGNING_ALLOWED=NO
+  xcodebuild build "${XCODEBUILD_ARGS[@]}"
 )
 
 APP_PATH="$DERIVED_DATA/Build/Products/${CONFIGURATION}-iphoneos/Vesper.app"
@@ -170,6 +180,11 @@ if [[ "$(tr ' ' '\n' <<<"$ARCHS" | grep -c '^arm64$')" -ne 1 ]]; then
   exit 1
 fi
 echo "    verified: thin arm64 iOS device Mach-O"
+
+if [[ "$CONFIGURATION" == "Release" ]]; then
+  echo "==> Checking @Observable initializers (Release)"
+  python3 "$ROOT/scripts/check-observable-inits.py" "$BINARY_PATH"
+fi
 
 PLIST_PATH="$APP_PATH/Info.plist"
 if [[ ! -f "$PLIST_PATH" ]]; then

@@ -210,6 +210,8 @@ public final class PlayerController {
 
     // MARK: - Init
 
+    // @inline(never): see BackgroundDownloadKeepAlive.init for why.
+    @inline(never)
     public init(
         title: Title,
         episode: Episode? = nil,

@@ -66,6 +66,8 @@ public final class StreamCacheManager {
     @ObservationIgnored private var pinnedInfoHashes: Set<String> = []
     @ObservationIgnored private var activeTorrentIDsByHash: [String: Int] = [:]
 
+    // @inline(never): see BackgroundDownloadKeepAlive.init for why.
+    @inline(never)
     public init(
         engine: TorrentEngineProtocol,
         profileManager: ProfileManager,

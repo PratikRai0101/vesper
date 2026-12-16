@@ -37,6 +37,8 @@ public final class ProfileManager {
     public private(set) var profileStates: [UUID: ProfileState] = [:]
     public private(set) var isBootstrapped = false
 
+    // @inline(never): see BackgroundDownloadKeepAlive.init for why.
+    @inline(never)
     public init(store: LocalStore) {
         self.store = store
     }

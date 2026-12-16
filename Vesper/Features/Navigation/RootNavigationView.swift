@@ -46,6 +46,10 @@ final class AppRouter {
     var selection: AppDestination = .home
     var path: [TitleRoute] = []
 
+    // @inline(never): see BackgroundDownloadKeepAlive.init for why.
+    @inline(never)
+    init() {}
+
     func open(_ destination: AppDestination) {
         path.removeAll()
         selection = destination

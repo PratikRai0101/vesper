@@ -85,6 +85,8 @@ public final class DownloadManager {
         var headers: [String: String]
     }
 
+    // @inline(never): see BackgroundDownloadKeepAlive.init for why.
+    @inline(never)
     public init(
         profileManager: ProfileManager,
         torrentEngine: TorrentEngineProtocol,

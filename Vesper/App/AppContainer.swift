@@ -145,6 +145,8 @@ final class AppContainer {
 
     // MARK: - Init
 
+    // @inline(never): see BackgroundDownloadKeepAlive.init for why.
+    @inline(never)
     init(
         localStore: LocalStore? = nil,
         torrentEngine: TorrentEngineProtocol? = nil,

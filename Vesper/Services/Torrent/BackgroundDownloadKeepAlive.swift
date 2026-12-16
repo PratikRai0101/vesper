@@ -108,6 +108,19 @@ public final class BackgroundDownloadKeepAlive {
     public private(set) var isActive: Bool = false
     public private(set) var lastErrorMessage: String?
 
+    // Do not remove @inline(never). Swift 6.4.4's optimizer miscompiles inlined
+    // @Observable initializers in Release builds: ObservationRegistrar is a
+    // resilient type, so each @Observable class's `_$observationRegistrar` field
+    // offset is computed at runtime when the class metadata is first initialized.
+    // When an init is inlined into a caller, the optimizer can load that field
+    // offset before calling the type metadata accessor, reading 0 and writing the
+    // registrar over the object's isa pointer while the real slot stays nil. In the
+    // shipped binary this crashed every Play with EXC_BAD_ACCESS at 0x10 in
+    // ObservationRegistrar.willSet (via BackgroundDownloadKeepAlive's
+    // isSuspendedForVideoPlayback setter in PlayerController.start()) because this
+    // init was inlined through AppContainer.init into VesperApp.init.
+    // scripts/check-observable-inits.py enforces this in Release builds.
+    @inline(never)
     public init(
         driver: SilentAudioDriver? = nil,
         isEnabled: Bool = true
