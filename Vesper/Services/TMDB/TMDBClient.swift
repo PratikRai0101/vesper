@@ -250,7 +250,7 @@ public struct TMDBClient: Sendable {
 
     // MARK: - Networking
 
-    private func request(
+    func request(
         path: String,
         queryItems: [URLQueryItem]
     ) async throws -> [String: Any] {
@@ -397,11 +397,11 @@ public struct TMDBClient: Sendable {
 
     // MARK: - Mapping
 
-    private static func pathSegment(for kind: TitleKind) -> String {
+    static func pathSegment(for kind: TitleKind) -> String {
         kind == .movie ? "movie" : "tv"
     }
 
-    private static func title(
+    static func title(
         from dict: [String: Any],
         defaultKind: TitleKind?,
         explicitIMDbID: String? = nil
@@ -550,28 +550,28 @@ public struct TMDBClient: Sendable {
 
     // MARK: - JSON helpers
 
-    private static func dictionaryArray(_ value: Any?) -> [[String: Any]] {
+    static func dictionaryArray(_ value: Any?) -> [[String: Any]] {
         (value as? [[String: Any]]) ?? []
     }
 
-    private static func nonEmptyString(_ value: Any?) -> String? {
+    static func nonEmptyString(_ value: Any?) -> String? {
         guard let string = value as? String else { return nil }
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func string(_ value: Any?) -> String? {
+    static func string(_ value: Any?) -> String? {
         value as? String
     }
 
-    private static func int(_ value: Any?) -> Int? {
+    static func int(_ value: Any?) -> Int? {
         if let int = value as? Int { return int }
         if let number = value as? NSNumber { return number.intValue }
         if let string = value as? String { return Int(string) }
         return nil
     }
 
-    private static func double(_ value: Any?) -> Double? {
+    static func double(_ value: Any?) -> Double? {
         if let double = value as? Double { return double }
         if let number = value as? NSNumber { return number.doubleValue }
         if let string = value as? String { return Double(string) }
