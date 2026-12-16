@@ -29,7 +29,7 @@
           "date": "2026-12-15T00:00:00Z",
           "localizedDescription": "Initial release: on-device P2P torrent streaming, Stremio Addons, Nuvio JS Plugins, 4K HDR / Dolby Vision playback with Picture-in-Picture, Skip Segments, subtitles, offline Downloads, multi-Profile local-first sync, and a cinematic iPad-native interface.",
           "downloadURL": "https://github.com/PratikRai0101/vesper/releases/latest/download/Vesper.ipa",
-          "size": 21463911,
+          "size": 21753905,
           "minOSVersion": "17.0"
         }
       ]
