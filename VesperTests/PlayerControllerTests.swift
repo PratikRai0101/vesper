@@ -803,6 +803,273 @@ final class PlayerControllerTests: XCTestCase {
         await noNextController.close()
     }
 
+    // MARK: - Buffered progress, coalesced seek & weak-network recovery
+
+    private func makePlaybackController(
+        profileManager: ProfileManager,
+        cache: StreamCacheManager,
+        keepAlive: BackgroundDownloadKeepAlive,
+        mock: MockPlayerEngine,
+        runtimeMinutes: Int? = 120,
+        seekCoalesceInterval: TimeInterval = 0.22,
+        recoveryBackoffBase: TimeInterval = 1.0
+    ) -> PlayerController {
+        let controller = PlayerController(
+            title: makeTitle(runtimeMinutes: runtimeMinutes),
+            initialStream: ranked(directStream()),
+            profileManager: profileManager,
+            streamCacheManager: cache,
+            backgroundKeepAlive: keepAlive,
+            torrentPollInterval: 0.01,
+            seekCoalesceInterval: seekCoalesceInterval,
+            recoveryBackoffBase: recoveryBackoffBase
+        )
+        controller.attachEngine(mock)
+        return controller
+    }
+
+    func testUpdateBufferedTimeClampsToCurrentTimeAndDuration() async throws {
+        let torrentEngine = FakeTorrentEngine()
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: torrentEngine, profileManager: profileManager)
+        let (keepAlive, _) = makeKeepAlive()
+        let mock = MockPlayerEngine()
+        let controller = makePlaybackController(
+            profileManager: profileManager,
+            cache: cache,
+            keepAlive: keepAlive,
+            mock: mock,
+            runtimeMinutes: 100
+        )
+        await controller.start()
+
+        XCTAssertEqual(controller.bufferedTime, 0, accuracy: 0.0001)
+        XCTAssertEqual(controller.cachedAheadSeconds, 0, accuracy: 0.0001)
+        XCTAssertEqual(controller.bufferedTimeFraction, 0, accuracy: 0.0001)
+
+        controller.updatePlaybackTime(100, duration: 6000)
+        controller.updateBufferedTime(142)
+        XCTAssertEqual(controller.bufferedTime, 142, accuracy: 0.0001)
+        XCTAssertEqual(controller.cachedAheadSeconds, 42, accuracy: 0.0001)
+        XCTAssertEqual(controller.bufferedTimeFraction, 142.0 / 6000.0, accuracy: 0.000001)
+
+        // A buffered edge behind the playhead clamps up to currentTime.
+        controller.updateBufferedTime(60)
+        XCTAssertEqual(controller.bufferedTime, 100, accuracy: 0.0001)
+        XCTAssertEqual(controller.cachedAheadSeconds, 0, accuracy: 0.0001)
+
+        // A buffered edge beyond the duration clamps to effectiveDuration.
+        controller.updateBufferedTime(99_999)
+        XCTAssertEqual(controller.bufferedTime, 6000, accuracy: 0.0001)
+        XCTAssertEqual(controller.cachedAheadSeconds, 5900, accuracy: 0.0001)
+        XCTAssertEqual(controller.bufferedTimeFraction, 1, accuracy: 0.0001)
+
+        // Playback advancing into the cached range keeps the edge ahead of the playhead.
+        controller.updatePlaybackTime(250, duration: 6000)
+        XCTAssertEqual(controller.bufferedTime, 6000, accuracy: 0.0001)
+        XCTAssertEqual(controller.cachedAheadSeconds, 5750, accuracy: 0.0001)
+        XCTAssertEqual(controller.bufferedTimeFraction, 1, accuracy: 0.0001)
+
+        await controller.close()
+        XCTAssertEqual(controller.bufferedTime, 0, accuracy: 0.0001)
+    }
+
+    func testRapidRelativeSeeksCoalesceIntoSingleEngineSeek() async throws {
+        let torrentEngine = FakeTorrentEngine()
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: torrentEngine, profileManager: profileManager)
+        let (keepAlive, _) = makeKeepAlive()
+        let mock = MockPlayerEngine()
+        let controller = makePlaybackController(
+            profileManager: profileManager,
+            cache: cache,
+            keepAlive: keepAlive,
+            mock: mock,
+            runtimeMinutes: 120,
+            seekCoalesceInterval: 0.06
+        )
+        await controller.start()
+        controller.updatePlaybackTime(100, duration: 7200)
+        controller.play()
+
+        // Three rapid +10s taps inside the coalesce window accumulate to +30s.
+        controller.seek(by: 10)
+        controller.seek(by: 10)
+        controller.seek(by: 10)
+
+        XCTAssertEqual(controller.currentTime, 130, accuracy: 0.0001)
+        XCTAssertEqual(controller.pendingSeekTarget ?? -1, 130, accuracy: 0.0001)
+        XCTAssertTrue(mock.seekCalls.isEmpty, "Coalesced seek must wait for the debounce window")
+
+        let firedOnce = await waitUntil(timeout: 1.0) { mock.seekCalls.count == 1 }
+        XCTAssertTrue(firedOnce)
+        // Allow extra time to prove no trailing duplicate seeks are emitted.
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(mock.seekCalls.count, 1)
+        XCTAssertEqual(mock.seekCalls.first ?? -1, 130, accuracy: 0.0001)
+        // Still flagged in flight until the engine reports arrival near the target.
+        XCTAssertEqual(controller.pendingSeekTarget ?? -1, 130, accuracy: 0.0001)
+
+        controller.updatePlaybackTime(130, duration: 7200)
+        XCTAssertNil(controller.pendingSeekTarget)
+
+        // A later tap starts from the new position.
+        controller.seek(by: -10)
+        XCTAssertEqual(controller.currentTime, 120, accuracy: 0.0001)
+        let firedSecond = await waitUntil(timeout: 1.0) { mock.seekCalls.count == 2 }
+        XCTAssertTrue(firedSecond)
+        XCTAssertEqual(mock.seekCalls.last ?? -1, 120, accuracy: 0.0001)
+
+        // An immediate scrubber seek cancels a queued coalesced seek.
+        controller.seek(by: 10)
+        controller.seek(to: 300)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(controller.currentTime, 300, accuracy: 0.0001)
+        XCTAssertEqual(mock.seekCalls.count, 3)
+        XCTAssertEqual(mock.seekCalls.last ?? -1, 300, accuracy: 0.0001)
+        XCTAssertEqual(controller.pendingSeekTarget ?? -1, 300, accuracy: 0.0001)
+
+        await controller.close()
+    }
+
+    func testSeekByWithZeroCoalesceIntervalIsImmediate() async throws {
+        let torrentEngine = FakeTorrentEngine()
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: torrentEngine, profileManager: profileManager)
+        let (keepAlive, _) = makeKeepAlive()
+        let mock = MockPlayerEngine()
+        let controller = makePlaybackController(
+            profileManager: profileManager,
+            cache: cache,
+            keepAlive: keepAlive,
+            mock: mock,
+            runtimeMinutes: 120,
+            seekCoalesceInterval: 0
+        )
+        await controller.start()
+        controller.updatePlaybackTime(40, duration: 7200)
+
+        controller.seek(by: 10)
+        XCTAssertEqual(mock.seekCalls.count, 1)
+        XCTAssertEqual(mock.seekCalls.last ?? -1, 50, accuracy: 0.0001)
+        XCTAssertEqual(controller.currentTime, 50, accuracy: 0.0001)
+        XCTAssertEqual(controller.pendingSeekTarget ?? -1, 50, accuracy: 0.0001)
+
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+        XCTAssertNil(controller.pendingSeekTarget)
+        await controller.close()
+    }
+
+    func testTransientPlaybackErrorAutoRecoversTwiceThenSurfacesTerminalError() async throws {
+        let torrentEngine = FakeTorrentEngine()
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: torrentEngine, profileManager: profileManager)
+        let (keepAlive, _) = makeKeepAlive()
+        let mock = MockPlayerEngine()
+        let controller = makePlaybackController(
+            profileManager: profileManager,
+            cache: cache,
+            keepAlive: keepAlive,
+            mock: mock,
+            runtimeMinutes: 120,
+            recoveryBackoffBase: 0.02
+        )
+
+        // Failures before playback has started never auto-recover.
+        controller.handlePlaybackError("Early failure")
+        XCTAssertFalse(controller.isRecoveringFromDrop)
+        XCTAssertEqual(controller.errorMessage, "Early failure")
+
+        await controller.start()
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertEqual(mock.loadCount, 1)
+
+        controller.play()
+        controller.updatePlaybackTime(240, duration: 7200)
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+
+        // Transient drop: silent recovery reloads at currentTime after a backoff.
+        controller.handlePlaybackError("The network connection was lost.")
+        // Duplicate callbacks for the same drop must not consume extra attempts.
+        controller.handlePlaybackError("The network connection was lost.")
+
+        XCTAssertTrue(controller.isRecoveringFromDrop)
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertTrue(controller.isBuffering)
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(mock.loadCount, 1, "Reload waits for the recovery backoff")
+
+        let retriedOnce = await waitUntil(timeout: 1.0) { mock.loadCount == 2 }
+        XCTAssertTrue(retriedOnce)
+        XCTAssertEqual(mock.loadedStartTime, 240, accuracy: 0.0001)
+        XCTAssertEqual(mock.loadedURL, URL(string: "https://cdn.example.com/movie.mp4"))
+        XCTAssertEqual(controller.currentTime, 240, accuracy: 0.0001)
+        XCTAssertTrue(controller.isRecoveringFromDrop)
+
+        // A second consecutive failure retries one more time.
+        controller.handlePlaybackError("Connection reset by peer.")
+        XCTAssertTrue(controller.isRecoveringFromDrop)
+        XCTAssertNil(controller.errorMessage)
+        let retriedTwice = await waitUntil(timeout: 1.0) { mock.loadCount == 3 }
+        XCTAssertTrue(retriedTwice)
+        XCTAssertEqual(mock.loadedStartTime, 240, accuracy: 0.0001)
+
+        // The third failure exhausts the retry budget and surfaces the real error.
+        controller.handlePlaybackError("Playback failed.")
+        XCTAssertFalse(controller.isRecoveringFromDrop)
+        XCTAssertFalse(controller.isBuffering)
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.errorMessage, "Playback failed.")
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(mock.loadCount, 3, "No further reloads after the terminal error")
+
+        await controller.close()
+    }
+
+    func testDropRecoveryClearsAndResetsAttemptsWhenPlaybackResumes() async throws {
+        let torrentEngine = FakeTorrentEngine()
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: torrentEngine, profileManager: profileManager)
+        let (keepAlive, _) = makeKeepAlive()
+        let mock = MockPlayerEngine()
+        let controller = makePlaybackController(
+            profileManager: profileManager,
+            cache: cache,
+            keepAlive: keepAlive,
+            mock: mock,
+            runtimeMinutes: 120,
+            recoveryBackoffBase: 0.02
+        )
+        await controller.start()
+        controller.play()
+        controller.updatePlaybackTime(180, duration: 7200)
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+
+        controller.handlePlaybackError("Wi-Fi dropped")
+        XCTAssertTrue(controller.isRecoveringFromDrop)
+        XCTAssertNil(controller.errorMessage)
+        let retried = await waitUntil(timeout: 1.0) { mock.loadCount == 2 }
+        XCTAssertTrue(retried)
+        XCTAssertTrue(controller.isRecoveringFromDrop)
+
+        // Playback resumes smoothly: recovery state clears and attempts reset.
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+        XCTAssertFalse(controller.isRecoveringFromDrop)
+        XCTAssertNil(controller.errorMessage)
+
+        // A later drop gets a fresh retry budget.
+        controller.updatePlaybackTime(200, duration: 7200)
+        controller.handlePlaybackError("Wi-Fi dropped again")
+        XCTAssertTrue(controller.isRecoveringFromDrop)
+        XCTAssertNil(controller.errorMessage)
+        let retriedAgain = await waitUntil(timeout: 1.0) { mock.loadCount == 3 }
+        XCTAssertTrue(retriedAgain)
+        XCTAssertEqual(mock.loadedStartTime, 200, accuracy: 0.0001)
+
+        await controller.close()
+        XCTAssertFalse(controller.isRecoveringFromDrop)
+    }
+
     // MARK: - Helpers
 
     private func savedPosition(_ profileManager: ProfileManager, target: WatchTarget) -> TimeInterval {

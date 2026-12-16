@@ -104,11 +104,61 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             KSOptions.canBackgroundPlay = true
             KSOptions.isAutoPlay = true
             KSOptions.isSecondOpen = true
-            KSOptions.isAccurateSeek = true
+            // Keyframe-snap seeks avoid multi-second decode stalls when jumping
+            // midway into 4K/1080p streams.
+            KSOptions.isAccurateSeek = false
             KSOptions.hardwareDecode = true
+            KSOptions.preferredForwardBufferDuration = 2.0
+            KSOptions.maxBufferDuration = 90.0
             KSOptions.canStartPictureInPictureAutomaticallyFromInline = true
             KSOptions.firstPlayerType = KSMEPlayer.self
             KSOptions.secondPlayerType = nil
+        }
+
+        /// Builds per-playback `KSOptions` tuned for fast startup, keep-alive
+        /// Range reuse, and weak-network recovery.
+        static func makePlaybackOptions(startTime: TimeInterval, headers: [String: String]) -> KSOptions {
+            let options = KSOptions()
+            // `.plane` selects the AVSampleBufferDisplayLayer rendering path so
+            // native PiP and HDR/Dolby Vision stay in one pipeline.
+            options.display = .plane
+            options.hardwareDecode = true
+            options.isSecondOpen = true
+            options.isAccurateSeek = false
+            options.canStartPictureInPictureAutomaticallyFromInline = true
+            options.autoSelectEmbedSubtitle = true
+            // Start playback after only ~2s of buffer, then keep filling up to
+            // 90s ahead in RAM so weak-network dips coast without stalling.
+            options.preferredForwardBufferDuration = 2.0
+            options.maxBufferDuration = 90.0
+            options.startPlayTime = max(0, startTime)
+
+            // FFmpeg (KSMEPlayer) format/network tuning:
+            // - probesize/analyzeduration: fast 1 MB / 1s header probe.
+            // - multiple_requests: reuse HTTP keep-alive sockets across Range
+            //   seeks, dramatically speeding up mid-movie jumps.
+            // - reconnect*: auto-recover transient drops on weak Wi-Fi.
+            // - rw_timeout: 15s socket read/write timeout (microseconds) so dead
+            //   sockets recover instead of hanging forever.
+            options.formatContextOptions["probesize"] = 1_000_000
+            options.formatContextOptions["analyzeduration"] = 1_000_000
+            options.formatContextOptions["multiple_requests"] = 1
+            options.formatContextOptions["reconnect"] = 1
+            options.formatContextOptions["reconnect_streamed"] = 1
+            options.formatContextOptions["reconnect_on_network_error"] = 1
+            options.formatContextOptions["reconnect_delay_max"] = 5
+            options.formatContextOptions["rw_timeout"] = 15_000_000
+
+            if !headers.isEmpty {
+                options.appendHeader(headers)
+            }
+            return options
+        }
+
+        private func reportBufferedTime(from layer: KSPlayerLayer) {
+            let cached = layer.player.playableTime
+            guard cached.isFinite, cached > 0 else { return }
+            controller?.updateBufferedTime(cached)
         }
 
         // MARK: - PlayerEngine
@@ -117,20 +167,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             cleanupPlayer()
 
             Self.configureGlobalOptions()
-            let options = KSOptions()
-            // `.plane` selects the AVSampleBufferDisplayLayer rendering path so
-            // native PiP and HDR/Dolby Vision stay in one pipeline.
-            options.display = .plane
-            options.hardwareDecode = true
-            options.isSecondOpen = true
-            options.isAccurateSeek = true
-            options.canStartPictureInPictureAutomaticallyFromInline = true
-            options.autoSelectEmbedSubtitle = true
-            options.preferredForwardBufferDuration = 3.0
-            options.startPlayTime = max(0, startTime)
-            if !headers.isEmpty {
-                options.appendHeader(headers)
-            }
+            let options = Self.makePlaybackOptions(startTime: startTime, headers: headers)
 
             storedCurrentTime = max(0, startTime)
             storedDuration = 0
@@ -277,6 +314,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
 
         public func player(layer: KSPlayerLayer, state: KSPlayerState) {
             guard layer === playerLayer else { return }
+            reportBufferedTime(from: layer)
             switch state {
             case .readyToPlay:
                 storedCurrentTime = layer.player.currentPlaybackTime
@@ -307,9 +345,10 @@ public struct KSPlayerContainerView: UIViewRepresentable {
                     await controller?.handlePlaybackEnded()
                 }
             case .error:
+                // `KSPlayerLayer` always follows `.error` with `finish(error:)`
+                // in the same turn, which reports the detailed error message.
                 lastKnownPlaying = false
                 controller?.handleEngineState(isPlaying: false, isBuffering: false)
-                controller?.handlePlaybackError("Playback failed.")
             case .initialized, .preparing:
                 break
             }
@@ -322,6 +361,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
                 storedDuration = totalTime
             }
             controller?.updatePlaybackTime(currentTime, duration: totalTime > 0 ? totalTime : nil)
+            reportBufferedTime(from: layer)
         }
 
         public func player(layer: KSPlayerLayer, finish error: Error?) {
@@ -332,7 +372,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
         }
 
         public func player(layer: KSPlayerLayer, bufferedCount: Int, consumeTime: TimeInterval) {
-            // Buffering progress is surfaced through KSPlayerLayer states.
+            reportBufferedTime(from: layer)
         }
     }
 }

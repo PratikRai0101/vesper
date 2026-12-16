@@ -131,6 +131,9 @@ public final class PlayerController {
     @ObservationIgnored private let subtitleSession: URLSession
     @ObservationIgnored private let torrentPollInterval: TimeInterval
     @ObservationIgnored private let progressCheckpointInterval: TimeInterval
+    @ObservationIgnored public let seekCoalesceInterval: TimeInterval
+    @ObservationIgnored public let recoveryBackoffBase: TimeInterval
+    @ObservationIgnored public let maxRecoveryAttempts: Int
 
     // MARK: - Observable playback state
 
@@ -146,6 +149,18 @@ public final class PlayerController {
     public private(set) var isClosed: Bool = false
     public private(set) var resumeTime: TimeInterval = 0
     public private(set) var errorMessage: String?
+
+    // MARK: - Buffering, coalesced seek & recovery state
+
+    /// Furthest timestamp currently cached/buffered ahead by the playback
+    /// engine, clamped to `[currentTime, effectiveDuration]`.
+    public private(set) var bufferedTime: TimeInterval = 0
+    /// Non-nil while coalescing rapid relative seeks or waiting for an
+    /// in-flight seek to finish, so the HUD can show "Seeking to …".
+    public private(set) var pendingSeekTarget: TimeInterval?
+    /// True while a silent reconnect reload is in flight after a transient
+    /// playback drop, so the HUD can show "Reconnecting…".
+    public private(set) var isRecoveringFromDrop: Bool = false
 
     public private(set) var aspectMode: PlayerAspectMode = .fit
     public private(set) var playbackRate: Double = 1.0
@@ -186,6 +201,10 @@ public final class PlayerController {
     @ObservationIgnored private var torrentPollTask: Task<Void, Never>?
     @ObservationIgnored private var lastCheckpointTime: TimeInterval = 0
     @ObservationIgnored private var didReachEnd = false
+    @ObservationIgnored private var pendingRelativeSeekTask: Task<Void, Never>?
+    @ObservationIgnored private var recoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var recoveryAttempts = 0
+    @ObservationIgnored private static let seekArrivalTolerance: TimeInterval = 2.5
     @ObservationIgnored internal var pendingProgressSaveTask: Task<Void, Never>?
     @ObservationIgnored internal var pendingScrobbleTask: Task<Void, Never>?
 
@@ -207,7 +226,10 @@ public final class PlayerController {
         torrentEngine: TorrentEngineProtocol? = nil,
         subtitleSession: URLSession = .shared,
         torrentPollInterval: TimeInterval = 1.0,
-        progressCheckpointInterval: TimeInterval = 10.0
+        progressCheckpointInterval: TimeInterval = 10.0,
+        seekCoalesceInterval: TimeInterval = 0.22,
+        recoveryBackoffBase: TimeInterval = 1.0,
+        maxRecoveryAttempts: Int = 2
     ) {
         self.title = title
         self.episode = episode
@@ -229,6 +251,9 @@ public final class PlayerController {
         self.subtitleSession = subtitleSession
         self.torrentPollInterval = max(0.005, torrentPollInterval)
         self.progressCheckpointInterval = max(0.1, progressCheckpointInterval)
+        self.seekCoalesceInterval = max(0, seekCoalesceInterval)
+        self.recoveryBackoffBase = max(0, recoveryBackoffBase)
+        self.maxRecoveryAttempts = max(0, maxRecoveryAttempts)
     }
 
     // MARK: - Derived state
@@ -247,6 +272,18 @@ public final class PlayerController {
     public var effectiveDuration: TimeInterval {
         if duration > 0 { return duration }
         return estimatedDuration
+    }
+
+    /// Seconds of video cached ahead of the current playback position.
+    public var cachedAheadSeconds: TimeInterval {
+        max(0, bufferedTime - currentTime)
+    }
+
+    /// Cached/buffered far edge as a 0...1 fraction of `effectiveDuration`.
+    public var bufferedTimeFraction: Double {
+        let total = effectiveDuration
+        guard total > 0 else { return 0 }
+        return min(1, max(0, bufferedTime / total))
     }
 
     public var estimatedDuration: TimeInterval {
@@ -316,6 +353,13 @@ public final class PlayerController {
         engine.playbackRate = playbackRate
         if isStarted, !isClosed, let playbackURL {
             let startAt = currentTime > 0 ? currentTime : resumeTime
+            cancelPendingRelativeSeek()
+            cancelRecovery()
+            recoveryAttempts = 0
+            isRecoveringFromDrop = false
+            pendingSeekTarget = nil
+            currentTime = startAt
+            bufferedTime = clampedTime(startAt)
             engine.load(url: playbackURL, headers: headers, startTime: startAt)
         }
     }
@@ -389,6 +433,11 @@ public final class PlayerController {
     public func close() async {
         guard !isClosed else { return }
         isClosed = true
+        cancelPendingRelativeSeek()
+        cancelRecovery()
+        isRecoveringFromDrop = false
+        recoveryAttempts = 0
+        bufferedTime = 0
         engine?.setPictureInPictureEnabled(false)
         engine?.stop()
         isPlaying = false
@@ -412,9 +461,14 @@ public final class PlayerController {
         guard !isClosed else { return }
         guard newStream.stream.id != currentStream.stream.id else { return }
 
+        cancelPendingRelativeSeek()
+        cancelRecovery()
+        isRecoveringFromDrop = false
+        recoveryAttempts = 0
         let resumeAt = max(currentTime, engine?.currentTime ?? 0)
         currentTime = resumeAt
         resumeTime = resumeAt
+        bufferedTime = clampedTime(resumeAt)
 
         engine?.pause()
         engine?.stop()
@@ -448,6 +502,7 @@ public final class PlayerController {
             errorMessage = error.localizedDescription
             isBuffering = false
             isPlaying = false
+            bufferedTime = currentTime
             return
         }
 
@@ -495,14 +550,15 @@ public final class PlayerController {
         }
     }
 
+    /// Immediate seek for scrubber release, Skip Segment jumps, and direct
+    /// position changes. Cancels any queued coalesced relative seek.
     public func seek(to time: TimeInterval) {
         guard !isClosed else { return }
-        let upperBound = effectiveDuration
-        var target = max(0, time)
-        if upperBound > 0 {
-            target = min(upperBound, target)
-        }
+        let target = clampedTime(time)
+        cancelPendingRelativeSeek()
         currentTime = target
+        pendingSeekTarget = target
+        normalizeBufferedTime()
         engine?.seek(to: target)
         if target < effectiveDuration {
             didReachEnd = false
@@ -511,8 +567,49 @@ public final class PlayerController {
         evaluateAutoSkipIfNeeded()
     }
 
+    /// Relative seek (double-tap / remote / keyboard ±10s). Rapid taps within
+    /// `seekCoalesceInterval` accumulate into `pendingSeekTarget` and dispatch
+    /// a single `engine.seek(to:)`, preventing overlapping HTTP Range requests.
     public func seek(by delta: TimeInterval) {
-        seek(to: currentTime + delta)
+        guard !isClosed else { return }
+        let base = pendingSeekTarget ?? currentTime
+        let target = clampedTime(base + delta)
+        currentTime = target
+        pendingSeekTarget = target
+        normalizeBufferedTime()
+        if target < effectiveDuration {
+            didReachEnd = false
+        }
+        updateActiveSkipSegment()
+        if evaluateAutoSkipIfNeeded() {
+            // Auto-Skip superseded the relative seek with an immediate jump.
+            return
+        }
+
+        pendingRelativeSeekTask?.cancel()
+        pendingRelativeSeekTask = nil
+        let interval = seekCoalesceInterval
+        guard interval > 0 else {
+            pendingRelativeSeekTask = nil
+            engine?.seek(to: target)
+            return
+        }
+        pendingRelativeSeekTask = Task { [weak self] in
+            let nanoseconds = UInt64(max(0.001, interval) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.flushPendingRelativeSeek()
+        }
+    }
+
+    private func flushPendingRelativeSeek() {
+        pendingRelativeSeekTask = nil
+        guard !isClosed, let target = pendingSeekTarget else { return }
+        guard let engine else {
+            pendingSeekTarget = nil
+            return
+        }
+        engine.seek(to: target)
     }
 
     public func skipActiveSegment() {
@@ -520,7 +617,13 @@ public final class PlayerController {
         handledSkipSegmentIDs.insert(segment.id)
         autoSkippedSegmentIDs.insert(segment.id)
         let target = clampedTime(segment.endTime)
+        cancelPendingRelativeSeek()
         currentTime = target
+        pendingSeekTarget = target
+        normalizeBufferedTime()
+        if target < effectiveDuration {
+            didReachEnd = false
+        }
         engine?.seek(to: target)
         updateActiveSkipSegment()
     }
@@ -578,6 +681,7 @@ public final class PlayerController {
             }
         }
         isBuffering = false
+        normalizeBufferedTime()
         updateActiveSkipSegment()
     }
 
@@ -586,6 +690,12 @@ public final class PlayerController {
         self.isPlaying = isPlaying
         if let isBuffering {
             self.isBuffering = isBuffering
+            if !isBuffering, pendingRelativeSeekTask == nil {
+                pendingSeekTarget = nil
+            }
+        }
+        if isPlaying, isBuffering != true {
+            markPlaybackRecoveredIfNeeded()
         }
         if wasPlaying && !isPlaying && !isClosed {
             scheduleProgressSave()
@@ -593,15 +703,37 @@ public final class PlayerController {
     }
 
     public func handlePlaybackError(_ message: String) {
+        cancelPendingRelativeSeek()
+        guard !isClosed else {
+            errorMessage = message
+            isBuffering = false
+            isPlaying = false
+            return
+        }
+        // A retry is already queued for this failure; ignore duplicate
+        // callbacks (e.g. `.error` state followed by `finish(error:)`).
+        guard recoveryTask == nil else { return }
+
+        if canAttemptDropRecovery {
+            scheduleDropRecovery()
+            return
+        }
+
+        cancelRecovery()
+        isRecoveringFromDrop = false
+        recoveryAttempts = 0
         errorMessage = message
         isBuffering = false
         isPlaying = false
+        bufferedTime = currentTime
     }
 
     public func handlePlaybackEnded() async {
+        cancelPendingRelativeSeek()
         if duration > 0 {
             currentTime = duration
         }
+        normalizeBufferedTime()
         didReachEnd = true
         isPlaying = false
         updateActiveSkipSegment()
@@ -612,14 +744,113 @@ public final class PlayerController {
         if let newDuration, newDuration > 0 {
             duration = newDuration
         }
+        if let target = pendingSeekTarget {
+            if pendingRelativeSeekTask != nil {
+                // A coalesced relative seek is still debouncing; ignore stale
+                // engine ticks reported before the seek is dispatched.
+                return
+            }
+            if abs(time - target) <= Self.seekArrivalTolerance {
+                pendingSeekTarget = nil
+            }
+        }
         let clamped = max(0, time)
         currentTime = clamped
         updateActiveSkipSegment()
         evaluateAutoSkipIfNeeded()
+        normalizeBufferedTime()
+        if isRecoveringFromDrop, isPlaying, !isBuffering {
+            markPlaybackRecoveredIfNeeded()
+        }
         if abs(currentTime - lastCheckpointTime) >= progressCheckpointInterval {
             lastCheckpointTime = currentTime
             scheduleProgressSave()
         }
+    }
+
+    /// Surfaces the engine's cached/buffered far edge (KSPlayer `playableTime`).
+    public func updateBufferedTime(_ playableTime: TimeInterval) {
+        guard !isClosed, playableTime.isFinite else { return }
+        let lower = max(0, currentTime)
+        let upper = effectiveDuration
+        var candidate = max(0, playableTime)
+        if upper > 0 {
+            candidate = min(candidate, max(upper, lower))
+        }
+        bufferedTime = max(lower, candidate)
+    }
+
+    // MARK: - Buffering, seek & drop-recovery helpers
+
+    private func cancelPendingRelativeSeek() {
+        pendingRelativeSeekTask?.cancel()
+        pendingRelativeSeekTask = nil
+        pendingSeekTarget = nil
+    }
+
+    private func cancelRecovery() {
+        recoveryTask?.cancel()
+        recoveryTask = nil
+    }
+
+    /// Keeps `bufferedTime` within `[currentTime, effectiveDuration]`.
+    private func normalizeBufferedTime() {
+        let lower = max(0, currentTime)
+        var value = max(bufferedTime, lower)
+        let upper = effectiveDuration
+        if upper > 0 {
+            value = min(value, max(upper, lower))
+        }
+        bufferedTime = value
+    }
+
+    private var canAttemptDropRecovery: Bool {
+        isStarted
+            && !isClosed
+            && playbackURL != nil
+            && engine != nil
+            && currentTime > 0
+            && recoveryAttempts < maxRecoveryAttempts
+    }
+
+    private func scheduleDropRecovery() {
+        recoveryAttempts += 1
+        isRecoveringFromDrop = true
+        errorMessage = nil
+        isBuffering = true
+        isPlaying = false
+        bufferedTime = currentTime
+        let delay = recoveryBackoffBase * pow(2, Double(recoveryAttempts - 1))
+        recoveryTask = Task { [weak self] in
+            if delay > 0 {
+                let nanoseconds = UInt64(max(0.001, delay) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanoseconds)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.performDropRecovery()
+        }
+    }
+
+    private func performDropRecovery() {
+        recoveryTask = nil
+        guard !isClosed, isRecoveringFromDrop, let playbackURL else { return }
+        cancelPendingRelativeSeek()
+        let startAt = clampedTime(currentTime)
+        currentTime = startAt
+        bufferedTime = startAt
+        isBuffering = true
+        isPlaying = false
+        engine?.load(url: playbackURL, headers: headers, startTime: startAt)
+    }
+
+    /// Clears recovery state once playback is running smoothly again, resetting
+    /// the retry budget for any future drop.
+    private func markPlaybackRecoveredIfNeeded() {
+        guard isRecoveringFromDrop else { return }
+        cancelRecovery()
+        isRecoveringFromDrop = false
+        recoveryAttempts = 0
+        errorMessage = nil
     }
 
     /// Waits for any in-flight periodic/pause Watch Progress persistence.
@@ -685,16 +916,24 @@ public final class PlayerController {
         }
     }
 
-    private func evaluateAutoSkipIfNeeded() {
-        guard !isClosed, let segment = activeSkipSegment else { return }
-        guard !autoSkippedSegmentIDs.contains(segment.id) else { return }
-        guard autoSkipEnabled(for: segment.kind) else { return }
+    @discardableResult
+    private func evaluateAutoSkipIfNeeded() -> Bool {
+        guard !isClosed, let segment = activeSkipSegment else { return false }
+        guard !autoSkippedSegmentIDs.contains(segment.id) else { return false }
+        guard autoSkipEnabled(for: segment.kind) else { return false }
         autoSkippedSegmentIDs.insert(segment.id)
         handledSkipSegmentIDs.insert(segment.id)
         let target = clampedTime(segment.endTime)
+        cancelPendingRelativeSeek()
         currentTime = target
+        pendingSeekTarget = target
+        normalizeBufferedTime()
+        if target < effectiveDuration {
+            didReachEnd = false
+        }
         engine?.seek(to: target)
         updateActiveSkipSegment()
+        return true
     }
 
     private func clampedTime(_ raw: TimeInterval) -> TimeInterval {
@@ -930,6 +1169,10 @@ public final class PlayerController {
     }
 
     private func installPreparedPlayback(_ prepared: PreparedPlayback, startAt: TimeInterval) {
+        cancelPendingRelativeSeek()
+        cancelRecovery()
+        isRecoveringFromDrop = false
+        recoveryAttempts = 0
         activeTorrent = prepared.torrent
         activeTorrentID = prepared.torrent?.torrentID
         activeTorrentInfoHash = prepared.torrent?.infoHash
@@ -937,6 +1180,7 @@ public final class PlayerController {
         headers = prepared.headers
         currentTime = startAt
         resumeTime = startAt
+        bufferedTime = clampedTime(startAt)
         errorMessage = nil
         isBuffering = true
         if let torrent = prepared.torrent {

@@ -49,12 +49,13 @@ public struct VesperPlayerView: View {
 
                 gestureLayer(size: proxy.size)
 
-                if controller.isBuffering && !controller.isPlaying {
-                    ProgressView()
-                        .progressViewStyle(.circular)
-                        .tint(.white)
-                        .scaleEffect(1.35)
+                Group {
+                    if showsBufferingHUD {
+                        bufferingHUD
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    }
                 }
+                .animation(.easeInOut(duration: 0.2), value: showsBufferingHUD)
 
                 if showHUD {
                     hud
@@ -541,14 +542,23 @@ public struct VesperPlayerView: View {
         let total = max(controller.effectiveDuration, 0.001)
         let current = isScrubbing ? scrubTime : controller.currentTime
         let progress = min(1, max(0, current / total))
+        let cachedFraction = min(1, max(0, controller.bufferedTimeFraction))
         return VStack(spacing: 6) {
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
                 ZStack(alignment: .leading) {
+                    // 1. Base dark track.
                     Capsule()
-                        .fill(Color.white.opacity(0.22))
+                        .fill(Color.white.opacity(0.16))
                         .frame(height: 6)
 
+                    // 2. Cached / buffered range reported by the playback engine.
+                    Capsule()
+                        .fill(cachedTrackColor)
+                        .frame(width: max(0, CGFloat(cachedFraction) * width), height: 6)
+                        .animation(.easeOut(duration: 0.25), value: cachedFraction)
+
+                    // 3. Skip Segment highlights along the track.
                     ForEach(controller.skipSegments) { segment in
                         let startFraction = CGFloat(min(1, max(0, segment.startTime / total)))
                         let endFraction = CGFloat(min(1, max(0, segment.endTime / total)))
@@ -561,6 +571,7 @@ public struct VesperPlayerView: View {
                             .offset(x: startFraction * width)
                     }
 
+                    // 4. Bright played progress fill + thumb handle.
                     Capsule()
                         .fill(Color.white)
                         .frame(width: max(0, CGFloat(progress) * width), height: 6)
@@ -593,14 +604,112 @@ public struct VesperPlayerView: View {
             }
             .frame(height: 20)
 
-            HStack {
+            HStack(spacing: 8) {
                 Text(timecode(current))
-                Spacer()
+                if controller.cachedAheadSeconds > 0 {
+                    cacheIndicator
+                        .transition(.opacity)
+                }
+                Spacer(minLength: 8)
                 Text("-" + timecode(max(0, total - current)))
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.white.opacity(0.85))
+            .animation(.easeInOut(duration: 0.2), value: controller.cachedAheadSeconds > 0)
         }
+    }
+
+    // MARK: - Cached / buffering indicators
+
+    private var showsBufferingHUD: Bool {
+        controller.isRecoveringFromDrop
+            || controller.pendingSeekTarget != nil
+            || (controller.isBuffering && !controller.isPlaying)
+    }
+
+    private var bufferingHUDText: String {
+        if controller.isRecoveringFromDrop {
+            return "Reconnecting…"
+        }
+        if let target = controller.pendingSeekTarget {
+            return "Seeking to \(timecode(target))…"
+        }
+        if controller.isStreamingTorrent, let stats = controller.torrentStats {
+            let peerWord = stats.livePeers == 1 ? "peer" : "peers"
+            return "Buffering… · \(speedText(stats.downloadSpeedBps)) · \(stats.livePeers) \(peerWord)"
+        }
+        return "Buffering…"
+    }
+
+    private var bufferingHUD: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .progressViewStyle(.circular)
+                .tint(.white)
+                .scaleEffect(0.95)
+            Text(bufferingHUDText)
+                .font(.subheadline.weight(.medium).monospacedDigit())
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .contentTransition(.numericText())
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(bufferingHUDText.replacingOccurrences(of: "…", with: ""))
+    }
+
+    /// Bright neutral cached fill for direct HTTP; subtle warm amber for P2P cache.
+    private var cachedTrackColor: Color {
+        if controller.isStreamingTorrent {
+            return Color(hex: "#E8B25C").opacity(0.55)
+        }
+        return Color.white.opacity(0.38)
+    }
+
+    private var cacheDotColor: Color {
+        controller.isStreamingTorrent ? Color(hex: "#E8B25C") : Color.white.opacity(0.72)
+    }
+
+    private var cacheIndicator: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(cacheDotColor)
+                .frame(width: 5, height: 5)
+            Text(cacheIndicatorText)
+                .font(.caption2.weight(.medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.80))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2.5)
+        .background(Color.white.opacity(0.10), in: Capsule())
+        .accessibilityLabel("Cached \(cachedAheadLabel(controller.cachedAheadSeconds)) ahead")
+    }
+
+    private var cacheIndicatorText: String {
+        var text = "Cached +\(cachedAheadLabel(controller.cachedAheadSeconds))"
+        if controller.isStreamingTorrent {
+            let percent = controller.torrentStats?.bufferedPercent
+                ?? Int((controller.bufferedTimeFraction * 100).rounded())
+            text += " · \(percent)%"
+        }
+        return text
+    }
+
+    private func cachedAheadLabel(_ seconds: TimeInterval) -> String {
+        let whole = Int(max(1, seconds.rounded()))
+        if whole >= 3600 {
+            return timecode(TimeInterval(whole))
+        }
+        if whole >= 60 {
+            let minutes = whole / 60
+            let secs = whole % 60
+            return secs == 0 ? "\(minutes)m" : "\(minutes)m \(secs)s"
+        }
+        return "\(whole)s"
     }
 
     private var floatingButtons: some View {
