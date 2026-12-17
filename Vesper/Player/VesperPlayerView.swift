@@ -45,7 +45,11 @@ public struct VesperPlayerView: View {
                 KSPlayerContainerView(controller: controller)
                     .ignoresSafeArea()
 
-                subtitleOverlay
+                SubtitleOverlayView(
+                    controller: controller,
+                    size: proxy.size,
+                    showsControls: showHUD
+                )
 
                 gestureLayer(size: proxy.size)
 
@@ -165,42 +169,18 @@ public struct VesperPlayerView: View {
             }
             .sheet(isPresented: $showSubtitleSheet) {
                 SubtitleAndAudioSheet(controller: controller)
+                    .statusBarHidden(true)
+                    .persistentSystemOverlays(.hidden)
             }
             .sheet(isPresented: $showStreamSheet) {
                 StreamSwitcherSheet(controller: controller)
+                    .statusBarHidden(true)
+                    .persistentSystemOverlays(.hidden)
             }
         }
         .ignoresSafeArea()
         .background(Color.black)
         .preferredColorScheme(.dark)
-    }
-
-    // MARK: - Subtitle overlay
-
-    private var subtitleOverlay: some View {
-        VStack {
-            Spacer()
-            if !controller.activeSubtitleText.isEmpty {
-                Text(controller.activeSubtitleText)
-                    .font(
-                        .system(
-                            size: controller.subtitleStyle.fontSize,
-                            weight: controller.subtitleStyle.isBold ? .bold : .regular
-                        )
-                    )
-                    .foregroundStyle(Color(hex: controller.subtitleStyle.textColorHex))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.black.opacity(controller.subtitleStyle.backgroundOpacity))
-                    )
-                    .padding(.horizontal, 48)
-                    .padding(.bottom, controller.subtitleStyle.bottomMargin)
-            }
-        }
-        .allowsHitTesting(false)
     }
 
     // MARK: - Gestures

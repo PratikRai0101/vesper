@@ -50,7 +50,8 @@ final class MockURLProtocol: URLProtocol {
             self.url = request.url ?? URL(string: "about:blank")!
             self.method = request.httpMethod ?? "GET"
             var normalizedHeaders: [String: String] = [:]
-            for (key, value) in request.allHTTPHeaderFields ?? [:] {
+            for (key, value) in request.allHTTPHeaderFields ?? [:]
+            where key != MockURLProtocol.generationHeader {
                 normalizedHeaders[key] = value
             }
             self.headers = normalizedHeaders
@@ -114,6 +115,10 @@ final class MockURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var handler: Handler?
     private static var capturedRequests: [CapturedRequest] = []
+    /// Tags each session with the test that made it, so background work left
+    /// over from an earlier test cannot reach a later test's stubs.
+    private static let generationHeader = "X-Mock-Generation"
+    private static var generation = 0
 
     static func setHandler(_ handler: @escaping Handler) {
         lock.lock()
@@ -126,6 +131,7 @@ final class MockURLProtocol: URLProtocol {
         lock.lock()
         handler = nil
         capturedRequests = []
+        generation += 1
         lock.unlock()
     }
 
@@ -144,6 +150,9 @@ final class MockURLProtocol: URLProtocol {
     static func makeSession(timeout: TimeInterval = 30) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
+        lock.lock()
+        configuration.httpAdditionalHeaders = [generationHeader: String(generation)]
+        lock.unlock()
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout
         return URLSession(configuration: configuration)
@@ -176,6 +185,12 @@ final class MockURLProtocol: URLProtocol {
         let captured = CapturedRequest(request: request)
 
         MockURLProtocol.lock.lock()
+        if let tag = request.value(forHTTPHeaderField: MockURLProtocol.generationHeader),
+           tag != String(MockURLProtocol.generation) {
+            MockURLProtocol.lock.unlock()
+            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            return
+        }
         let currentHandler = MockURLProtocol.handler
         MockURLProtocol.capturedRequests.append(captured)
         MockURLProtocol.lock.unlock()

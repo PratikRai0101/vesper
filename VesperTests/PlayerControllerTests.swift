@@ -21,6 +21,7 @@ final class MockPlayerEngine: PlayerEngine {
     var aspectModes: [PlayerAspectMode] = []
     var selectedAudioTrackIDs: [String] = []
     var selectedSubtitleTracks: [PlayerTrack?] = []
+    var refreshEmbeddedCount = 0
     var pipStates: [Bool] = []
 
     func load(url: URL, headers: [String: String], startTime: TimeInterval) {
@@ -58,6 +59,10 @@ final class MockPlayerEngine: PlayerEngine {
 
     func selectSubtitleTrack(_ track: PlayerTrack?) {
         selectedSubtitleTracks.append(track)
+    }
+
+    func refreshEmbeddedSubtitle() {
+        refreshEmbeddedCount += 1
     }
 
     func setPictureInPictureEnabled(_ enabled: Bool) {

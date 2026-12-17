@@ -104,8 +104,13 @@ public protocol PlayerEngine: AnyObject {
     func setAspectMode(_ mode: PlayerAspectMode)
     func selectAudioTrack(_ track: PlayerTrack)
     func selectSubtitleTrack(_ track: PlayerTrack?)
+    func refreshEmbeddedSubtitle()
     func setPictureInPictureEnabled(_ enabled: Bool)
     func stop()
+}
+
+public extension PlayerEngine {
+    func refreshEmbeddedSubtitle() {}
 }
 
 /// Orchestrates a complete playback session: Stream preparation, Watch
@@ -186,6 +191,8 @@ public final class PlayerController {
     public private(set) var selectedSubtitleTrackID: String?
     public private(set) var selectedAudioTrackID: String?
     public private(set) var subtitleErrorMessage: String?
+    public private(set) var embeddedSubtitleDisplay: EmbeddedSubtitleDisplay = .empty
+    public private(set) var manualSubtitleChoice: SubtitleChoice?
 
     // MARK: - P2P torrent state
 
@@ -204,6 +211,11 @@ public final class PlayerController {
     @ObservationIgnored private var pendingRelativeSeekTask: Task<Void, Never>?
     @ObservationIgnored private var recoveryTask: Task<Void, Never>?
     @ObservationIgnored private var recoveryAttempts = 0
+    @ObservationIgnored private let deviceLanguages: [String]
+    @ObservationIgnored private var subtitleSelectionResolved = false
+    @ObservationIgnored private var hasEnumeratedEmbeddedTracks = false
+    /// Set when the engine reloads the same Stream and forgets its tracks.
+    @ObservationIgnored private var needsTrackReselection = false
     @ObservationIgnored private static let seekArrivalTolerance: TimeInterval = 2.5
     @ObservationIgnored internal var pendingProgressSaveTask: Task<Void, Never>?
     @ObservationIgnored internal var pendingScrobbleTask: Task<Void, Never>?
@@ -231,7 +243,9 @@ public final class PlayerController {
         progressCheckpointInterval: TimeInterval = 10.0,
         seekCoalesceInterval: TimeInterval = 0.22,
         recoveryBackoffBase: TimeInterval = 1.0,
-        maxRecoveryAttempts: Int = 2
+        maxRecoveryAttempts: Int = 2,
+        deviceLanguages: [String] = Locale.preferredLanguages,
+        initialSubtitleChoice: SubtitleChoice? = nil
     ) {
         self.title = title
         self.episode = episode
@@ -256,6 +270,8 @@ public final class PlayerController {
         self.seekCoalesceInterval = max(0, seekCoalesceInterval)
         self.recoveryBackoffBase = max(0, recoveryBackoffBase)
         self.maxRecoveryAttempts = max(0, maxRecoveryAttempts)
+        self.deviceLanguages = deviceLanguages
+        self.manualSubtitleChoice = initialSubtitleChoice
     }
 
     // MARK: - Derived state
@@ -429,6 +445,9 @@ public final class PlayerController {
         let (segments, tracks) = await (resolvedSegments, externalTracks)
         guard !isClosed, currentStream.stream.id == initialStreamID else { return }
         externalSubtitleTracks = tracks
+        if hasEnumeratedEmbeddedTracks {
+            applyPendingSubtitleSelection()
+        }
         applySkipSegments(segments)
     }
 
@@ -474,6 +493,7 @@ public final class PlayerController {
 
         engine?.pause()
         engine?.stop()
+        resetSubtitleStateForPlayback()
         await stopActiveTorrentSession()
         stopTorrentStatsPolling()
         torrentStats = nil
@@ -501,6 +521,7 @@ public final class PlayerController {
         } catch {
             playbackURL = nil
             headers = [:]
+            resetSubtitleStateForPlayback()
             errorMessage = error.localizedDescription
             isBuffering = false
             isPlaying = false
@@ -520,10 +541,8 @@ public final class PlayerController {
         )
         guard !isClosed, currentStream.stream.id == newStream.stream.id else { return }
         externalSubtitleTracks = tracks
-        if let selectedID = selectedSubtitleTrackID,
-           !subtitleTracks.contains(where: { $0.id == selectedID }) {
-            selectedSubtitleTrackID = nil
-            subtitleCues = []
+        if hasEnumeratedEmbeddedTracks {
+            applyPendingSubtitleSelection()
         }
         updateActiveSkipSegment()
         evaluateAutoSkipIfNeeded()
@@ -842,6 +861,8 @@ public final class PlayerController {
         bufferedTime = startAt
         isBuffering = true
         isPlaying = false
+        embeddedSubtitleDisplay = .empty
+        needsTrackReselection = true
         engine?.load(url: playbackURL, headers: headers, startTime: startAt)
     }
 
@@ -950,10 +971,12 @@ public final class PlayerController {
 
     public func adjustSubtitleDelay(by delta: Double) {
         subtitleStyle.adjustDelay(by: delta)
+        engine?.refreshEmbeddedSubtitle()
     }
 
     public func resetSubtitleDelay() {
         subtitleStyle.delaySeconds = 0
+        engine?.refreshEmbeddedSubtitle()
     }
 
     public func selectAudioTrack(_ track: PlayerTrack) {
@@ -962,35 +985,22 @@ public final class PlayerController {
     }
 
     public func selectSubtitleTrack(_ track: PlayerTrack?) async {
-        guard let track else {
-            selectedSubtitleTrackID = nil
-            subtitleCues = []
-            subtitleErrorMessage = nil
-            engine?.selectSubtitleTrack(nil)
-            return
+        recordManualSubtitleChoice(track)
+        await applySubtitleTrack(track)
+    }
+
+    public func updateEmbeddedSubtitle(_ display: EmbeddedSubtitleDisplay, trackID: String) {
+        guard !isClosed, selectedSubtitleTrackID == trackID else { return }
+        guard embeddedSubtitleTracks.contains(where: { $0.id == trackID }) else { return }
+        if embeddedSubtitleDisplay != display {
+            embeddedSubtitleDisplay = display
         }
-        if track.isEmbedded {
-            selectedSubtitleTrackID = track.id
-            subtitleCues = []
-            subtitleErrorMessage = nil
-            engine?.selectSubtitleTrack(track)
-            return
-        }
-        guard let url = track.externalURL else {
-            selectedSubtitleTrackID = track.id
-            subtitleCues = []
-            engine?.selectSubtitleTrack(nil)
-            return
-        }
-        selectedSubtitleTrackID = track.id
-        subtitleErrorMessage = nil
-        engine?.selectSubtitleTrack(nil)
-        await loadExternalSubtitle(track: track, url: url)
     }
 
     public func updateEngineTracks(audio: [PlayerTrack], subtitle: [PlayerTrack]) {
         embeddedAudioTracks = audio
         embeddedSubtitleTracks = subtitle
+        hasEnumeratedEmbeddedTracks = true
         if selectedAudioTrackID == nil {
             selectedAudioTrackID = audio.first?.id
         } else if let selected = selectedAudioTrackID,
@@ -1001,21 +1011,158 @@ public final class PlayerController {
            !subtitleTracks.contains(where: { $0.id == selected }) {
             selectedSubtitleTrackID = nil
             subtitleCues = []
+            embeddedSubtitleDisplay = .empty
+            engine?.selectSubtitleTrack(nil)
+            subtitleSelectionResolved = false
         }
+        if needsTrackReselection {
+            needsTrackReselection = false
+            if let track = audio.first(where: { $0.id == selectedAudioTrackID }),
+               track.id != audio.first?.id {
+                engine?.selectAudioTrack(track)
+            }
+            if let track = subtitle.first(where: { $0.id == selectedSubtitleTrackID }) {
+                engine?.selectSubtitleTrack(track)
+            }
+        }
+        applyPendingSubtitleSelection()
+    }
+
+    private func resetSubtitleStateForPlayback() {
+        selectedSubtitleTrackID = nil
+        subtitleCues = []
+        embeddedSubtitleDisplay = .empty
+        subtitleErrorMessage = nil
+        embeddedSubtitleTracks = []
+        externalSubtitleTracks = []
+        hasEnumeratedEmbeddedTracks = false
+        subtitleSelectionResolved = false
+        needsTrackReselection = false
+    }
+
+    private func recordManualSubtitleChoice(_ track: PlayerTrack?) {
+        subtitleSelectionResolved = true
+        guard let track else {
+            manualSubtitleChoice = .off
+            return
+        }
+        let key = SubtitleTrackMatcher.canonicalLanguage(track.language)
+            ?? SubtitleTrackMatcher.canonicalLanguage(track.name)
+            ?? track.language?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? track.name
+        manualSubtitleChoice = .language(key)
+    }
+
+    private func applyPendingSubtitleSelection() {
+        guard !isClosed, !subtitleSelectionResolved, hasEnumeratedEmbeddedTracks else { return }
+        if let choice = manualSubtitleChoice {
+            switch choice {
+            case .off:
+                selectedSubtitleTrackID = nil
+                subtitleCues = []
+                embeddedSubtitleDisplay = .empty
+                engine?.selectSubtitleTrack(nil)
+                subtitleSelectionResolved = true
+            case .language(let code):
+                guard let track = SubtitleTrackMatcher.preferredTrack(
+                    from: subtitleTracks,
+                    preference: code,
+                    deviceLanguages: []
+                ) else { return }
+                applyAutomaticSubtitleTrack(track)
+            }
+            return
+        }
+        let preference = currentSubtitleLanguagePreference()
+        if SubtitleTrackMatcher.isOff(preference) {
+            subtitleSelectionResolved = true
+            return
+        }
+        guard let track = SubtitleTrackMatcher.preferredTrack(
+            from: subtitleTracks,
+            preference: preference,
+            deviceLanguages: deviceLanguages
+        ) else { return }
+        applyAutomaticSubtitleTrack(track)
+    }
+
+    private func currentSubtitleLanguagePreference() -> String? {
+        let preferences = profileManager.activeProfile?.playbackPreferences
+            ?? profileManager.profiles.first(where: { $0.id == profileID })?.playbackPreferences
+            ?? PlaybackPreferences()
+        return preferences.subtitleLanguage
+    }
+
+    private func applyAutomaticSubtitleTrack(_ track: PlayerTrack) {
+        // A forced track covers little dialogue, so a full external track that
+        // arrives later may still replace it.
+        subtitleSelectionResolved = !track.isForced
+        guard selectedSubtitleTrackID != track.id else { return }
+        selectedSubtitleTrackID = track.id
+        subtitleCues = []
+        embeddedSubtitleDisplay = .empty
+        subtitleErrorMessage = nil
+        if track.isEmbedded {
+            engine?.selectSubtitleTrack(track)
+            return
+        }
+        engine?.selectSubtitleTrack(nil)
+        guard let url = track.externalURL else { return }
+        Task { [weak self] in
+            await self?.loadExternalSubtitle(track: track, url: url)
+        }
+    }
+
+    private func applySubtitleTrack(_ track: PlayerTrack?) async {
+        guard let track else {
+            selectedSubtitleTrackID = nil
+            subtitleCues = []
+            embeddedSubtitleDisplay = .empty
+            subtitleErrorMessage = nil
+            engine?.selectSubtitleTrack(nil)
+            return
+        }
+        if track.isEmbedded {
+            selectedSubtitleTrackID = track.id
+            subtitleCues = []
+            embeddedSubtitleDisplay = .empty
+            subtitleErrorMessage = nil
+            engine?.selectSubtitleTrack(track)
+            return
+        }
+        guard let url = track.externalURL else {
+            selectedSubtitleTrackID = track.id
+            subtitleCues = []
+            embeddedSubtitleDisplay = .empty
+            subtitleErrorMessage = nil
+            engine?.selectSubtitleTrack(nil)
+            return
+        }
+        selectedSubtitleTrackID = track.id
+        subtitleCues = []
+        embeddedSubtitleDisplay = .empty
+        subtitleErrorMessage = nil
+        engine?.selectSubtitleTrack(nil)
+        await loadExternalSubtitle(track: track, url: url)
     }
 
     private func loadExternalSubtitle(track: PlayerTrack, url: URL) async {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 20
-        for (key, value) in currentStream.stream.headers {
+        let requestHeaders = SubtitleHeaderPolicy.headers(
+            for: url,
+            streamURL: playbackURL,
+            streamHeaders: currentStream.stream.headers
+        )
+        for (key, value) in requestHeaders {
             request.setValue(value, forHTTPHeaderField: key)
         }
         do {
             let (data, response) = try await subtitleSession.data(for: request)
             if let http = response as? HTTPURLResponse,
                !(200...299).contains(http.statusCode) {
-                guard selectedSubtitleTrackID == track.id else { return }
+                guard selectedSubtitleTrackID == track.id, !isClosed else { return }
                 subtitleErrorMessage = "Subtitles failed with HTTP status \(http.statusCode)."
                 subtitleCues = []
                 return
@@ -1027,7 +1174,7 @@ public final class PlayerController {
                 subtitleErrorMessage = "No subtitle cues found in \(track.name)."
             }
         } catch {
-            guard selectedSubtitleTrackID == track.id else { return }
+            guard selectedSubtitleTrackID == track.id, !isClosed else { return }
             subtitleErrorMessage = error.localizedDescription
             subtitleCues = []
         }
@@ -1185,6 +1332,7 @@ public final class PlayerController {
         bufferedTime = clampedTime(startAt)
         errorMessage = nil
         isBuffering = true
+        resetSubtitleStateForPlayback()
         if let torrent = prepared.torrent {
             startTorrentStatsPolling(torrentID: torrent.torrentID)
         } else {
@@ -1285,7 +1433,10 @@ public final class PlayerController {
                     name: name,
                     language: subtitle.language,
                     isEmbedded: false,
-                    externalURL: subtitle.url
+                    externalURL: subtitle.url,
+                    isImage: false,
+                    isForced: SubtitleTrackMatcher.isForced(name: name),
+                    isHearingImpaired: SubtitleTrackMatcher.isHearingImpaired(name: name)
                 )
             )
         }

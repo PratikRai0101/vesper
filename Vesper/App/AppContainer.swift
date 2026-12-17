@@ -531,7 +531,8 @@ final class AppContainer {
         episode: Episode? = nil,
         nextEpisode: Episode? = nil,
         initialStream: RankedStream,
-        availableStreams: [RankedStream] = []
+        availableStreams: [RankedStream] = [],
+        initialSubtitleChoice: SubtitleChoice? = nil
     ) async {
         let previous = activePlayerController
         let controller = PlayerController(
@@ -547,7 +548,8 @@ final class AppContainer {
             skipSegmentResolver: skipSegmentResolver,
             stremioClient: stremioClient,
             syncCoordinator: syncCoordinator,
-            torrentEngine: torrentEngine
+            torrentEngine: torrentEngine,
+            initialSubtitleChoice: initialSubtitleChoice
         )
         activePlayerController = controller
         if let previous, previous !== controller {
@@ -579,7 +581,8 @@ final class AppContainer {
             episode: upcoming,
             nextEpisode: following,
             initialStream: stream,
-            availableStreams: available
+            availableStreams: available,
+            initialSubtitleChoice: controller.manualSubtitleChoice
         )
     }
 

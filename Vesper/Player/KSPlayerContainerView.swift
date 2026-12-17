@@ -42,6 +42,12 @@ public struct KSPlayerContainerView: UIViewRepresentable {
         private var playerLayer: KSPlayerLayer?
         private var audioTrackMap: [String: MediaPlayerTrack] = [:]
         private var subtitleTrackMap: [String: MediaPlayerTrack] = [:]
+        private var subtitleInfoMap: [String: any SubtitleInfo] = [:]
+        private var selectedEmbeddedSubtitleID: String?
+        private var selectedEmbeddedSubtitleInfo: (any SubtitleInfo)?
+        private let embeddedSubtitleFeed = EmbeddedSubtitleFeed()
+        private var subtitleRefreshTask: Task<Void, Never>?
+        private var subtitleRefreshGeneration = 0
         private var storedCurrentTime: TimeInterval = 0
         private var storedDuration: TimeInterval = 0
         private var lastKnownPlaying = false
@@ -127,6 +133,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             options.isAccurateSeek = false
             options.canStartPictureInPictureAutomaticallyFromInline = true
             options.autoSelectEmbedSubtitle = true
+            options.isSeekImageSubtitle = true
             // Start playback after only ~2s of buffer, then keep filling up to
             // 90s ahead in RAM so weak-network dips coast without stalling.
             options.preferredForwardBufferDuration = 2.0
@@ -203,8 +210,18 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             let target = max(0, time)
             storedCurrentTime = target
             guard let layer = playerLayer else { return }
+            cancelSubtitleRefresh()
+            embeddedSubtitleFeed.reset()
+            if let id = selectedEmbeddedSubtitleID {
+                controller?.updateEmbeddedSubtitle(.empty, trackID: id)
+            }
             let shouldAutoPlay = lastKnownPlaying || layer.state.isPlaying
-            layer.seek(time: target, autoPlay: shouldAutoPlay) { _ in }
+            layer.seek(time: target, autoPlay: shouldAutoPlay) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleSubtitleRefresh()
+                }
+            }
+            scheduleSubtitleRefresh()
         }
 
         public func setAspectMode(_ mode: PlayerAspectMode) {
@@ -220,14 +237,102 @@ public struct KSPlayerContainerView: UIViewRepresentable {
         }
 
         public func selectSubtitleTrack(_ track: PlayerTrack?) {
-            guard let layer = playerLayer else { return }
-            if let track, let mediaTrack = subtitleTrackMap[track.id] {
+            cancelSubtitleRefresh()
+            embeddedSubtitleFeed.reset()
+            guard let layer = playerLayer else {
+                selectedEmbeddedSubtitleID = nil
+                selectedEmbeddedSubtitleInfo = nil
+                return
+            }
+            // Text subtitle tracks are always decoded by KSPlayer; image tracks
+            // must be enabled explicitly or they are discarded.
+            for mediaTrack in layer.player.tracks(mediaType: .subtitle) where mediaTrack.isImageSubtitle {
+                mediaTrack.isEnabled = false
+            }
+            guard let track, let mediaTrack = subtitleTrackMap[track.id] else {
+                selectedEmbeddedSubtitleID = nil
+                selectedEmbeddedSubtitleInfo = nil
+                return
+            }
+            selectedEmbeddedSubtitleID = track.id
+            selectedEmbeddedSubtitleInfo = subtitleInfoMap[track.id]
+            if mediaTrack.isImageSubtitle {
                 layer.player.select(track: mediaTrack)
-            } else if track == nil {
-                for mediaTrack in layer.player.tracks(mediaType: .subtitle) where mediaTrack.isEnabled {
-                    mediaTrack.isEnabled = false
+            }
+            controller?.updateEmbeddedSubtitle(.empty, trackID: track.id)
+            scheduleSubtitleRefresh()
+        }
+
+        public func refreshEmbeddedSubtitle() {
+            refreshEmbeddedSubtitleNow()
+        }
+
+        private func refreshEmbeddedSubtitleNow(
+            at explicitTime: TimeInterval? = nil,
+            detectBackwardSeek: Bool = false
+        ) {
+            guard let info = selectedEmbeddedSubtitleInfo,
+                  let trackID = selectedEmbeddedSubtitleID else { return }
+            let time = explicitTime ?? controller?.currentTime ?? currentTime
+            let delay = controller?.subtitleStyle.delaySeconds ?? 0
+            let referenceSize = playerLayer?.player.naturalSize ?? .zero
+            let display = embeddedSubtitleFeed.update(
+                search: { queryTime in
+                    self.convertedSubtitleParts(
+                        from: info.search(for: queryTime),
+                        referenceSize: referenceSize
+                    )
+                },
+                at: time,
+                delay: delay,
+                detectBackwardSeek: detectBackwardSeek
+            )
+            controller?.updateEmbeddedSubtitle(display, trackID: trackID)
+        }
+
+        private func convertedSubtitleParts(
+            from parts: [SubtitlePart],
+            referenceSize: CGSize
+        ) -> [EmbeddedSubtitlePart] {
+            parts.map { part in
+                EmbeddedSubtitlePart(
+                    start: part.start,
+                    end: part.end,
+                    rawText: part.text?.string,
+                    image: part.image,
+                    origin: part.origin,
+                    referenceSize: referenceSize
+                )
+            }
+        }
+
+        /// Refreshes a handful of times after a seek or track change so
+        /// subtitle frames decoded just afterwards show up even while paused.
+        private func scheduleSubtitleRefresh() {
+            guard selectedEmbeddedSubtitleInfo != nil else { return }
+            cancelSubtitleRefresh()
+            subtitleRefreshGeneration += 1
+            let generation = subtitleRefreshGeneration
+            subtitleRefreshTask = Task { [weak self] in
+                let offsets: [TimeInterval] = [0, 0.12, 0.28, 0.6, 1.1, 1.8]
+                var elapsed: UInt64 = 0
+                for offset in offsets {
+                    let nanos = UInt64(offset * 1_000_000_000)
+                    if nanos > elapsed {
+                        try? await Task.sleep(nanoseconds: nanos - elapsed)
+                    }
+                    if Task.isCancelled { return }
+                    guard let self, self.subtitleRefreshGeneration == generation else { return }
+                    elapsed = nanos
+                    self.refreshEmbeddedSubtitleNow()
                 }
             }
+        }
+
+        private func cancelSubtitleRefresh() {
+            subtitleRefreshTask?.cancel()
+            subtitleRefreshTask = nil
+            subtitleRefreshGeneration += 1
         }
 
         public func setPictureInPictureEnabled(_ enabled: Bool) {
@@ -248,6 +353,11 @@ public struct KSPlayerContainerView: UIViewRepresentable {
         }
 
         private func cleanupPlayer() {
+            cancelSubtitleRefresh()
+            embeddedSubtitleFeed.reset()
+            selectedEmbeddedSubtitleID = nil
+            selectedEmbeddedSubtitleInfo = nil
+            subtitleInfoMap.removeAll()
             guard let layer = playerLayer else { return }
             layer.delegate = nil
             layer.pause()
@@ -287,6 +397,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             let subtitleMediaTracks = layer.player.tracks(mediaType: .subtitle)
             var subtitleTracks: [PlayerTrack] = []
             subtitleTrackMap.removeAll()
+            subtitleInfoMap.removeAll()
             for (index, mediaTrack) in subtitleMediaTracks.enumerated() {
                 let id = "embedded:subtitle:\(mediaTrack.trackID)"
                 let language = mediaTrack.languageCode?.isEmpty == false
@@ -301,9 +412,15 @@ public struct KSPlayerContainerView: UIViewRepresentable {
                     name: name,
                     language: language,
                     isEmbedded: true,
-                    externalURL: nil
+                    externalURL: nil,
+                    isImage: mediaTrack.isImageSubtitle,
+                    isForced: SubtitleTrackMatcher.isForced(name: name),
+                    isHearingImpaired: SubtitleTrackMatcher.isHearingImpaired(name: name)
                 )
                 subtitleTrackMap[id] = mediaTrack
+                if let info = mediaTrack as? any SubtitleInfo {
+                    subtitleInfoMap[id] = info
+                }
                 subtitleTracks.append(track)
             }
 
@@ -361,6 +478,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
                 storedDuration = totalTime
             }
             controller?.updatePlaybackTime(currentTime, duration: totalTime > 0 ? totalTime : nil)
+            refreshEmbeddedSubtitleNow(at: currentTime, detectBackwardSeek: true)
             reportBufferedTime(from: layer)
         }
 

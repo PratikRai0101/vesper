@@ -30,6 +30,8 @@ struct VesperApp: App {
                             }
                         )
                         .id(ObjectIdentifier(controller))
+                        .statusBarHidden(true)
+                        .persistentSystemOverlays(.hidden)
                     }
                 }
         }

@@ -58,6 +58,10 @@ struct SettingsView: View {
         ("ru", "Russian")
     ]
 
+    private var subtitleLanguageOptions: [(code: String?, name: String)] {
+        [languageOptions[0], ("off", "Off")] + languageOptions.dropFirst()
+    }
+
     // MARK: - Body
 
     var body: some View {
@@ -213,13 +217,15 @@ struct SettingsView: View {
                     languageMenuRow(
                         title: "Audio Language",
                         icon: "speaker.wave.2.fill",
-                        selection: prefBinding(\.audioLanguage)
+                        selection: prefBinding(\.audioLanguage),
+                        options: languageOptions
                     )
                     hairlineDivider
                     languageMenuRow(
                         title: "Subtitle Language",
                         icon: "captions.bubble.fill",
-                        selection: prefBinding(\.subtitleLanguage)
+                        selection: prefBinding(\.subtitleLanguage),
+                        options: subtitleLanguageOptions
                     )
                 }
             }
@@ -926,7 +932,8 @@ struct SettingsView: View {
     private func languageMenuRow(
         title: String,
         icon: String,
-        selection: Binding<String?>
+        selection: Binding<String?>,
+        options: [(code: String?, name: String)]
     ) -> some View {
         HStack(spacing: 12) {
             settingIcon(icon)
@@ -935,7 +942,7 @@ struct SettingsView: View {
                 .foregroundStyle(VesperTheme.textPrimary)
             Spacer(minLength: 8)
             Menu {
-                ForEach(languageOptions, id: \.name) { option in
+                ForEach(options, id: \.name) { option in
                     Button {
                         selection.wrappedValue = option.code
                     } label: {
@@ -972,6 +979,7 @@ struct SettingsView: View {
 
     private func languageLabel(for code: String?) -> String {
         guard let code else { return "System Default" }
+        if code == SubtitleTrackMatcher.offPreference { return "Off" }
         return languageOptions.first(where: { $0.code == code })?.name ?? code
     }
 
