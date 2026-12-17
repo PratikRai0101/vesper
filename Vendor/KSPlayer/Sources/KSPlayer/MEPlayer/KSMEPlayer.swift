@@ -15,6 +15,11 @@ import AppKit
 
 public class KSMEPlayer: NSObject {
     private var loopCount = 1
+    // Vesper: guard against superseded seek completions and render one frame
+    // after a paused seek.
+    private var seekGeneration: UInt64 = 0
+    private var wasPlayingBeforeSeek = false
+    private var renderPausedFrameAfterSeek = false
     private var playerItem: MEPlayerItem
     public let audioOutput: AudioOutput
     private var options: KSOptions
@@ -241,6 +246,14 @@ extension KSMEPlayer: MEPlayerDelegate {
         } else {
             playableTime = currentPlaybackTime + loadingState.loadedTime
         }
+        // Vesper: the display link is paused while paused, so pull one frame
+        // into the display layer once the seek's first frame is decoded.
+        if renderPausedFrameAfterSeek, loadingState.frameCount > 0 || loadingState.isEndOfFile {
+            renderPausedFrameAfterSeek = false
+            runOnMainThread { [weak self] in
+                self?.videoOutput?.readNextFrame()
+            }
+        }
         if loadState == .playable {
             if !loadingState.isEndOfFile, loadingState.frameCount == 0, loadingState.packetCount == 0, options.preferredForwardBufferDuration != 0 {
                 loadState = .loading
@@ -354,6 +367,13 @@ extension KSMEPlayer: MediaPlayerProtocol {
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
         let time = max(time, 0)
+        // Vesper: remember playback intent and tag this seek generation.
+        // A seek that replaces a pending one keeps the original intent.
+        if playbackState != .seeking {
+            wasPlayingBeforeSeek = playbackState == .playing
+        }
+        seekGeneration &+= 1
+        let generation = seekGeneration
         playbackState = .seeking
         runOnMainThread { [weak self] in
             self?.bufferingProgress = 0
@@ -366,6 +386,7 @@ extension KSMEPlayer: MediaPlayerProtocol {
         }
         playerItem.seek(time: seekTime) { [weak self] result in
             guard let self else { return }
+            let isLatest = self.seekGeneration == generation
             if result {
                 self.audioOutput.flush()
                 runOnMainThread { [weak self] in
@@ -373,6 +394,16 @@ extension KSMEPlayer: MediaPlayerProtocol {
                     if let controlTimebase = self.videoOutput?.displayLayer.controlTimebase {
                         CMTimebaseSetTime(controlTimebase, time: CMTimeMake(value: Int64(self.currentPlaybackTime), timescale: 1))
                     }
+                }
+            }
+            if isLatest {
+                // Vesper: restore the prior playback state instead of leaving
+                // it stuck at .seeking; a paused seek stays paused.
+                if self.playbackState == .seeking {
+                    self.playbackState = self.wasPlayingBeforeSeek ? .playing : .paused
+                }
+                if result, self.playbackState != .playing {
+                    self.renderPausedFrameAfterSeek = true
                 }
             }
             completion(result)
@@ -388,6 +419,8 @@ extension KSMEPlayer: MediaPlayerProtocol {
 
     public func play() {
         KSLog("play \(self)")
+        // Vesper: normal playback draws frames through the display link.
+        renderPausedFrameAfterSeek = false
         playbackState = .playing
         if #available(iOS 15.0, tvOS 15.0, macOS 12.0, *) {
             pipController?.invalidatePlaybackState()
