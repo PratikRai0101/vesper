@@ -68,7 +68,7 @@ struct ContinueWatchingRow: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         if let tag = entry.episodeTag {
-                            VesperBadge(text: tag, tint: VesperTheme.accent)
+                            VesperBadge(text: tag, tint: VesperTheme.accent, onArtwork: true)
                         }
                         Spacer()
                         Image(systemName: "play.circle.fill")

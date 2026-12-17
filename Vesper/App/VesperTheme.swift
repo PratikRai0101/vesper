@@ -334,6 +334,8 @@ struct VesperBadge: View {
     var systemImage: String? = nil
     var tint: Color = VesperTheme.textSecondary
     var filled: Bool = false
+    /// Adds a dark backing so the text stays readable over posters and stills.
+    var onArtwork: Bool = false
 
     var body: some View {
         HStack(spacing: 4) {
@@ -352,6 +354,7 @@ struct VesperBadge: View {
             Capsule(style: .continuous)
                 .fill(filled ? tint : tint.opacity(0.14))
         )
+        .background(.black.opacity(onArtwork ? 0.65 : 0), in: Capsule(style: .continuous))
         .overlay(
             Capsule(style: .continuous)
                 .strokeBorder(tint.opacity(filled ? 0 : 0.28), lineWidth: 1)
@@ -606,10 +609,12 @@ struct TitlePosterCard: View {
             }
             .overlay(alignment: .bottomLeading) {
                 if title.kind == .series {
-                    VesperBadge(text: "Series", tint: VesperTheme.info)
+                    VesperBadge(text: "Series", tint: VesperTheme.info, onArtwork: true)
                         .padding(7)
                 }
             }
+            // A fixed size keeps posters equal next to cards with longer text.
+            .frame(width: width, height: width.map { $0 / VesperTheme.posterAspectRatio })
 
             Text(title.name)
                 .font(.system(size: 13, weight: .semibold))
