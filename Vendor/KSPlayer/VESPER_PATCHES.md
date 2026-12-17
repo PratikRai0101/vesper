@@ -1,0 +1,56 @@
+# Vesper patches to KSPlayer 2.3.4
+
+Vendored from `kingslay/KSPlayer` at tag `2.3.4` (revision
+`bdfa2da39bb18865b317c4ffd08cdef5f8efc043`). `Demo`, `Documents`, `Tests`,
+the test target, and podspec/README files were dropped. `Package.swift`
+pins `FFmpegKit` to the exact version already resolved by the app (6.1.5)
+and no longer declares the removed test target.
+
+Every behavior change below is marked with a `// Vesper:` comment in source.
+
+## `Sources/KSPlayer/MEPlayer/MEPlayerItem.swift`
+
+- **Newest seek wins and aborts blocked I/O.** `seek(time:completion:)`
+  replaces any pending request, increments a seek generation, and sets an
+  abort flag (or broadcasts the pause condition) when the read thread is
+  reading or seeking. FFmpeg's `AVIOInterruptCB` returns 1 while that abort
+  flag is set, so a read blocked in `av_read_frame` or an in-progress
+  `avformat_seek_file` (network wait) returns promptly instead of waiting
+  for `rw_timeout`.
+- **Clean I/O context for the new seek.** The read thread snapshots the
+  newest request and clears the abort flag under the state lock immediately
+  before calling `avformat_seek_file` (so the seek cannot abort itself; if
+  another seek arrives first, this one is superseded as intended). It also
+  clears `pb->error` and `pb->eof_reached` left over from the aborted read.
+  The retry-without-BACKWARD fallback and its `options.seekFlags` mutation
+  are skipped when a seek was aborted by a newer request.
+- **Aborted reads are not errors or EOF.** `reading()` ignores an
+  `av_read_frame` result while an abort is requested (or `AVERROR_EXIT`),
+  does not mark the source failed/finished, and does not push a stale
+  packet into the tracks after they were flushed.
+- **Completion semantics: newest only, superseded called with false.**
+  Replacing a pending request invokes the superseded completion with
+  `false` on the main queue. The read thread delivers the result only if
+  its generation is still the latest; `shutdown()` also resolves any
+  pending completion with `false`. A completion is never dropped.
+- **Thread-safe shared state.** Playback `state`, `seekTime`, the seek
+  generation, the abort flag, and the completion handler are guarded by
+  `stateLock`. The paused wait on `NSCondition` now holds the condition
+  lock and re-checks the state predicate, avoiding a lost wake-up when a
+  seek arrives while the reader is transitioning into `.paused`.
+- **State changes never overwrite a new seek.** Seek completion, end of
+  file, and the buffer's pause/resume use `transition(from:to:)`, which
+  compares and sets under `stateLock`. Upstream's separate check and set
+  could discard a seek requested in between.
+
+## `Sources/KSPlayer/MEPlayer/KSMEPlayer.swift`
+
+- **A paused seek stays paused and shows the new frame.** `seek` records
+  whether playback was playing, restores `playbackState` instead of
+  leaving it stuck at `.seeking`, and on a paused seek pulls one frame
+  through `videoOutput?.readNextFrame()` as soon as the seek's first frame
+  is decoded (`sourceDidChange`). Without this the stopped display link
+  keeps the old frame on screen.
+- **Superseded seek completions do not touch newer seeks.** A per-player
+  seek generation ignores stale results when restoring playback state or
+  scheduling the paused frame.

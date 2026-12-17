@@ -182,7 +182,7 @@ Found a security problem? Please report it privately, as described in [SECURITY.
 ## Credits
 
 - Torrent engine powered by [`librqbit`](https://github.com/ikatson/rqbit).
-- Media playback powered by [`KSPlayer`](https://github.com/kingslay/KSPlayer) (note: review upstream GPL/LGPL terms if redistributing compiled binaries).
+- Media playback powered by [`KSPlayer`](https://github.com/kingslay/KSPlayer), vendored at `Vendor/KSPlayer` (2.3.4) with a small seek-reliability patch described in `Vendor/KSPlayer/VESPER_PATCHES.md` (note: review upstream GPL/LGPL terms if redistributing compiled binaries).
 - Inspired by [Nuvio](https://github.com/tapframe/NuvioStreaming) and the [Stremio Addon SDK](https://github.com/Stremio/stremio-addon-sdk).
 
 ## License
