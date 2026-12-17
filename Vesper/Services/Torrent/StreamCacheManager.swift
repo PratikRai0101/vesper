@@ -65,6 +65,8 @@ public final class StreamCacheManager {
     @ObservationIgnored private let profileManager: ProfileManager
     @ObservationIgnored private var pinnedInfoHashes: Set<String> = []
     @ObservationIgnored private var activeTorrentIDsByHash: [String: Int] = [:]
+    /// IDs of Download torrents the player is currently reading from.
+    @ObservationIgnored private var borrowedDownloadTorrents: Set<Int> = []
 
     // @inline(never): see BackgroundDownloadKeepAlive.init for why.
     @inline(never)
@@ -125,25 +127,35 @@ public final class StreamCacheManager {
             .sorted { $0.lastAccessedAt > $1.lastAccessedAt }
             .first
 
-        let directoryURL: URL
-        if let existingEntry, !existingEntry.directoryPath.isEmpty {
-            directoryURL = URL(fileURLWithPath: existingEntry.directoryPath, isDirectory: true)
-        } else {
-            directoryURL = cacheDirectory.appendingPathComponent(infoHash, isDirectory: true)
+        if let borrowed = try await prepareFromDownload(
+            infoHash: infoHash,
+            preferredIndex: sourceFileIndex,
+            preferredFileName: sourceFileName
+        ) {
+            return borrowed
         }
+
+        let directoryURL = resolveDirectoryForPrepare(
+            existingEntry: existingEntry,
+            infoHash: infoHash
+        )
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
 
         var status: TorrentStatus
         if let managed = try? await engine.list(),
-           let existingTorrent = managed.first(where: { $0.infoHash.lowercased() == infoHash }) {
+           let existingTorrent = managed.first(where: {
+               $0.infoHash.lowercased() == infoHash
+                   && sameDirectory($0.outputFolder, directoryURL)
+           }) {
             if existingTorrent.paused {
                 try await engine.resume(torrentID: existingTorrent.id)
             }
             status = try await engine.status(torrentID: existingTorrent.id)
         } else {
-            let resolvedMagnet = magnetURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let baseMagnet = magnetURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "magnet:?xt=urn:btih:\(infoHash)"
                 : magnetURI
+            let resolvedMagnet = TorrentMagnet.addingDefaultTrackersIfNeeded(to: baseMagnet)
             do {
                 status = try await engine.addMagnet(
                     resolvedMagnet,
@@ -153,6 +165,16 @@ public final class StreamCacheManager {
             } catch {
                 throw StreamCacheError.engineFailure(error.localizedDescription)
             }
+        }
+        guard sameDirectory(status.outputFolder, directoryURL) else {
+            // Never stream from a torrent that opened in another folder (for
+            // example a Download folder with the same info hash).
+            if !status.outputFolder.isEmpty {
+                try? await engine.remove(torrentID: status.id, deleteFiles: false)
+            }
+            throw StreamCacheError.engineFailure(
+                "Torrent opened in unexpected folder: \(status.outputFolder)"
+            )
         }
 
         let preferredIndex = sourceFileIndex ?? existingEntry?.fileIndex
@@ -225,11 +247,84 @@ public final class StreamCacheManager {
         )
     }
 
+    /// Plays from an unfinished Download's own torrent when one is in the
+    /// session. librqbit keeps one torrent per info hash, so opening it in the
+    /// Stream Cache instead would evict the Download and fetch its data twice.
+    private func prepareFromDownload(
+        infoHash: String,
+        preferredIndex: Int?,
+        preferredFileName: String?
+    ) async throws -> PreparedTorrentStream? {
+        let hasDownload = profileManager.downloads.contains {
+            $0.infoHash?.lowercased() == infoHash && $0.state != .completed
+        }
+        guard hasDownload,
+              let torrent = (try? await engine.list())?.first(where: {
+                  $0.infoHash.lowercased() == infoHash
+                      && !$0.outputFolder.isEmpty
+                      && !isInsideCacheRoot($0.outputFolder)
+              }),
+              let fileIndex = TorrentFileSelector.selectPrimaryVideoFile(
+                  from: torrent.files,
+                  preferredIndex: preferredIndex,
+                  preferredFileName: preferredFileName
+              ),
+              let file = torrent.files.first(where: { $0.index == fileIndex }),
+              file.included else {
+            return nil
+        }
+
+        let streamURL: URL
+        do {
+            if torrent.paused {
+                try await engine.resume(torrentID: torrent.id)
+            }
+            streamURL = try await engine.streamURL(torrentID: torrent.id, fileIndex: fileIndex)
+        } catch {
+            throw StreamCacheError.engineFailure(error.localizedDescription)
+        }
+        borrowedDownloadTorrents.insert(torrent.id)
+        return PreparedTorrentStream(
+            torrentID: torrent.id,
+            fileIndex: fileIndex,
+            streamURL: streamURL,
+            infoHash: infoHash,
+            cacheDirectoryPath: torrent.outputFolder,
+            fileName: file.name,
+            fileSizeBytes: file.length
+        )
+    }
+
+    /// True while the player reads from a Download's torrent. The Download must
+    /// not be removed from the session until playback ends.
+    func isPlayingDownload(torrentID: Int) -> Bool {
+        borrowedDownloadTorrents.contains(torrentID)
+    }
+
     /// Stops seeding and peer traffic immediately when playback closes, while
     /// leaving buffered bytes in the Stream Cache (subject to the size cap).
+    /// The concrete engine keeps the torrent paused in its session so the next
+    /// play resumes without re-hashing the cached file.
     public func stopStreamingSession(torrentID: Int, infoHash: String) async {
+        if borrowedDownloadTorrents.remove(torrentID) != nil {
+            // Playing a paused Download resumed its torrent; a running one
+            // carries on.
+            let isDownloading = profileManager.downloads.contains {
+                $0.infoHash?.lowercased() == infoHash.lowercased() && $0.state == .downloading
+            }
+            if !isDownloading {
+                try? await engine.pause(torrentID: torrentID)
+            }
+            return
+        }
         let hash = Self.normalizedInfoHash(infoHash) ?? infoHash.lowercased()
-        try? await engine.remove(torrentID: torrentID, deleteFiles: false)
+        do {
+            try await engine.endStreamingSession(torrentID: torrentID)
+        } catch {
+            // If the engine cannot retain the paused torrent, remove it so peer
+            // traffic still stops immediately.
+            try? await engine.remove(torrentID: torrentID, deleteFiles: false)
+        }
         if activeTorrentIDsByHash[hash] == torrentID {
             activeTorrentIDsByHash.removeValue(forKey: hash)
         }
@@ -251,7 +346,7 @@ public final class StreamCacheManager {
             return nil
         }
 
-        let directory = URL(fileURLWithPath: entry.directoryPath, isDirectory: true)
+        let directory = resolvedDirectoryURL(for: entry)
         guard FileManager.default.fileExists(atPath: directory.path) else {
             try? await profileManager.removeStreamCacheEntry(id: entry.id)
             return nil
@@ -260,9 +355,13 @@ public final class StreamCacheManager {
         if let activeID = activeTorrentIDsByHash[hash] {
             try? await engine.remove(torrentID: activeID, deleteFiles: false)
             activeTorrentIDsByHash.removeValue(forKey: hash)
-        } else if let managed = try? await engine.list(),
-                  let existingTorrent = managed.first(where: { $0.infoHash.lowercased() == hash }) {
-            try? await engine.remove(torrentID: existingTorrent.id, deleteFiles: false)
+        } else if let managed = try? await engine.list() {
+            for existingTorrent in managed where
+                existingTorrent.infoHash.lowercased() == hash
+                && (sameDirectory(existingTorrent.outputFolder, directory)
+                    || isInsideCacheRoot(existingTorrent.outputFolder)) {
+                try? await engine.remove(torrentID: existingTorrent.id, deleteFiles: false)
+            }
         }
         pinnedInfoHashes.remove(hash)
 
@@ -290,13 +389,15 @@ public final class StreamCacheManager {
         }
         let entries = profileManager.streamCache
         let cachedHashes = Set(entries.map { $0.infoHash.lowercased() }).union(pinnedInfoHashes)
-        let cacheRootPath = cacheDirectory.standardizedFileURL.path
+        let entryDirectories = entries.map { resolvedDirectoryURL(for: $0) }
 
         if let torrents = try? await engine.list() {
             for torrent in torrents {
-                let folder = URL(fileURLWithPath: torrent.outputFolder).standardizedFileURL.path
-                if cachedHashes.contains(torrent.infoHash.lowercased())
-                    || folder.hasPrefix(cacheRootPath) {
+                let insideCache = isInsideCacheRoot(torrent.outputFolder)
+                let matchesEntry = entryDirectories.contains {
+                    sameDirectory(torrent.outputFolder, $0)
+                }
+                if insideCache || (cachedHashes.contains(torrent.infoHash.lowercased()) && matchesEntry) {
                     try? await engine.remove(torrentID: torrent.id, deleteFiles: false)
                 }
             }
@@ -365,19 +466,21 @@ public final class StreamCacheManager {
 
     private func evict(_ entry: StreamCacheEntry) async {
         let hash = entry.infoHash.lowercased()
+        let directory = resolvedDirectoryURL(for: entry)
         if let activeID = activeTorrentIDsByHash[hash] {
             try? await engine.remove(torrentID: activeID, deleteFiles: false)
             activeTorrentIDsByHash.removeValue(forKey: hash)
-        } else if let managed = try? await engine.list(),
-                  let existingTorrent = managed.first(where: { $0.infoHash.lowercased() == hash }) {
-            try? await engine.remove(torrentID: existingTorrent.id, deleteFiles: false)
+        } else if let managed = try? await engine.list() {
+            for existingTorrent in managed where
+                existingTorrent.infoHash.lowercased() == hash
+                && (sameDirectory(existingTorrent.outputFolder, directory)
+                    || isInsideCacheRoot(existingTorrent.outputFolder)) {
+                try? await engine.remove(torrentID: existingTorrent.id, deleteFiles: false)
+            }
         }
 
-        let directory = URL(fileURLWithPath: entry.directoryPath, isDirectory: true)
-        let directoryPath = directory.standardizedFileURL.path
-        let rootPath = cacheDirectory.standardizedFileURL.path
-        if directoryPath != rootPath,
-           !directoryPath.isEmpty,
+        if isInsideCacheRoot(directory.path),
+           !sameDirectory(directory.path, cacheDirectory),
            FileManager.default.fileExists(atPath: directory.path) {
             try? FileManager.default.removeItem(at: directory)
         }
@@ -387,8 +490,85 @@ public final class StreamCacheManager {
 
     private func effectiveSize(of entry: StreamCacheEntry) -> Int64 {
         let metadataSize = max(0, entry.sizeBytes)
-        let diskSize = Self.directorySize(at: URL(fileURLWithPath: entry.directoryPath, isDirectory: true))
+        let diskSize = Self.directorySize(at: resolvedDirectoryURL(for: entry))
         return max(metadataSize, diskSize)
+    }
+
+    // MARK: - Path comparison
+
+    private static func normalizedPath(_ path: String) -> String {
+        guard !path.isEmpty else { return "" }
+        return URL(fileURLWithPath: path, isDirectory: true)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path
+    }
+
+    private func sameDirectory(_ path: String, _ directory: URL) -> Bool {
+        guard !path.isEmpty else { return false }
+        return Self.normalizedPath(path) == Self.normalizedPath(directory.path)
+    }
+
+    private func isInsideCacheRoot(_ path: String) -> Bool {
+        let target = Self.normalizedPath(path)
+        let root = Self.normalizedPath(cacheDirectory.path)
+        guard !target.isEmpty, !root.isEmpty else { return false }
+        if target == root { return true }
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        return target.hasPrefix(prefix)
+    }
+
+    // MARK: - Directory resolution
+
+    private func canonicalDirectoryURL(for infoHash: String) -> URL {
+        cacheDirectory.appendingPathComponent(infoHash.lowercased(), isDirectory: true)
+    }
+
+    /// Resolves a Stream Cache entry under the current container's cache root.
+    /// `StreamCacheEntry.directoryPath` is persisted as an absolute path, which
+    /// goes stale when iOS moves the app container; the canonical
+    /// `<cacheDirectory>/<infoHash>` location wins in that case.
+    private func resolvedDirectoryURL(for entry: StreamCacheEntry) -> URL {
+        let canonical = canonicalDirectoryURL(for: entry.infoHash)
+        let fileManager = FileManager.default
+        if fileManager.fileExists(atPath: canonical.path) {
+            return canonical
+        }
+        let stored = URL(fileURLWithPath: entry.directoryPath, isDirectory: true)
+        if !entry.directoryPath.isEmpty, fileManager.fileExists(atPath: stored.path) {
+            return stored
+        }
+        return canonical
+    }
+
+    private func resolveDirectoryForPrepare(
+        existingEntry: StreamCacheEntry?,
+        infoHash: String
+    ) -> URL {
+        let canonical = canonicalDirectoryURL(for: infoHash)
+        guard let entry = existingEntry, !entry.directoryPath.isEmpty else {
+            return canonical
+        }
+        let fileManager = FileManager.default
+        let stored = URL(fileURLWithPath: entry.directoryPath, isDirectory: true)
+        guard stored.standardizedFileURL.path != canonical.standardizedFileURL.path else {
+            return canonical
+        }
+        guard !fileManager.fileExists(atPath: canonical.path),
+              fileManager.fileExists(atPath: stored.path) else {
+            return canonical
+        }
+        try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        do {
+            try fileManager.moveItem(at: stored, to: canonical)
+            return canonical
+        } catch {
+            if (try? fileManager.copyItem(at: stored, to: canonical)) != nil {
+                try? fileManager.removeItem(at: stored)
+                return canonical
+            }
+            return stored
+        }
     }
 
     private static func directorySize(at url: URL) -> Int64 {

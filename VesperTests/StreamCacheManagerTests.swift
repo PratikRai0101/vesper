@@ -408,6 +408,339 @@ final class StreamCacheManagerTests: XCTestCase {
         let calls = await engine.selectionCalls
         XCTAssertEqual(calls.count, 1, "Selection failure must not abort playback preparation")
     }
+
+    func testStopStreamingSessionPausesAndReopenResumesWithoutReAdding() async throws {
+        let cacheDirectory = try makeDirectory("cache-pause-reuse")
+        let engine = FakeTorrentEngine()
+        await engine.setSuspendPausesTorrent(true)
+        await engine.configure(files: [
+            TorrentFile(index: 0, name: "video.mkv", length: 100_000_000)
+        ])
+        let (_, cache) = try await makeManager(engine: engine, cacheDirectory: cacheDirectory)
+        let hash = hexHash("1")
+        let stream = TorrentTestSupport.torrentStream(id: "stream-1", infoHash: hash)
+        let first = try await cache.prepareStream(
+            stream: stream,
+            titleID: "tmdb:10",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        let marker = URL(fileURLWithPath: first.cacheDirectoryPath, isDirectory: true)
+            .appendingPathComponent("video.mkv")
+        try Data("cached".utf8).write(to: marker)
+
+        await cache.stopStreamingSession(torrentID: first.torrentID, infoHash: hash)
+        let managed = try await engine.list()
+        XCTAssertEqual(managed.count, 1, "Closed stream stays in the session paused")
+        XCTAssertTrue(managed[0].paused)
+        XCTAssertEqual(managed[0].livePeers, 0)
+        let removalsAfterStop = await engine.removals
+        XCTAssertTrue(removalsAfterStop.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+
+        let second = try await cache.prepareStream(
+            stream: stream,
+            titleID: "tmdb:10",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        XCTAssertEqual(second.torrentID, first.torrentID)
+        XCTAssertEqual(second.streamURL, first.streamURL)
+        let added = await engine.addedTorrents
+        XCTAssertEqual(added.count, 1, "Reopen must reuse the paused torrent")
+        let resumed = await engine.resumedTorrentIDs
+        XCTAssertEqual(resumed, [first.torrentID])
+        XCTAssertEqual(try Data(contentsOf: marker), Data("cached".utf8))
+    }
+
+    func testEvictionAndClearCacheStopPausedClosedStreams() async throws {
+        let cacheDirectory = try makeDirectory("cache-paused-lru")
+        let engine = FakeTorrentEngine()
+        await engine.setSuspendPausesTorrent(true)
+        let file = TorrentFile(index: 0, name: "video.mkv", length: 400_000_000)
+        await engine.configure(files: [file])
+        let (profileManager, cache) = try await makeManager(
+            engine: engine,
+            cacheDirectory: cacheDirectory
+        )
+        try await profileManager.updateSettings(AppSettings(streamCacheLimitGB: 1))
+
+        let hashA = hexHash("a")
+        let hashB = hexHash("b")
+        let hashC = hexHash("c")
+        let preparedA = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "stream-a", infoHash: hashA),
+            titleID: "tmdb:1",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        await cache.stopStreamingSession(torrentID: preparedA.torrentID, infoHash: hashA)
+        let preparedB = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "stream-b", infoHash: hashB),
+            titleID: "tmdb:2",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        await cache.stopStreamingSession(torrentID: preparedB.torrentID, infoHash: hashB)
+        var entryA = try XCTUnwrap(profileManager.streamCache.first(where: { $0.infoHash == hashA }))
+        entryA.lastAccessedAt = Date(timeIntervalSince1970: 1_000)
+        try await profileManager.upsertStreamCacheEntry(entryA)
+        var entryB = try XCTUnwrap(profileManager.streamCache.first(where: { $0.infoHash == hashB }))
+        entryB.lastAccessedAt = Date(timeIntervalSince1970: 2_000)
+        try await profileManager.upsertStreamCacheEntry(entryB)
+
+        // A and B are paused in the session; preparing C evicts A.
+        let preparedC = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "stream-c", infoHash: hexHash("c")),
+            titleID: "tmdb:3",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        XCTAssertEqual(Set(profileManager.streamCache.map(\.infoHash)), [hashB, hashC])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: preparedA.cacheDirectoryPath))
+        let removalsAfterEvict = await engine.removals
+        XCTAssertTrue(
+            removalsAfterEvict.contains {
+                $0.torrentID == preparedA.torrentID && $0.deleteFiles == false
+            },
+            "Eviction must remove the paused torrent from the session"
+        )
+
+        // Clear Cache also drops paused closed streams and active ones.
+        await cache.stopStreamingSession(torrentID: preparedC.torrentID, infoHash: hexHash("c"))
+        await cache.clearAllCache()
+        XCTAssertTrue(profileManager.streamCache.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: preparedB.cacheDirectoryPath))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: preparedC.cacheDirectoryPath))
+        let listed = try await engine.list()
+        XCTAssertTrue(listed.isEmpty)
+        XCTAssertEqual(cache.totalCacheBytes(), 0)
+    }
+
+    func testExtractCachedDirectoryRemovesPausedClosedStream() async throws {
+        let cacheDirectory = try makeDirectory("cache-paused-extract")
+        let engine = FakeTorrentEngine()
+        await engine.setSuspendPausesTorrent(true)
+        await engine.configure(files: [
+            TorrentFile(index: 0, name: "video.mkv", length: 10_000_000)
+        ])
+        let (profileManager, cache) = try await makeManager(
+            engine: engine,
+            cacheDirectory: cacheDirectory
+        )
+        let hash = hexHash("2")
+        let prepared = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "stream-2", infoHash: hash),
+            titleID: "tmdb:20",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        let marker = URL(fileURLWithPath: prepared.cacheDirectoryPath, isDirectory: true)
+            .appendingPathComponent("video.mkv")
+        try Data("buffered".utf8).write(to: marker)
+        await cache.stopStreamingSession(torrentID: prepared.torrentID, infoHash: hash)
+        let afterStop = try await engine.list()
+        XCTAssertEqual(afterStop.count, 1)
+
+        let extracted = try await cache.extractCachedDirectoryForDownload(infoHash: hash)
+        XCTAssertEqual(extracted?.standardizedFileURL.path, prepared.cacheDirectoryPath)
+        XCTAssertTrue(profileManager.streamCache.isEmpty)
+        let afterExtract = try await engine.list()
+        XCTAssertTrue(afterExtract.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        let removals = await engine.removals
+        XCTAssertTrue(removals.contains { $0.torrentID == prepared.torrentID && $0.deleteFiles == false })
+    }
+
+    func testPrepareStreamMigratesStaleAbsoluteCacheDirectoryPath() async throws {
+        let oldCacheRoot = try makeDirectory("cache-old-container")
+        let newCacheRoot = try makeDirectory("cache-new-container")
+        let engine = FakeTorrentEngine()
+        await engine.configure(files: [
+            TorrentFile(index: 0, name: "video.mkv", length: 50_000_000)
+        ])
+        let (profileManager, cache) = try await makeManager(
+            engine: engine,
+            cacheDirectory: newCacheRoot
+        )
+        let hash = hexHash("3")
+        let oldDirectory = oldCacheRoot.appendingPathComponent(hash, isDirectory: true)
+        try FileManager.default.createDirectory(at: oldDirectory, withIntermediateDirectories: true)
+        try Data("old-container-bytes".utf8).write(to: oldDirectory.appendingPathComponent("video.mkv"))
+        try await profileManager.upsertStreamCacheEntry(
+            StreamCacheEntry(
+                titleID: "tmdb:30",
+                infoHash: hash,
+                fileIndex: 0,
+                fileName: "video.mkv",
+                sizeBytes: 50_000_000,
+                directoryPath: oldDirectory.path,
+                lastAccessedAt: Date(timeIntervalSince1970: 1_000)
+            )
+        )
+
+        let prepared = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "stream-3", infoHash: hash),
+            titleID: "tmdb:30",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        let expectedDirectory = newCacheRoot.appendingPathComponent(hash, isDirectory: true)
+        XCTAssertEqual(prepared.cacheDirectoryPath, expectedDirectory.path)
+        XCTAssertEqual(
+            try Data(contentsOf: expectedDirectory.appendingPathComponent("video.mkv")),
+            Data("old-container-bytes".utf8)
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldDirectory.path))
+        let entry = try XCTUnwrap(profileManager.streamCache.first)
+        XCTAssertEqual(entry.directoryPath, expectedDirectory.path)
+        let added = await engine.addedTorrents
+        XCTAssertEqual(added.first?.outputDirectory, expectedDirectory.path)
+    }
+
+    func testPrepareStreamAddsDefaultTrackersOnlyWhenMissing() async throws {
+        let cacheDirectory = try makeDirectory("cache-trackers")
+        let engine = FakeTorrentEngine()
+        await engine.configure(files: [
+            TorrentFile(index: 0, name: "video.mkv", length: 50_000_000)
+        ])
+        let (_, cache) = try await makeManager(engine: engine, cacheDirectory: cacheDirectory)
+
+        let bareHash = hexHash("4")
+        _ = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "bare", infoHash: bareHash),
+            titleID: "tmdb:40",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        let addedBare = await engine.addedTorrents
+        let bareMagnet = try XCTUnwrap(addedBare.first?.magnetURI)
+        XCTAssertTrue(bareMagnet.hasPrefix("magnet:?xt=urn:btih:\(bareHash)&tr="), bareMagnet)
+        for tracker in TorrentMagnet.defaultPublicTrackers {
+            let encoded = tracker.addingPercentEncoding(
+                withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+            )!
+            XCTAssertTrue(bareMagnet.contains("tr=\(encoded)"), "missing \(tracker) in \(bareMagnet)")
+        }
+
+        let privateHash = hexHash("5")
+        let privateMagnet = "magnet:?xt=urn:btih:\(privateHash)&tr=https%3A%2F%2Fprivate.example%2Fannounce"
+        _ = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(
+                id: "private",
+                infoHash: privateHash,
+                magnetURI: privateMagnet
+            ),
+            titleID: "tmdb:41",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        let addedPrivate = await engine.addedTorrents
+        XCTAssertEqual(addedPrivate.last?.magnetURI, privateMagnet)
+    }
+
+    func testPrepareStreamReconcilesTorrentFromDifferentFolder() async throws {
+        let cacheDirectory = try makeDirectory("cache-reconcile")
+        let oldFolder = try makeDirectory("old-folder")
+        let engine = FakeTorrentEngine()
+        await engine.configure(files: [
+            TorrentFile(index: 0, name: "video.mkv", length: 50_000_000)
+        ])
+        let (_, cache) = try await makeManager(engine: engine, cacheDirectory: cacheDirectory)
+        let hash = hexHash("c")
+        let oldFile = oldFolder.appendingPathComponent("video.mkv")
+        try Data("old-folder-bytes".utf8).write(to: oldFile)
+        let existing = try await engine.addMagnet(
+            "magnet:?xt=urn:btih:\(hash)",
+            outputDirectory: oldFolder.path,
+            paused: true
+        )
+
+        let prepared = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "stream-reconcile", infoHash: hash),
+            titleID: "tmdb:50",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        let expectedDirectory = cacheDirectory.appendingPathComponent(hash, isDirectory: true)
+        XCTAssertEqual(prepared.cacheDirectoryPath, expectedDirectory.path)
+        let managed = try await engine.list()
+        XCTAssertEqual(managed.count, 1)
+        XCTAssertEqual(managed[0].outputFolder, expectedDirectory.path)
+        let added = await engine.addedTorrents
+        XCTAssertEqual(added.last?.outputDirectory, expectedDirectory.path)
+        let removals = await engine.removals
+        XCTAssertTrue(
+            removals.contains { $0.torrentID == existing.id && $0.deleteFiles == false },
+            "old-folder torrent must be removed without deleting its files"
+        )
+        XCTAssertEqual(try Data(contentsOf: oldFile), Data("old-folder-bytes".utf8))
+    }
+
+    func testClearAndExtractIgnoreSameHashTorrentOutsideCacheRoot() async throws {
+        let cacheDirectory = try makeDirectory("cache-scope")
+        let downloadsDirectory = try makeDirectory("downloads-scope")
+        let engine = FakeTorrentEngine()
+        let file = TorrentFile(index: 0, name: "video.mkv", length: 1_000)
+        await engine.configure(files: [file])
+        let (profileManager, cache) = try await makeManager(
+            engine: engine,
+            cacheDirectory: cacheDirectory
+        )
+        let hash = hexHash("d")
+        let cacheSubdir = cacheDirectory.appendingPathComponent(hash, isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheSubdir, withIntermediateDirectories: true)
+        let cachedFile = cacheSubdir.appendingPathComponent("video.mkv")
+        try Data("cache-bytes".utf8).write(to: cachedFile)
+        try await profileManager.upsertStreamCacheEntry(
+            StreamCacheEntry(
+                titleID: "tmdb:51",
+                infoHash: hash,
+                fileIndex: 0,
+                fileName: "video.mkv",
+                sizeBytes: 1_000,
+                directoryPath: cacheSubdir.path
+            )
+        )
+        let downloadTorrent = await engine.simulateRestoredTorrent(
+            infoHash: hash,
+            outputDirectory: downloadsDirectory.path,
+            files: [file]
+        )
+
+        let extracted = try await cache.extractCachedDirectoryForDownload(infoHash: hash)
+        XCTAssertEqual(extracted?.standardizedFileURL.path, cacheSubdir.standardizedFileURL.path)
+        let afterExtract = try await engine.list()
+        XCTAssertTrue(
+            afterExtract.contains { $0.id == downloadTorrent.id },
+            "extraction must not remove a Download-folder torrent with the same hash"
+        )
+        let removalsAfterExtract = await engine.removals
+        XCTAssertFalse(removalsAfterExtract.contains { $0.torrentID == downloadTorrent.id })
+
+        try FileManager.default.createDirectory(at: cacheSubdir, withIntermediateDirectories: true)
+        try Data("cache-bytes".utf8).write(to: cachedFile)
+        try await profileManager.upsertStreamCacheEntry(
+            StreamCacheEntry(
+                titleID: "tmdb:51",
+                infoHash: hash,
+                fileIndex: 0,
+                fileName: "video.mkv",
+                sizeBytes: 1_000,
+                directoryPath: cacheSubdir.path
+            )
+        )
+        await cache.clearAllCache()
+        XCTAssertTrue(profileManager.streamCache.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cachedFile.path))
+        let afterClear = try await engine.list()
+        XCTAssertTrue(
+            afterClear.contains { $0.id == downloadTorrent.id },
+            "Clear Cache must not remove a torrent outside the Stream Cache root"
+        )
+        let removalsAfterClear = await engine.removals
+        XCTAssertFalse(removalsAfterClear.contains { $0.torrentID == downloadTorrent.id })
+    }
 }
 
 /// Wraps `FakeTorrentEngine` to record `selectOnlyFile` calls without
