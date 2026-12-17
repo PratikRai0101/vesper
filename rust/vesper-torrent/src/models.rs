@@ -19,6 +19,17 @@ pub struct EngineConfig {
     pub ipv4_only: bool,
     pub peer_limit: Option<usize>,
     pub concurrent_init_limit: Option<usize>,
+    /// Directory for librqbit's JSON session persistence and fastresume state.
+    pub session_dir: Option<String>,
+    /// File used to persist the DHT routing table across launches.
+    pub dht_state_file: Option<String>,
+    /// How often the DHT routing table is dumped, in seconds.
+    pub dht_dump_interval_secs: Option<u64>,
+    /// Current app container home directory, used to remap stale paths in
+    /// persisted session state after iOS moves the container.
+    pub home_dir: Option<String>,
+    /// Optional initial peers (host:port) for local-seeder tests.
+    pub initial_peers: Option<Vec<String>>,
 }
 
 impl Default for EngineConfig {
@@ -32,6 +43,11 @@ impl Default for EngineConfig {
             ipv4_only: false,
             peer_limit: Some(80),
             concurrent_init_limit: Some(6),
+            session_dir: None,
+            dht_state_file: None,
+            dht_dump_interval_secs: None,
+            home_dir: None,
+            initial_peers: None,
         }
     }
 }
@@ -69,6 +85,14 @@ pub struct TorrentStatusDto {
     pub error: Option<String>,
     pub output_folder: String,
     pub files: Vec<TorrentFileDto>,
+}
+
+/// One merged span of verified bytes inside a file, as 0...1 fractions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedRangeDto {
+    pub start: f64,
+    pub end: f64,
 }
 
 /// Response shape for `vesper_engine_list`.

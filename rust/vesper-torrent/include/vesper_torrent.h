@@ -17,7 +17,10 @@ typedef struct VesperEngineHandle VesperEngineHandle;
 /// defaults) matching:
 /// {"downloadDir": string|null, "bindPort": u16, "listenPort": u16,
 ///  "disableDht": bool, "disableTrackers": bool, "ipv4Only": bool,
-///  "peerLimit": usize|null, "concurrentInitLimit": usize|null}
+///  "peerLimit": usize|null, "concurrentInitLimit": usize|null,
+///  "sessionDir": string|null, "dhtStateFile": string|null,
+///  "dhtDumpIntervalSecs": u64|null, "homeDir": string|null,
+///  "initialPeers": [string]|null}
 ///
 /// On failure returns NULL and, if `err_out` is non-NULL, writes an allocated
 /// UTF-8 error message that must be freed with `vesper_string_free`.
@@ -66,6 +69,14 @@ bool vesper_engine_select_only_file(const VesperEngineHandle *handle,
 char *vesper_engine_status(const VesperEngineHandle *handle,
                            size_t torrent_id,
                            char **err_out);
+
+/// Returns an allocated JSON array of cached spans for one file:
+/// [{"start":0.0,"end":0.5},...] as 0...1 fractions. Returns [] while the
+/// torrent is initializing, or NULL with `err_out` set on failure.
+char *vesper_engine_cached_ranges(const VesperEngineHandle *handle,
+                                  size_t torrent_id,
+                                  size_t file_index,
+                                  char **err_out);
 
 /// Returns an allocated UTF-8 JSON TorrentListDto of all managed torrents, or
 /// NULL with `err_out` set.
