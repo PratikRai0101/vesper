@@ -770,6 +770,10 @@ guard_viewing() {
     fi
   fi
   proc_state="$(vesper_process_state)"
+  # A closed app interrupts nobody, whatever the lock state is.
+  if [ "$proc_state" = "notrunning" ]; then
+    return 0
+  fi
   lock_state="$(device_lock_state)"
   if [ "$proc_state" = "running" ] && [ "$lock_state" = "unlocked" ]; then
     if [ "$urgent" = "1" ]; then

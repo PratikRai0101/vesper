@@ -626,6 +626,12 @@ test_unknown_state() {
   expect_not_exists "$CURRENT_STATE/xcodebuild.log" "no signing when undetermined"
   expect_output_contains "$out" "cannot determine iPad state" "undetermined postponed"
 
+  # Vesper is closed: an unknown lock state must not hold the update back.
+  rc=0
+  out="$(FAKE_PROCESS_STATE=notrunning FAKE_LOCK_STATE=unknown run_updater 2>&1)" || rc=$?
+  expect_eq "0" "$rc" "closed app exit code"
+  expect_eq "build-12" "$(state_field tag)" "closed app installs with unknown lock state"
+
   # Signature under 24h: proceed even though state is undetermined.
   write_state "build-11" "11" "$(iso_in $((12 * 3600)))"
   rc=0
