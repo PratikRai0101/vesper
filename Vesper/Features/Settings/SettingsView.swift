@@ -68,6 +68,7 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 profileAndPlaybackSection
+                RecommendationSettingsSection()
                 tmdbSection
                 p2pSection
                 storageSection
