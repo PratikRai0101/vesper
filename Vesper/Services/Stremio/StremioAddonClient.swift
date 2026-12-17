@@ -448,6 +448,7 @@ public struct StremioAddonClient: Sendable {
     private static func metaPreview(from dict: [String: Any]) -> StremioMetaPreview? {
         guard let id = nonEmptyString(dict["id"]) else { return nil }
         let name = nonEmptyString(dict["name"]) ?? nonEmptyString(dict["title"]) ?? id
+        let people = Array(stringArray(dict["cast"]).prefix(8)) + stringArray(dict["director"])
         return StremioMetaPreview(
             id: id,
             type: nonEmptyString(dict["type"]),
@@ -458,7 +459,8 @@ public struct StremioAddonClient: Sendable {
             description: nonEmptyString(dict["description"]),
             releaseInfo: nonEmptyString(dict["releaseInfo"]) ?? nonEmptyString(dict["release_info"]),
             imdbRating: double(dict["imdbRating"]) ?? double(dict["imdb_rating"]),
-            genres: stringArray(dict["genres"])
+            genres: stringArray(dict["genres"]),
+            people: people.isEmpty ? nil : people
         )
     }
 

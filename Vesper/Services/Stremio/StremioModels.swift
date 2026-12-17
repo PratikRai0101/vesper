@@ -35,6 +35,8 @@ public struct StremioMetaPreview: Codable, Sendable, Hashable, Identifiable {
     public var releaseInfo: String?
     public var imdbRating: Double?
     public var genres: [String]
+    /// Top-billed cast and directors, when the catalog includes them.
+    public var people: [String]?
 
     public init(
         id: String,
@@ -46,8 +48,10 @@ public struct StremioMetaPreview: Codable, Sendable, Hashable, Identifiable {
         description: String? = nil,
         releaseInfo: String? = nil,
         imdbRating: Double? = nil,
-        genres: [String] = []
+        genres: [String] = [],
+        people: [String]? = nil
     ) {
+        self.people = people
         self.id = id
         self.type = type
         self.name = name

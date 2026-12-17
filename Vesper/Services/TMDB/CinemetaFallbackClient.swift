@@ -61,6 +61,16 @@ public struct CinemetaFallbackClient: Sendable {
         genre: String? = nil,
         limit: Int = 20
     ) async throws -> [Title] {
+        try await catalogEntries(kind: kind, catalogID: catalogID, genre: genre, limit: limit).map(\.title)
+    }
+
+    /// Catalog Titles together with the cast and directors listed for them.
+    public func catalogEntries(
+        kind: TitleKind,
+        catalogID: String,
+        genre: String? = nil,
+        limit: Int = 20
+    ) async throws -> [(title: Title, people: [String])] {
         let type = kind == .movie ? "movie" : "series"
         var extra: [String: String] = [:]
         if let genre = genre?.trimmingCharacters(in: .whitespacesAndNewlines), !genre.isEmpty {
@@ -73,7 +83,7 @@ public struct CinemetaFallbackClient: Sendable {
             extra: extra
         )
         return previews.prefix(max(0, limit)).map { preview in
-            title(from: preview, kindHint: kind)
+            (title(from: preview, kindHint: kind), preview.people ?? [])
         }
     }
 
