@@ -74,7 +74,38 @@ struct TitleDetailView: View {
            }) {
             return match
         }
+        if let last = lastCompletedEpisode(titleID: currentTitle.id),
+           let next = episodes.first(where: {
+               ($0.seasonNumber, $0.episodeNumber) > (last.season, last.episode)
+           }) {
+            return next
+        }
         return episodes.first
+    }
+
+    /// The furthest completed Episode, ignoring specials.
+    private func lastCompletedEpisode(titleID: String) -> (season: Int, episode: Int)? {
+        container.profileManager.watchProgress
+            .compactMap { item -> (season: Int, episode: Int)? in
+                guard item.target.titleID == titleID, item.isCompleted,
+                      case .episode(_, let season, let episode) = item.target,
+                      season > 0 else { return nil }
+                return (season, episode)
+            }
+            .max { $0 < $1 }
+    }
+
+    /// The season holding the Episode after the last completed one.
+    private func nextUpSeason(titleID: String, seasons: [SeasonSummary]) -> Int? {
+        guard let last = lastCompletedEpisode(titleID: titleID) else { return nil }
+        let isSeasonFinished = seasons
+            .first { $0.seasonNumber == last.season }?
+            .episodeCount
+            .map { $0 > 0 && last.episode >= $0 } ?? false
+        if isSeasonFinished, seasons.contains(where: { $0.seasonNumber == last.season + 1 }) {
+            return last.season + 1
+        }
+        return last.season
     }
 
     private var primaryButtonTitle: String {
@@ -162,6 +193,8 @@ struct TitleDetailView: View {
                     if currentTitle.kind == .series || !(details?.seasons.isEmpty ?? true) {
                         seasonsSection
                     }
+
+                    TitleDetailMoreLikeThisSection(title: currentTitle)
                 }
                 .padding(.horizontal, 28)
                 .padding(.top, 18)
@@ -335,6 +368,8 @@ struct TitleDetailView: View {
                             )
                         )
                         .disabled(libraryBusy)
+
+                        TitleDetailFeedbackButtons(title: currentTitle)
 
                         Button {
                             openDownloadPicker()
@@ -716,7 +751,7 @@ struct TitleDetailView: View {
         // A Cinemeta → TMDB upgrade must not undo a season the viewer picked.
         let keptSeason = selectedSeason
             .flatMap { number in seasons.first(where: { $0.seasonNumber == number }) }
-        let preferred = keptSeason ?? resumeSeason
+        let preferred = keptSeason ?? (resumeSeason ?? nextUpSeason(titleID: loaded.title.id, seasons: seasons))
             .flatMap { number in seasons.first(where: { $0.seasonNumber == number }) }
             ?? seasons.first(where: { $0.seasonNumber > 0 })
             ?? seasons.first
