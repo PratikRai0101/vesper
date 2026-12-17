@@ -116,6 +116,7 @@ struct HomeView: View {
                         onRemove: { entry in removeWatchProgress(entry) }
                     )
 
+                    ForYouShelvesView()
                     // Home discovery shelves are inserted directly below
                     // Continue Watching. Keep new rows anchored here.
                     DownloadShelfRow(
@@ -428,6 +429,9 @@ struct HomeView: View {
         }
 
         var known: [String: Title] = [:]
+        for title in manager.activeProfileState.watchedTitles {
+            known[title.id] = title
+        }
         for item in manager.library {
             known[item.title.id] = item.title
         }
