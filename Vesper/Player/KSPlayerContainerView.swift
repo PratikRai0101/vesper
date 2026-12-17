@@ -1,8 +1,44 @@
 import AVFoundation
 import AVKit
 import KSPlayer
+import os
 import SwiftUI
 import UIKit
+
+/// Converts available process memory into KSPlayer's forward buffer duration.
+/// Budgets a quarter of available memory, capped at 400 MB, and converts the
+/// byte budget to seconds using the file's average bitrate.
+public enum PlayerBufferBudget {
+    public static let defaultDuration: TimeInterval = 90
+    public static let hardCapBytes: Double = 400 * 1024 * 1024
+    public static let durationRange: ClosedRange<TimeInterval> = 30...600
+
+    public static func availableMemoryBytes() -> UInt64 {
+        UInt64(os_proc_available_memory())
+    }
+
+    public static func budgetBytes(availableMemoryBytes: UInt64) -> Double {
+        guard availableMemoryBytes > 0 else { return hardCapBytes }
+        return min(Double(availableMemoryBytes) / 4, hardCapBytes)
+    }
+
+    public static func maxBufferDuration(
+        fileSize: Double,
+        duration: TimeInterval,
+        availableMemoryBytes: UInt64
+    ) -> TimeInterval {
+        guard fileSize.isFinite, fileSize > 0,
+              duration.isFinite, duration > 0 else {
+            return defaultDuration
+        }
+        let bytesPerSecond = fileSize / duration
+        guard bytesPerSecond.isFinite, bytesPerSecond > 0 else {
+            return defaultDuration
+        }
+        let seconds = budgetBytes(availableMemoryBytes: availableMemoryBytes) / bytesPerSecond
+        return min(durationRange.upperBound, max(durationRange.lowerBound, seconds))
+    }
+}
 
 /// Bridges `PlayerController` to a real `KSPlayerLayer` backed by `KSMEPlayer`
 /// and `AVSampleBufferDisplayLayer` (hardware VideoToolbox HDR/Dolby Vision,
@@ -51,7 +87,11 @@ public struct KSPlayerContainerView: UIViewRepresentable {
         private var storedCurrentTime: TimeInterval = 0
         private var storedDuration: TimeInterval = 0
         private var lastKnownPlaying = false
+        private var pausedByViewer = false
         private var currentAspectMode: PlayerAspectMode = .fit
+        private var bufferReportTimer: Timer?
+        private var knownFileSizeBytes: Double = 0
+        private var seekGeneration: UInt64 = 0
 
         public var volume: Double = 1.0 {
             didSet { playerLayer?.player.playbackVolume = Float(volume) }
@@ -90,6 +130,10 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             Self.configureGlobalOptions()
         }
 
+        deinit {
+            bufferReportTimer?.invalidate()
+        }
+
         func attach(container: UIView) {
             containerView = container
             guard let videoView = playerLayer?.player.view else { return }
@@ -115,7 +159,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             KSOptions.isAccurateSeek = false
             KSOptions.hardwareDecode = true
             KSOptions.preferredForwardBufferDuration = 2.0
-            KSOptions.maxBufferDuration = 90.0
+            KSOptions.maxBufferDuration = PlayerBufferBudget.defaultDuration
             KSOptions.canStartPictureInPictureAutomaticallyFromInline = true
             KSOptions.firstPlayerType = KSMEPlayer.self
             KSOptions.secondPlayerType = nil
@@ -134,10 +178,10 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             options.canStartPictureInPictureAutomaticallyFromInline = true
             options.autoSelectEmbedSubtitle = true
             options.isSeekImageSubtitle = true
-            // Start playback after only ~2s of buffer, then keep filling up to
-            // 90s ahead in RAM so weak-network dips coast without stalling.
+            // Start playback after only ~2s of buffer, then fill ahead up to
+            // the memory-budgeted duration applied once size is known.
             options.preferredForwardBufferDuration = 2.0
-            options.maxBufferDuration = 90.0
+            options.maxBufferDuration = PlayerBufferBudget.defaultDuration
             options.startPlayTime = max(0, startTime)
 
             // FFmpeg (KSMEPlayer) format/network tuning:
@@ -168,6 +212,36 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             controller?.updateBufferedTime(cached)
         }
 
+        /// KSPlayerLayer stops its delegate timer while paused even though
+        /// MEPlayerItem keeps filling its buffer; report progress ourselves.
+        private func startBufferReportTimer() {
+            stopBufferReportTimer()
+            let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+                guard let self, let layer = self.playerLayer else { return }
+                self.reportBufferedTime(from: layer)
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            bufferReportTimer = timer
+        }
+
+        private func stopBufferReportTimer() {
+            bufferReportTimer?.invalidate()
+            bufferReportTimer = nil
+        }
+
+        private func applyMemoryBudget(to layer: KSPlayerLayer) {
+            let duration = layer.player.duration
+            let fileSize = knownFileSizeBytes > 0 ? knownFileSizeBytes : layer.player.fileSize
+            let budget = PlayerBufferBudget.maxBufferDuration(
+                fileSize: fileSize,
+                duration: duration,
+                availableMemoryBytes: PlayerBufferBudget.availableMemoryBytes()
+            )
+            if abs(layer.options.maxBufferDuration - budget) > 0.001 {
+                layer.options.maxBufferDuration = budget
+            }
+        }
+
         // MARK: - PlayerEngine
 
         public func load(url: URL, headers: [String: String], startTime: TimeInterval) {
@@ -179,6 +253,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             storedCurrentTime = max(0, startTime)
             storedDuration = 0
             lastKnownPlaying = false
+            pausedByViewer = false
 
             let layer = KSPlayerLayer(
                 url: url,
@@ -187,6 +262,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
                 delegate: self
             )
             playerLayer = layer
+            startBufferReportTimer()
             layer.player.playbackRate = Float(playbackRate)
             layer.player.playbackVolume = Float(volume)
             layer.player.isMuted = isMuted
@@ -198,27 +274,66 @@ public struct KSPlayerContainerView: UIViewRepresentable {
 
         public func play() {
             lastKnownPlaying = true
+            pausedByViewer = false
             playerLayer?.play()
         }
 
         public func pause() {
             lastKnownPlaying = false
+            pausedByViewer = true
             playerLayer?.pause()
         }
 
+        public func setExpectedFileSize(_ byteCount: Int64) {
+            knownFileSizeBytes = byteCount > 0 ? Double(byteCount) : 0
+        }
+
         public func seek(to time: TimeInterval) {
+            seek(to: time) { _ in }
+        }
+
+        public func seek(to time: TimeInterval, completion: @escaping (Bool) -> Void) {
             let target = max(0, time)
             storedCurrentTime = target
-            guard let layer = playerLayer else { return }
+            guard let layer = playerLayer else {
+                completion(false)
+                return
+            }
             cancelSubtitleRefresh()
             embeddedSubtitleFeed.reset()
             if let id = selectedEmbeddedSubtitleID {
                 controller?.updateEmbeddedSubtitle(.empty, trackID: id)
             }
+            seekGeneration &+= 1
+            let generation = seekGeneration
+            guard layer.player.isReadyToPlay else {
+                // KSPlayer keeps the target and applies it once the stream
+                // opens, so this is accepted rather than failed. It must also
+                // keep autoplay on, or playback would never start.
+                layer.seek(time: target, autoPlay: !pausedByViewer) { _ in }
+                completion(true)
+                return
+            }
             let shouldAutoPlay = lastKnownPlaying || layer.state.isPlaying
-            layer.seek(time: target, autoPlay: shouldAutoPlay) { [weak self] _ in
+            layer.seek(time: target, autoPlay: shouldAutoPlay) { [weak self, weak layer] finished in
                 Task { @MainActor [weak self] in
-                    self?.scheduleSubtitleRefresh()
+                    guard let self else {
+                        completion(finished)
+                        return
+                    }
+                    let isCurrent = self.seekGeneration == generation
+                        && (layer == nil || self.playerLayer === layer)
+                    if isCurrent {
+                        if self.pausedByViewer, let layer, layer.state.isPlaying {
+                            layer.pause()
+                        }
+                        self.controller?.handleEngineSeekFinished(
+                            target: target,
+                            succeeded: finished
+                        )
+                        self.scheduleSubtitleRefresh()
+                    }
+                    completion(finished)
                 }
             }
             scheduleSubtitleRefresh()
@@ -354,6 +469,8 @@ public struct KSPlayerContainerView: UIViewRepresentable {
 
         private func cleanupPlayer() {
             cancelSubtitleRefresh()
+            stopBufferReportTimer()
+            seekGeneration &+= 1
             embeddedSubtitleFeed.reset()
             selectedEmbeddedSubtitleID = nil
             selectedEmbeddedSubtitleInfo = nil
@@ -436,6 +553,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             case .readyToPlay:
                 storedCurrentTime = layer.player.currentPlaybackTime
                 storedDuration = layer.player.duration
+                applyMemoryBudget(to: layer)
                 enumerateTracks(from: layer)
                 let duration = layer.player.duration
                 controller?.handleEngineReady(duration: duration)

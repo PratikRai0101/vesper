@@ -101,6 +101,8 @@ public protocol PlayerEngine: AnyObject {
     func play()
     func pause()
     func seek(to time: TimeInterval)
+    func seek(to time: TimeInterval, completion: @escaping (Bool) -> Void)
+    func setExpectedFileSize(_ byteCount: Int64)
     func setAspectMode(_ mode: PlayerAspectMode)
     func selectAudioTrack(_ track: PlayerTrack)
     func selectSubtitleTrack(_ track: PlayerTrack?)
@@ -111,6 +113,11 @@ public protocol PlayerEngine: AnyObject {
 
 public extension PlayerEngine {
     func refreshEmbeddedSubtitle() {}
+    func setExpectedFileSize(_ byteCount: Int64) {}
+
+    func seek(to time: TimeInterval, completion: @escaping (Bool) -> Void) {
+        seek(to: time)
+    }
 }
 
 /// Orchestrates a complete playback session: Stream preparation, Watch
@@ -137,6 +144,7 @@ public final class PlayerController {
     @ObservationIgnored private let torrentPollInterval: TimeInterval
     @ObservationIgnored private let progressCheckpointInterval: TimeInterval
     @ObservationIgnored public let seekCoalesceInterval: TimeInterval
+    @ObservationIgnored public let seekWatchdogDelay: TimeInterval
     @ObservationIgnored public let recoveryBackoffBase: TimeInterval
     @ObservationIgnored public let maxRecoveryAttempts: Int
 
@@ -163,6 +171,9 @@ public final class PlayerController {
     /// Non-nil while coalescing rapid relative seeks or waiting for an
     /// in-flight seek to finish, so the HUD can show "Seeking to …".
     public private(set) var pendingSeekTarget: TimeInterval?
+    /// Visible cached bands as sorted, non-overlapping 0...1 fractions of
+    /// `effectiveDuration`. Equatable so the scrubber only redraws on change.
+    public private(set) var cachedBarRanges: [ClosedRange<Double>] = []
     /// True while a silent reconnect reload is in flight after a transient
     /// playback drop, so the HUD can show "Reconnecting…".
     public private(set) var isRecoveringFromDrop: Bool = false
@@ -206,6 +217,13 @@ public final class PlayerController {
     @ObservationIgnored private var profileID: UUID?
     @ObservationIgnored private var activeTorrent: PreparedTorrentStream?
     @ObservationIgnored private var torrentPollTask: Task<Void, Never>?
+    @ObservationIgnored private var torrentCachedRanges: [ClosedRange<Double>] = []
+    @ObservationIgnored private var seekWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var seekGeneration: UInt64 = 0
+    @ObservationIgnored private var seekRecoveryAttempted = false
+    @ObservationIgnored private var seekStartedAt = Date()
+    @ObservationIgnored private var seekTorrentProgressObserved = false
+    @ObservationIgnored private var lastTorrentProgressBytes: Int64?
     @ObservationIgnored private var lastCheckpointTime: TimeInterval = 0
     @ObservationIgnored private var didReachEnd = false
     @ObservationIgnored private var pendingRelativeSeekTask: Task<Void, Never>?
@@ -242,6 +260,7 @@ public final class PlayerController {
         torrentPollInterval: TimeInterval = 1.0,
         progressCheckpointInterval: TimeInterval = 10.0,
         seekCoalesceInterval: TimeInterval = 0.22,
+        seekWatchdogDelay: TimeInterval = 8.0,
         recoveryBackoffBase: TimeInterval = 1.0,
         maxRecoveryAttempts: Int = 2,
         deviceLanguages: [String] = Locale.preferredLanguages,
@@ -268,6 +287,7 @@ public final class PlayerController {
         self.torrentPollInterval = max(0.005, torrentPollInterval)
         self.progressCheckpointInterval = max(0.1, progressCheckpointInterval)
         self.seekCoalesceInterval = max(0, seekCoalesceInterval)
+        self.seekWatchdogDelay = max(0.001, seekWatchdogDelay)
         self.recoveryBackoffBase = max(0, recoveryBackoffBase)
         self.maxRecoveryAttempts = max(0, maxRecoveryAttempts)
         self.deviceLanguages = deviceLanguages
@@ -292,9 +312,61 @@ public final class PlayerController {
         return estimatedDuration
     }
 
-    /// Seconds of video cached ahead of the current playback position.
+    /// Seconds of video cached ahead of the current playback position: the
+    /// furthest of KSPlayer's RAM buffer and the on-disk torrent band that
+    /// contains the playhead.
     public var cachedAheadSeconds: TimeInterval {
-        max(0, bufferedTime - currentTime)
+        var furthest = bufferedTime
+        if isStreamingTorrent, effectiveDuration > 0 {
+            let playheadFraction = currentTime / effectiveDuration
+            if let band = torrentCachedRanges.first(where: {
+                $0.lowerBound <= playheadFraction + 0.000_001
+                    && playheadFraction <= $0.upperBound + 0.000_001
+            }) {
+                furthest = max(furthest, band.upperBound * effectiveDuration)
+            }
+        }
+        return max(0, furthest - currentTime)
+    }
+
+    private static func sanitizedFractionRanges(
+        _ ranges: [ClosedRange<Double>]
+    ) -> [ClosedRange<Double>] {
+        let clamped = ranges.compactMap { range -> ClosedRange<Double>? in
+            let lower = min(1, max(0, min(range.lowerBound, range.upperBound)))
+            let upper = min(1, max(0, max(range.lowerBound, range.upperBound)))
+            guard upper > lower else { return nil }
+            return lower...upper
+        }.sorted { lhs, rhs in
+            if lhs.lowerBound != rhs.lowerBound { return lhs.lowerBound < rhs.lowerBound }
+            return lhs.upperBound < rhs.upperBound
+        }
+        var merged: [ClosedRange<Double>] = []
+        for range in clamped {
+            if let last = merged.last, range.lowerBound <= last.upperBound + 0.000_001 {
+                merged[merged.count - 1] = last.lowerBound...max(last.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
+    }
+
+    private func recomputeCachedBarRanges() {
+        let total = effectiveDuration
+        var bands: [ClosedRange<Double>] = []
+        if isStreamingTorrent {
+            bands = torrentCachedRanges
+            if total > 0, bufferedTime > currentTime {
+                bands.append((currentTime / total)...(bufferedTime / total))
+            }
+        } else if total > 0, bufferedTime > currentTime {
+            bands.append((currentTime / total)...(bufferedTime / total))
+        }
+        let next = Self.sanitizedFractionRanges(bands)
+        if cachedBarRanges != next {
+            cachedBarRanges = next
+        }
     }
 
     /// Cached/buffered far edge as a 0...1 fraction of `effectiveDuration`.
@@ -375,9 +447,10 @@ public final class PlayerController {
             cancelRecovery()
             recoveryAttempts = 0
             isRecoveringFromDrop = false
-            pendingSeekTarget = nil
             currentTime = startAt
             bufferedTime = clampedTime(startAt)
+            engine.setExpectedFileSize(activeTorrent?.fileSizeBytes ?? 0)
+            recomputeCachedBarRanges()
             engine.load(url: playbackURL, headers: headers, startTime: startAt)
         }
     }
@@ -459,6 +532,11 @@ public final class PlayerController {
         isRecoveringFromDrop = false
         recoveryAttempts = 0
         bufferedTime = 0
+        torrentCachedRanges = []
+        cachedBarRanges = []
+        lastTorrentProgressBytes = nil
+        seekRecoveryAttempted = false
+        seekTorrentProgressObserved = false
         engine?.setPictureInPictureEnabled(false)
         engine?.stop()
         isPlaying = false
@@ -490,6 +568,11 @@ public final class PlayerController {
         currentTime = resumeAt
         resumeTime = resumeAt
         bufferedTime = clampedTime(resumeAt)
+        torrentCachedRanges = []
+        cachedBarRanges = []
+        lastTorrentProgressBytes = nil
+        seekRecoveryAttempted = false
+        seekTorrentProgressObserved = false
 
         engine?.pause()
         engine?.stop()
@@ -526,6 +609,7 @@ public final class PlayerController {
             isBuffering = false
             isPlaying = false
             bufferedTime = currentTime
+            cachedBarRanges = []
             return
         }
 
@@ -576,16 +660,15 @@ public final class PlayerController {
     public func seek(to time: TimeInterval) {
         guard !isClosed else { return }
         let target = clampedTime(time)
-        cancelPendingRelativeSeek()
-        currentTime = target
-        pendingSeekTarget = target
-        normalizeBufferedTime()
-        engine?.seek(to: target)
+        beginSeekRequest(to: target)
         if target < effectiveDuration {
             didReachEnd = false
         }
         updateActiveSkipSegment()
-        evaluateAutoSkipIfNeeded()
+        if evaluateAutoSkipIfNeeded() {
+            return
+        }
+        dispatchSeekForCurrentGeneration()
     }
 
     /// Relative seek (double-tap / remote / keyboard ±10s). Rapid taps within
@@ -595,9 +678,7 @@ public final class PlayerController {
         guard !isClosed else { return }
         let base = pendingSeekTarget ?? currentTime
         let target = clampedTime(base + delta)
-        currentTime = target
-        pendingSeekTarget = target
-        normalizeBufferedTime()
+        beginSeekRequest(to: target)
         if target < effectiveDuration {
             didReachEnd = false
         }
@@ -607,12 +688,9 @@ public final class PlayerController {
             return
         }
 
-        pendingRelativeSeekTask?.cancel()
-        pendingRelativeSeekTask = nil
         let interval = seekCoalesceInterval
         guard interval > 0 else {
-            pendingRelativeSeekTask = nil
-            engine?.seek(to: target)
+            dispatchSeekForCurrentGeneration()
             return
         }
         pendingRelativeSeekTask = Task { [weak self] in
@@ -625,12 +703,115 @@ public final class PlayerController {
 
     private func flushPendingRelativeSeek() {
         pendingRelativeSeekTask = nil
+        guard !isClosed, pendingSeekTarget != nil else { return }
+        dispatchSeekForCurrentGeneration()
+    }
+
+    /// Starts a new seek request: invalidates older engine completions,
+    /// immediately shows the target, and arms the watchdog.
+    private func beginSeekRequest(to target: TimeInterval) {
+        cancelPendingRelativeSeek()
+        seekGeneration &+= 1
+        seekRecoveryAttempted = false
+        seekStartedAt = Date()
+        seekTorrentProgressObserved = false
+        pendingSeekTarget = target
+        currentTime = target
+        normalizeBufferedTime()
+        recomputeCachedBarRanges()
+        armSeekWatchdog(generation: seekGeneration)
+    }
+
+    private func beginImmediateSeek(to target: TimeInterval) {
+        beginSeekRequest(to: target)
+        if target < effectiveDuration {
+            didReachEnd = false
+        }
+        dispatchSeekForCurrentGeneration()
+    }
+
+    private func dispatchSeekForCurrentGeneration() {
         guard !isClosed, let target = pendingSeekTarget else { return }
+        let generation = seekGeneration
         guard let engine else {
             pendingSeekTarget = nil
+            cancelSeekWatchdog()
             return
         }
-        engine.seek(to: target)
+        engine.seek(to: target) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                self?.handleEngineSeekCompletion(
+                    target: target,
+                    generation: generation,
+                    finished: finished
+                )
+            }
+        }
+    }
+
+    private func handleEngineSeekCompletion(
+        target: TimeInterval,
+        generation: UInt64,
+        finished: Bool
+    ) {
+        guard !isClosed, generation == seekGeneration else { return }
+        handleEngineSeekFinished(target: target, succeeded: finished)
+    }
+
+    /// Called by the engine when a seek request resolves. A failed seek
+    /// clears the pending target and reloads the stream at the target once.
+    public func handleEngineSeekFinished(target: TimeInterval, succeeded: Bool) {
+        guard !isClosed,
+              let pending = pendingSeekTarget,
+              abs(pending - target) <= 0.001 else { return }
+        cancelSeekWatchdog()
+        pendingSeekTarget = nil
+        seekTorrentProgressObserved = false
+        if succeeded {
+            return
+        }
+        guard !seekRecoveryAttempted else { return }
+        seekRecoveryAttempted = true
+        reloadPlaybackForSeekRecovery(at: target)
+    }
+
+    private func armSeekWatchdog(generation: UInt64) {
+        cancelSeekWatchdog()
+        let delay = seekWatchdogDelay
+        seekWatchdogTask = Task { [weak self] in
+            let nanoseconds = UInt64(max(0.001, delay) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.handleSeekWatchdogFired(generation: generation)
+        }
+    }
+
+    private func cancelSeekWatchdog() {
+        seekWatchdogTask?.cancel()
+        seekWatchdogTask = nil
+    }
+
+    private func handleSeekWatchdogFired(generation: UInt64) {
+        seekWatchdogTask = nil
+        guard !isClosed,
+              generation == seekGeneration,
+              let target = pendingSeekTarget else { return }
+        if isStreamingTorrent, seekTorrentProgressObserved {
+            seekTorrentProgressObserved = false
+            // A torrent that is actively adding pieces is not hung; defer the
+            // reload fallback until progress stops, but never past a bounded
+            // wait that would leave the HUD stuck on "Seeking".
+            if Date().timeIntervalSince(seekStartedAt) < seekWatchdogDelay * 4 {
+                armSeekWatchdog(generation: generation)
+            } else {
+                pendingSeekTarget = nil
+            }
+            return
+        }
+        pendingSeekTarget = nil
+        guard !seekRecoveryAttempted else { return }
+        seekRecoveryAttempted = true
+        reloadPlaybackForSeekRecovery(at: target)
     }
 
     public func skipActiveSegment() {
@@ -638,14 +819,7 @@ public final class PlayerController {
         handledSkipSegmentIDs.insert(segment.id)
         autoSkippedSegmentIDs.insert(segment.id)
         let target = clampedTime(segment.endTime)
-        cancelPendingRelativeSeek()
-        currentTime = target
-        pendingSeekTarget = target
-        normalizeBufferedTime()
-        if target < effectiveDuration {
-            didReachEnd = false
-        }
-        engine?.seek(to: target)
+        beginImmediateSeek(to: target)
         updateActiveSkipSegment()
     }
 
@@ -703,6 +877,7 @@ public final class PlayerController {
         }
         isBuffering = false
         normalizeBufferedTime()
+        recomputeCachedBarRanges()
         updateActiveSkipSegment()
     }
 
@@ -713,6 +888,8 @@ public final class PlayerController {
             self.isBuffering = isBuffering
             if !isBuffering, pendingRelativeSeekTask == nil {
                 pendingSeekTarget = nil
+                cancelSeekWatchdog()
+                seekTorrentProgressObserved = false
             }
         }
         if isPlaying, isBuffering != true {
@@ -773,6 +950,13 @@ public final class PlayerController {
             }
             if abs(time - target) <= Self.seekArrivalTolerance {
                 pendingSeekTarget = nil
+                cancelSeekWatchdog()
+                seekTorrentProgressObserved = false
+            } else {
+                // The seek has not landed yet; ignore a stale tick so the
+                // playhead cannot jump back to the pre-seek position.
+                recomputeCachedBarRanges()
+                return
             }
         }
         let clamped = max(0, time)
@@ -780,6 +964,7 @@ public final class PlayerController {
         updateActiveSkipSegment()
         evaluateAutoSkipIfNeeded()
         normalizeBufferedTime()
+        recomputeCachedBarRanges()
         if isRecoveringFromDrop, isPlaying, !isBuffering {
             markPlaybackRecoveredIfNeeded()
         }
@@ -799,6 +984,7 @@ public final class PlayerController {
             candidate = min(candidate, max(upper, lower))
         }
         bufferedTime = max(lower, candidate)
+        recomputeCachedBarRanges()
     }
 
     // MARK: - Buffering, seek & drop-recovery helpers
@@ -807,6 +993,7 @@ public final class PlayerController {
         pendingRelativeSeekTask?.cancel()
         pendingRelativeSeekTask = nil
         pendingSeekTarget = nil
+        cancelSeekWatchdog()
     }
 
     private func cancelRecovery() {
@@ -854,15 +1041,29 @@ public final class PlayerController {
 
     private func performDropRecovery() {
         recoveryTask = nil
-        guard !isClosed, isRecoveringFromDrop, let playbackURL else { return }
+        guard !isClosed, isRecoveringFromDrop, playbackURL != nil else { return }
+        reloadEngine(at: currentTime)
+    }
+
+    private func reloadPlaybackForSeekRecovery(at target: TimeInterval) {
+        guard !isClosed, playbackURL != nil else { return }
+        reloadEngine(at: target)
+    }
+
+    /// Shared reload path for drop and seek recovery; always reselects the
+    /// chosen audio/subtitle tracks once the engine enumerates them again.
+    private func reloadEngine(at time: TimeInterval) {
+        guard !isClosed, let playbackURL else { return }
         cancelPendingRelativeSeek()
-        let startAt = clampedTime(currentTime)
+        let startAt = clampedTime(time)
         currentTime = startAt
         bufferedTime = startAt
+        recomputeCachedBarRanges()
         isBuffering = true
         isPlaying = false
         embeddedSubtitleDisplay = .empty
         needsTrackReselection = true
+        engine?.setExpectedFileSize(activeTorrent?.fileSizeBytes ?? 0)
         engine?.load(url: playbackURL, headers: headers, startTime: startAt)
     }
 
@@ -947,14 +1148,7 @@ public final class PlayerController {
         autoSkippedSegmentIDs.insert(segment.id)
         handledSkipSegmentIDs.insert(segment.id)
         let target = clampedTime(segment.endTime)
-        cancelPendingRelativeSeek()
-        currentTime = target
-        pendingSeekTarget = target
-        normalizeBufferedTime()
-        if target < effectiveDuration {
-            didReachEnd = false
-        }
-        engine?.seek(to: target)
+        beginImmediateSeek(to: target)
         updateActiveSkipSegment()
         return true
     }
@@ -1322,6 +1516,8 @@ public final class PlayerController {
         cancelRecovery()
         isRecoveringFromDrop = false
         recoveryAttempts = 0
+        seekRecoveryAttempted = false
+        seekTorrentProgressObserved = false
         activeTorrent = prepared.torrent
         activeTorrentID = prepared.torrent?.torrentID
         activeTorrentInfoHash = prepared.torrent?.infoHash
@@ -1330,6 +1526,9 @@ public final class PlayerController {
         currentTime = startAt
         resumeTime = startAt
         bufferedTime = clampedTime(startAt)
+        torrentCachedRanges = []
+        cachedBarRanges = []
+        lastTorrentProgressBytes = nil
         errorMessage = nil
         isBuffering = true
         resetSubtitleStateForPlayback()
@@ -1339,6 +1538,7 @@ public final class PlayerController {
             stopTorrentStatsPolling()
             torrentStats = nil
         }
+        engine?.setExpectedFileSize(prepared.torrent?.fileSizeBytes ?? 0)
         engine?.load(url: prepared.url, headers: prepared.headers, startTime: startAt)
     }
 
@@ -1386,10 +1586,44 @@ public final class PlayerController {
         do {
             let status = try await torrentEngine.status(torrentID: torrentID)
             guard activeTorrentID == torrentID, !isClosed else { return }
+            let previousProgress = lastTorrentProgressBytes
+            if let previousProgress {
+                if status.progressBytes > previousProgress {
+                    seekTorrentProgressObserved = true
+                }
+            } else if status.progressBytes > 0 {
+                seekTorrentProgressObserved = true
+            }
+            // Progress counts whole pieces only, so a large piece still on its
+            // way shows up as download speed first.
+            if status.downloadSpeedBps > 0 {
+                seekTorrentProgressObserved = true
+            }
+            lastTorrentProgressBytes = status.progressBytes
             torrentStats = TorrentPlaybackStats(status: status)
         } catch {
             // Keep last known stats while the engine settles; close/switch
             // clears them explicitly.
+        }
+        guard let fileIndex = activeTorrent?.fileIndex,
+              activeTorrentID == torrentID,
+              !isClosed else { return }
+        do {
+            let ranges = try await torrentEngine.cachedRanges(
+                torrentID: torrentID,
+                fileIndex: fileIndex
+            )
+            guard activeTorrentID == torrentID, !isClosed else { return }
+            let sanitized = Self.sanitizedFractionRanges(ranges)
+            if sanitized != torrentCachedRanges {
+                if !sanitized.isEmpty {
+                    seekTorrentProgressObserved = true
+                }
+                torrentCachedRanges = sanitized
+                recomputeCachedBarRanges()
+            }
+        } catch {
+            // Keep the previous bands until the engine can answer again.
         }
     }
 

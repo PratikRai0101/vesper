@@ -18,6 +18,8 @@ final class MockPlayerEngine: PlayerEngine {
     var pauseCount = 0
     var stopCount = 0
     var seekCalls: [TimeInterval] = []
+    var seekCompletions: [(Bool) -> Void] = []
+    var expectedFileSizes: [Int64] = []
     var aspectModes: [PlayerAspectMode] = []
     var selectedAudioTrackIDs: [String] = []
     var selectedSubtitleTracks: [PlayerTrack?] = []
@@ -47,6 +49,21 @@ final class MockPlayerEngine: PlayerEngine {
     func seek(to time: TimeInterval) {
         seekCalls.append(time)
         currentTime = time
+    }
+
+    func seek(to time: TimeInterval, completion: @escaping (Bool) -> Void) {
+        seek(to: time)
+        seekCompletions.append(completion)
+    }
+
+    func completeLastSeek(_ finished: Bool) {
+        guard !seekCompletions.isEmpty else { return }
+        let completion = seekCompletions.removeLast()
+        completion(finished)
+    }
+
+    func setExpectedFileSize(_ byteCount: Int64) {
+        expectedFileSizes.append(byteCount)
     }
 
     func setAspectMode(_ mode: PlayerAspectMode) {
@@ -685,6 +702,10 @@ final class PlayerControllerTests: XCTestCase {
         let seekCountAfterAutoSkip = mock.seekCalls.count
         XCTAssertEqual(seekCountAfterAutoSkip, 1)
         XCTAssertEqual(mock.seekCalls.last ?? 0, 60, accuracy: 0.0001)
+
+        // Let the Auto-Skip seek land before the viewer scrubs back.
+        controller.updatePlaybackTime(60, duration: 1440)
+        XCTAssertNil(controller.pendingSeekTarget)
 
         // The viewer scrubs back into the intro: the Skip button shows, but
         // Auto-Skip does not run again and trap them in a loop.

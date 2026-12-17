@@ -522,21 +522,29 @@ public struct VesperPlayerView: View {
         let total = max(controller.effectiveDuration, 0.001)
         let current = isScrubbing ? scrubTime : controller.currentTime
         let progress = min(1, max(0, current / total))
-        let cachedFraction = min(1, max(0, controller.bufferedTimeFraction))
         return VStack(spacing: 6) {
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
+                let minimumBandWidth: CGFloat = 3
                 ZStack(alignment: .leading) {
                     // 1. Base dark track.
                     Capsule()
                         .fill(Color.white.opacity(0.16))
                         .frame(height: 6)
 
-                    // 2. Cached / buffered range reported by the playback engine.
-                    Capsule()
-                        .fill(cachedTrackColor)
-                        .frame(width: max(0, CGFloat(cachedFraction) * width), height: 6)
-                        .animation(.easeOut(duration: 0.25), value: cachedFraction)
+                    // 2. Cached ranges behind the played fill, like YouTube.
+                    ForEach(Array(controller.cachedBarRanges.enumerated()), id: \.offset) { _, range in
+                        let startFraction = CGFloat(min(1, max(0, range.lowerBound)))
+                        let endFraction = CGFloat(min(1, max(0, range.upperBound)))
+                        let rawWidth = max(0, (endFraction - startFraction) * width)
+                        let bandWidth = min(width, max(minimumBandWidth, rawWidth))
+                        let bandOffset = min(startFraction * width, max(0, width - bandWidth))
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .fill(cachedTrackColor)
+                            .frame(width: bandWidth, height: 6)
+                            .offset(x: bandOffset)
+                            .animation(.easeOut(duration: 0.25), value: range)
+                    }
 
                     // 3. Skip Segment highlights along the track.
                     ForEach(controller.skipSegments) { segment in
@@ -642,12 +650,12 @@ public struct VesperPlayerView: View {
         .accessibilityLabel(bufferingHUDText.replacingOccurrences(of: "…", with: ""))
     }
 
-    /// Bright neutral cached fill for direct HTTP; subtle warm amber for P2P cache.
+    /// Bright neutral cached fill for direct HTTP; warm amber for P2P cache.
     private var cachedTrackColor: Color {
         if controller.isStreamingTorrent {
-            return Color(hex: "#E8B25C").opacity(0.55)
+            return Color(hex: "#E8B25C").opacity(0.75)
         }
-        return Color.white.opacity(0.38)
+        return Color.white.opacity(0.45)
     }
 
     private var cacheDotColor: Color {
