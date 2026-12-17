@@ -120,6 +120,11 @@ private struct TorrentListResponse: Decodable {
     var torrents: [TorrentStatus]
 }
 
+private struct CachedRangeDTO: Decodable {
+    var start: Double
+    var end: Double
+}
+
 /// Configuration sent to `vesper_engine_start` as camelCase JSON.
 public struct TorrentEngineConfig: Codable, Sendable, Equatable {
     public var downloadDir: String?
@@ -130,6 +135,16 @@ public struct TorrentEngineConfig: Codable, Sendable, Equatable {
     public var ipv4Only: Bool
     public var peerLimit: Int?
     public var concurrentInitLimit: Int?
+    /// Directory for librqbit's JSON session persistence and fastresume state.
+    public var sessionDir: String?
+    /// File used to persist the DHT routing table across launches.
+    public var dhtStateFile: String?
+    /// How often the DHT routing table is dumped, in seconds.
+    public var dhtDumpIntervalSecs: UInt64?
+    /// Current app container home directory, used to remap stale persisted paths.
+    public var homeDir: String?
+    /// Optional initial peers (host:port); used by local-seeder tests.
+    public var initialPeers: [String]?
 
     public static let `default` = TorrentEngineConfig()
 
@@ -141,7 +156,12 @@ public struct TorrentEngineConfig: Codable, Sendable, Equatable {
         disableTrackers: Bool = false,
         ipv4Only: Bool = false,
         peerLimit: Int? = 80,
-        concurrentInitLimit: Int? = 6
+        concurrentInitLimit: Int? = 6,
+        sessionDir: String? = nil,
+        dhtStateFile: String? = nil,
+        dhtDumpIntervalSecs: UInt64? = nil,
+        homeDir: String? = nil,
+        initialPeers: [String]? = nil
     ) {
         self.downloadDir = downloadDir
         self.bindPort = bindPort
@@ -151,6 +171,39 @@ public struct TorrentEngineConfig: Codable, Sendable, Equatable {
         self.ipv4Only = ipv4Only
         self.peerLimit = peerLimit
         self.concurrentInitLimit = concurrentInitLimit
+        self.sessionDir = sessionDir
+        self.dhtStateFile = dhtStateFile
+        self.dhtDumpIntervalSecs = dhtDumpIntervalSecs
+        self.homeDir = homeDir
+        self.initialPeers = initialPeers
+    }
+
+    /// Production configuration with session and DHT state kept inside the
+    /// app's own storage, excluded from iCloud/iTunes backup.
+    public static func persistent(
+        baseDirectory: URL,
+        downloadsDirectory: URL,
+        homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    ) -> TorrentEngineConfig {
+        let engineDirectory = baseDirectory.appendingPathComponent("TorrentEngine", isDirectory: true)
+        let sessionDirectory = engineDirectory.appendingPathComponent("session", isDirectory: true)
+        let fileManager = FileManager.default
+        try? fileManager.createDirectory(at: sessionDirectory, withIntermediateDirectories: true)
+        Self.excludeFromBackup(engineDirectory)
+        Self.excludeFromBackup(sessionDirectory)
+        return TorrentEngineConfig(
+            downloadDir: downloadsDirectory.path,
+            sessionDir: sessionDirectory.path,
+            dhtStateFile: engineDirectory.appendingPathComponent("dht.json").path,
+            homeDir: homeDirectory.path
+        )
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var directoryURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? directoryURL.setResourceValues(values)
     }
 }
 
@@ -160,6 +213,7 @@ public enum TorrentEngineError: Error, LocalizedError, Equatable, Sendable {
     case startFailed(String)
     case operationFailed(String)
     case invalidResponse(String)
+    case p2pTrafficDisallowed
 
     public var errorDescription: String? {
         switch self {
@@ -173,6 +227,8 @@ public enum TorrentEngineError: Error, LocalizedError, Equatable, Sendable {
             return "Torrent engine operation failed: \(message)"
         case .invalidResponse(let message):
             return "Invalid torrent engine response: \(message)"
+        case .p2pTrafficDisallowed:
+            return "P2P traffic is blocked by your current network or P2P safety settings."
         }
     }
 }
@@ -200,9 +256,20 @@ public protocol TorrentEngineProtocol: Sendable {
     func pause(torrentID: Int) async throws
     func resume(torrentID: Int) async throws
     func remove(torrentID: Int, deleteFiles: Bool) async throws
+    /// Stops all peer traffic for a cached Stream immediately. The concrete
+    /// engine keeps the torrent paused in its session so reopening it skips a
+    /// full recheck; lightweight engines fall back to removal.
+    func endStreamingSession(torrentID: Int) async throws
     /// Sorted, non-overlapping spans of one file that are fully downloaded and
     /// verified on disk, as 0...1 fractions of the file's length.
     func cachedRanges(torrentID: Int, fileIndex: Int) async throws -> [ClosedRange<Double>]
+    /// Enables or blocks all P2P traffic. When false the concrete engine stops
+    /// any running session and refuses explicit or lazy starts until true.
+    func setP2PTrafficAllowed(_ allowed: Bool) async
+    /// Whether the backing engine is currently running. Must not start it.
+    func isRunning() async -> Bool
+    /// Receives changes to `isRunning()`. Default is a no-op for test doubles.
+    func observeRunningState(_ handler: @escaping @Sendable (Bool) -> Void) async
     func stop() async
 }
 
@@ -210,7 +277,13 @@ public extension TorrentEngineProtocol {
     /// Default no-op so lightweight test doubles only implement the calls
     /// their test actually exercises.
     func selectOnlyFile(torrentID: Int, fileIndex: Int) async throws {}
+    func endStreamingSession(torrentID: Int) async throws {
+        try await remove(torrentID: torrentID, deleteFiles: false)
+    }
     func cachedRanges(torrentID: Int, fileIndex: Int) async throws -> [ClosedRange<Double>] { [] }
+    func setP2PTrafficAllowed(_ allowed: Bool) async {}
+    func isRunning() async -> Bool { false }
+    func observeRunningState(_ handler: @escaping @Sendable (Bool) -> Void) async {}
 }
 
 // MARK: - Video file selection
@@ -306,6 +379,8 @@ private final class EngineHandleBox: @unchecked Sendable {
 public actor TorrentEngine: TorrentEngineProtocol {
     public let config: TorrentEngineConfig
     private var handleBox: EngineHandleBox?
+    private var p2pTrafficAllowed = true
+    private var runningObservers: [UUID: @Sendable (Bool) -> Void] = [:]
 
     public init(config: TorrentEngineConfig = .default) {
         self.config = config
@@ -327,13 +402,47 @@ public actor TorrentEngine: TorrentEngineProtocol {
         return vesper_engine_http_port(handle)
     }
 
+    public func isRunning() async -> Bool {
+        handleBox?.handle != nil
+    }
+
+    public func setP2PTrafficAllowed(_ allowed: Bool) async {
+        guard p2pTrafficAllowed != allowed else { return }
+        p2pTrafficAllowed = allowed
+        if !allowed {
+            stopRunningEngine()
+        }
+    }
+
+    public func observeRunningState(_ handler: @escaping @Sendable (Bool) -> Void) async {
+        runningObservers[UUID()] = handler
+        handler(handleBox?.handle != nil)
+    }
+
     public func stop() async {
+        stopRunningEngine()
+    }
+
+    private func stopRunningEngine() {
+        let wasRunning = handleBox?.handle != nil
         handleBox?.stop()
         handleBox = nil
+        if wasRunning {
+            notifyRunningObservers(false)
+        }
+    }
+
+    private func notifyRunningObservers(_ running: Bool) {
+        for observer in runningObservers.values {
+            observer(running)
+        }
     }
 
     @discardableResult
     private func startIfNeeded() throws -> OpaquePointer {
+        guard p2pTrafficAllowed else {
+            throw TorrentEngineError.p2pTrafficDisallowed
+        }
         if let handle = handleBox?.handle {
             return handle
         }
@@ -359,6 +468,7 @@ public actor TorrentEngine: TorrentEngineProtocol {
             throw TorrentEngineError.startFailed("The engine returned a null handle.")
         }
         handleBox = EngineHandleBox(handle: handle)
+        notifyRunningObservers(true)
         return handle
     }
 
@@ -478,6 +588,33 @@ public actor TorrentEngine: TorrentEngineProtocol {
         var errorPointer: UnsafeMutablePointer<CChar>?
         let success = vesper_engine_remove(handle, torrentID, deleteFiles, &errorPointer)
         try checkBoolResult(success, errorPointer: &errorPointer, operation: "remove")
+    }
+
+    public func endStreamingSession(torrentID: Int) async throws {
+        let handle = try startIfNeeded()
+        var errorPointer: UnsafeMutablePointer<CChar>?
+        let success = vesper_engine_pause(handle, torrentID, &errorPointer)
+        try checkBoolResult(success, errorPointer: &errorPointer, operation: "endStreamingSession")
+    }
+
+    public func cachedRanges(torrentID: Int, fileIndex: Int) async throws -> [ClosedRange<Double>] {
+        guard p2pTrafficAllowed else { return [] }
+        let handle = try startIfNeeded()
+        var errorPointer: UnsafeMutablePointer<CChar>?
+        let resultPointer = vesper_engine_cached_ranges(handle, torrentID, fileIndex, &errorPointer)
+        let json = try decodeString(resultPointer, errorPointer: &errorPointer, operation: "cachedRanges")
+        do {
+            let decoded = try JSONDecoder().decode([CachedRangeDTO].self, from: Data(json.utf8))
+            return decoded.compactMap { range in
+                guard range.start.isFinite, range.end.isFinite else { return nil }
+                let lower = min(max(0, min(range.start, range.end)), 1)
+                let upper = min(max(0, max(range.start, range.end)), 1)
+                guard upper > lower else { return nil }
+                return lower...upper
+            }
+        } catch {
+            throw TorrentEngineError.invalidResponse("cachedRanges: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Video file selection

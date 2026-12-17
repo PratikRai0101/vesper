@@ -288,4 +288,142 @@ final class TorrentEngineTests: XCTestCase {
         XCTAssertEqual(status.files.count, 2)
         await engine.stop()
     }
+    func testP2PTrafficGatingRefusesStartsStopsRunningEngineAndAllowsLazyRestart() async throws {
+        let directory = try TorrentTestSupport.makeTemporaryDirectory("TorrentEngineP2PGate")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = TorrentEngine(
+            config: TorrentEngineConfig(
+                downloadDir: directory.path,
+                bindPort: 0,
+                listenPort: 0,
+                disableDht: true,
+                disableTrackers: true,
+                ipv4Only: true,
+                peerLimit: 8,
+                concurrentInitLimit: 2
+            )
+        )
+
+        await engine.setP2PTrafficAllowed(false)
+        let initiallyRunning = await engine.isRunning()
+        XCTAssertFalse(initiallyRunning)
+
+        do {
+            _ = try await engine.start()
+            XCTFail("start must be refused while P2P traffic is disallowed")
+        } catch let error as TorrentEngineError {
+            XCTAssertEqual(error, .p2pTrafficDisallowed)
+            XCTAssertTrue(error.localizedDescription.localizedCaseInsensitiveContains("P2P"))
+        }
+
+        do {
+            _ = try await engine.httpPort()
+            XCTFail("httpPort must be refused while P2P traffic is disallowed")
+        } catch let error as TorrentEngineError {
+            XCTAssertEqual(error, .p2pTrafficDisallowed)
+        }
+
+        do {
+            _ = try await engine.list()
+            XCTFail("lazy calls must be refused while P2P traffic is disallowed")
+        } catch let error as TorrentEngineError {
+            XCTAssertEqual(error, .p2pTrafficDisallowed)
+        }
+
+        let emptyRanges = try await engine.cachedRanges(torrentID: 9999, fileIndex: 0)
+        XCTAssertTrue(emptyRanges.isEmpty)
+
+        await engine.setP2PTrafficAllowed(true)
+        let port = try await engine.httpPort()
+        XCTAssertGreaterThan(port, 0)
+        let runningAfterAllow = await engine.isRunning()
+        XCTAssertTrue(runningAfterAllow)
+
+        let pieces = String(repeating: "0", count: 20)
+        let torrentJSON = "d4:infod6:lengthi4e4:name8:test.mkv12:piece lengthi16384e6:pieces20:\(pieces)ee"
+        let status = try await engine.addTorrentBytes(
+            Data(torrentJSON.utf8),
+            outputDirectory: directory.path,
+            paused: true
+        )
+
+        await engine.setP2PTrafficAllowed(false)
+        let runningAfterBlock = await engine.isRunning()
+        XCTAssertFalse(runningAfterBlock, "withdrawing permission must stop the warm engine")
+        do {
+            _ = try await engine.status(torrentID: status.id)
+            XCTFail("status must fail after P2P is disallowed")
+        } catch let error as TorrentEngineError {
+            XCTAssertEqual(error, .p2pTrafficDisallowed)
+        }
+        let blockedRanges = try await engine.cachedRanges(torrentID: status.id, fileIndex: 0)
+        XCTAssertTrue(blockedRanges.isEmpty)
+
+        // Allowing again permits lazy start on the next call.
+        await engine.setP2PTrafficAllowed(true)
+        let restarted = try await engine.list()
+        XCTAssertTrue(restarted.isEmpty)
+        let runningAgain = await engine.isRunning()
+        XCTAssertTrue(runningAgain)
+        await engine.stop()
+        let stopped = await engine.isRunning()
+        XCTAssertFalse(stopped)
+    }
+
+    func testWithdrawingP2PWhileStartIsInFlightEndsStopped() async throws {
+        let directory = try TorrentTestSupport.makeTemporaryDirectory("TorrentEngineP2PRace")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = TorrentEngine(
+            config: TorrentEngineConfig(
+                downloadDir: directory.path,
+                bindPort: 0,
+                listenPort: 0,
+                disableDht: true,
+                disableTrackers: true,
+                ipv4Only: true
+            )
+        )
+        let startTask = Task { try await engine.start() }
+        await engine.setP2PTrafficAllowed(false)
+        _ = try? await startTask.value
+        let running = await engine.isRunning()
+        XCTAssertFalse(running, "a start that raced with the block must not leave the engine running")
+        await engine.stop()
+    }
+
+    func testRunningStateObserverReceivesStartAndStop() async throws {
+        final class ObserverBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Bool] = []
+            func append(_ value: Bool) {
+                lock.lock()
+                values.append(value)
+                lock.unlock()
+            }
+            func snapshot() -> [Bool] {
+                lock.lock()
+                defer { lock.unlock() }
+                return values
+            }
+        }
+        let directory = try TorrentTestSupport.makeTemporaryDirectory("TorrentEngineObserver")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = TorrentEngine(
+            config: TorrentEngineConfig(
+                downloadDir: directory.path,
+                bindPort: 0,
+                listenPort: 0,
+                disableDht: true,
+                disableTrackers: true,
+                ipv4Only: true
+            )
+        )
+        let box = ObserverBox()
+        await engine.observeRunningState { box.append($0) }
+        _ = try await engine.start()
+        await engine.setP2PTrafficAllowed(false)
+        let values = box.snapshot()
+        XCTAssertEqual(values, [false, true, false])
+    }
+
 }

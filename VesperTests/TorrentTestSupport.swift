@@ -27,6 +27,9 @@ actor FakeTorrentEngine: TorrentEngineProtocol {
     private(set) var streamURLCalls: [StreamURLCall] = []
     private(set) var startCount = 0
     private(set) var stopCount = 0
+    private(set) var p2pAllowedCalls: [Bool] = []
+    private(set) var running = false
+    private var runningObservers: [UUID: @Sendable (Bool) -> Void] = [:]
 
     var httpPortValue: UInt16 = 45_678
     var defaultFiles: [TorrentFile] = [
@@ -36,6 +39,11 @@ actor FakeTorrentEngine: TorrentEngineProtocol {
     var progressOnAdd: Int64 = 0
     var finishedOnAdd = false
     var failAddMagnet: Error?
+    /// When true, `endStreamingSession` pauses and keeps the torrent in the
+    /// session (concrete engine behaviour); when false it removes it (legacy
+    /// lightweight test-double behaviour used by older tests).
+    private(set) var suspendPausesTorrent = false
+    private(set) var resumePreservesInitializing = false
 
     private var nextID = 1
     private var statuses: [Int: TorrentStatus] = [:]
@@ -56,6 +64,47 @@ actor FakeTorrentEngine: TorrentEngineProtocol {
         failAddMagnet = error
     }
 
+    func setSuspendPausesTorrent(_ value: Bool) {
+        suspendPausesTorrent = value
+    }
+
+    func setResumePreservesInitializing(_ value: Bool) {
+        resumePreservesInitializing = value
+    }
+
+    @discardableResult
+    func simulateRestoredTorrent(
+        infoHash: String,
+        outputDirectory: String,
+        files: [TorrentFile]? = nil,
+        progressBytes: Int64 = 0,
+        finished: Bool = false
+    ) -> TorrentStatus {
+        let id = nextID
+        nextID += 1
+        let resolvedFiles = files ?? defaultFiles
+        let status = TorrentStatus(
+            id: id,
+            infoHash: infoHash.lowercased(),
+            name: "Restored Torrent",
+            state: "paused",
+            paused: true,
+            finished: finished,
+            progressBytes: progressBytes,
+            totalBytes: resolvedFiles.map(\.length).reduce(0, +),
+            uploadedBytes: 0,
+            downloadSpeedBps: 0,
+            uploadSpeedBps: 0,
+            livePeers: 0,
+            seenPeers: 0,
+            error: nil,
+            outputFolder: outputDirectory,
+            files: resolvedFiles
+        )
+        statuses[id] = status
+        return status
+    }
+
     func setStatus(_ status: TorrentStatus) {
         statuses[status.id] = status
     }
@@ -66,11 +115,36 @@ actor FakeTorrentEngine: TorrentEngineProtocol {
 
     func start() async throws -> UInt16 {
         startCount += 1
+        setRunning(true)
         return httpPortValue
     }
 
     func httpPort() async throws -> UInt16 {
         httpPortValue
+    }
+
+    func setP2PTrafficAllowed(_ allowed: Bool) async {
+        p2pAllowedCalls.append(allowed)
+        if !allowed {
+            await stop()
+        }
+    }
+
+    func isRunning() async -> Bool {
+        running
+    }
+
+    func observeRunningState(_ handler: @escaping @Sendable (Bool) -> Void) async {
+        runningObservers[UUID()] = handler
+        handler(running)
+    }
+
+    private func setRunning(_ value: Bool) {
+        guard running != value else { return }
+        running = value
+        for observer in runningObservers.values {
+            observer(value)
+        }
     }
 
     func addMagnet(
@@ -81,9 +155,26 @@ actor FakeTorrentEngine: TorrentEngineProtocol {
         if let failAddMagnet {
             throw failAddMagnet
         }
+        let infoHash = StreamCacheManager.infoHash(fromMagnet: magnetURI) ?? "hash\(nextID)"
+        if let existing = statuses.values.first(where: {
+            $0.infoHash.lowercased() == infoHash.lowercased()
+        }) {
+            let requested = outputDirectory.map {
+                URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL.path
+            }
+            let existingFolder = URL(
+                fileURLWithPath: existing.outputFolder,
+                isDirectory: true
+            ).standardizedFileURL.path
+            if let requested, !existing.outputFolder.isEmpty, requested != existingFolder {
+                removals.append(Removal(torrentID: existing.id, deleteFiles: false))
+                statuses.removeValue(forKey: existing.id)
+            } else {
+                return existing
+            }
+        }
         let id = nextID
         nextID += 1
-        let infoHash = StreamCacheManager.infoHash(fromMagnet: magnetURI) ?? "hash\(id)"
         let status = TorrentStatus(
             id: id,
             infoHash: infoHash,
@@ -159,6 +250,10 @@ actor FakeTorrentEngine: TorrentEngineProtocol {
             throw TorrentEngineError.operationFailed("torrent \(torrentID) not found")
         }
         resumedTorrentIDs.append(torrentID)
+        if resumePreservesInitializing && status.state == "initializing" {
+            statuses[torrentID] = status
+            return
+        }
         status.paused = false
         status.state = "live"
         statuses[torrentID] = status
@@ -172,9 +267,29 @@ actor FakeTorrentEngine: TorrentEngineProtocol {
         statuses.removeValue(forKey: torrentID)
     }
 
+    func endStreamingSession(torrentID: Int) async throws {
+        if suspendPausesTorrent {
+            guard var status = statuses[torrentID] else {
+                throw TorrentEngineError.operationFailed("torrent \(torrentID) not found")
+            }
+            if !status.paused {
+                pausedTorrentIDs.append(torrentID)
+                status.paused = true
+                status.state = "paused"
+                status.livePeers = 0
+                status.downloadSpeedBps = 0
+                status.uploadSpeedBps = 0
+                statuses[torrentID] = status
+            }
+        } else {
+            try await remove(torrentID: torrentID, deleteFiles: false)
+        }
+    }
+
     func stop() async {
         stopCount += 1
         statuses.removeAll()
+        setRunning(false)
     }
 }
 
