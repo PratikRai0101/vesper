@@ -1,5 +1,46 @@
 import Foundation
 
+/// Shared magnet-link helper: bare magnets get a short list of well-known
+/// public trackers, while magnets that already carry any `tr=` parameter are
+/// left untouched so private trackers are never leaked to public ones.
+public enum TorrentMagnet {
+    public static let defaultPublicTrackers: [String] = [
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.openbittorrent.com:6969/announce"
+    ]
+
+    public static func addingDefaultTrackersIfNeeded(to magnet: String) -> String {
+        let trimmed = magnet.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !hasTrackerParameter(trimmed) else {
+            return trimmed
+        }
+        let strictAllowed = CharacterSet.alphanumerics
+            .union(CharacterSet(charactersIn: "-._~"))
+        let separator = trimmed.contains("?") ? "&" : "?"
+        var result = trimmed
+        for tracker in defaultPublicTrackers {
+            let encoded = tracker.addingPercentEncoding(withAllowedCharacters: strictAllowed) ?? tracker
+            result += "\(separator)tr=\(encoded)"
+        }
+        return result
+    }
+
+    private static func hasTrackerParameter(_ magnet: String) -> Bool {
+        guard let queryStart = magnet.firstIndex(of: "?") else { return false }
+        let query = magnet[magnet.index(after: queryStart)...]
+        for component in query.split(separator: "&", omittingEmptySubsequences: true) {
+            let pair = component.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if let key = pair.first, key.lowercased() == "tr" {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 /// Stremio Addon HTTP protocol client: manifest, catalog, meta, stream, and
 /// subtitles resources with per-Addon timeout fan-out.
 public struct StremioAddonClient: Sendable {
@@ -557,7 +598,7 @@ public struct StremioAddonClient: Sendable {
             let encoded = tracker.addingPercentEncoding(withAllowedCharacters: strictAllowed) ?? tracker
             magnet += "&tr=\(encoded)"
         }
-        return magnet
+        return TorrentMagnet.addingDefaultTrackersIfNeeded(to: magnet)
     }
 
     // MARK: - Timeout helper
