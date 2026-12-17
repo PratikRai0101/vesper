@@ -61,6 +61,86 @@ final class DownloadManagerTests: XCTestCase {
         return (profileManager, manager)
     }
 
+    private func makePlayableDownload() async throws -> (
+        FakeTorrentEngine, StreamCacheManager, DownloadManager, DownloadItem, String
+    ) {
+        let engine = FakeTorrentEngine()
+        await engine.configure(files: [TorrentFile(index: 0, name: "Movie.mkv", length: 100)])
+        await engine.setSuspendPausesTorrent(true)
+        let profileManager = try await TorrentTestSupport.makeProfileManager(
+            baseDirectory: try makeDirectory("store")
+        )
+        let cache = StreamCacheManager(
+            engine: engine,
+            profileManager: profileManager,
+            cacheDirectory: try makeDirectory("cache")
+        )
+        let manager = DownloadManager(
+            profileManager: profileManager,
+            torrentEngine: engine,
+            streamCacheManager: cache,
+            backgroundKeepAlive: BackgroundDownloadKeepAlive(
+                driver: SpySilentAudioDriver(),
+                isEnabled: true
+            ),
+            downloadsDirectory: try makeDirectory("downloads"),
+            pollInterval: 60
+        )
+        let hash = String(repeating: "d", count: 40)
+        let item = try await manager.enqueueTorrentDownload(
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            infoHash: hash,
+            titleID: "tmdb:550",
+            episodeID: nil,
+            displayName: "Movie"
+        )
+        return (engine, cache, manager, item, hash)
+    }
+
+    func testPlayingAnActiveDownloadKeepsItDownloadingUntilPlaybackEnds() async throws {
+        let (engine, cache, manager, item, hash) = try await makePlayableDownload()
+        let prepared = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "stream", infoHash: hash),
+            titleID: "tmdb:550"
+        )
+        let added = await engine.addedTorrents
+        var removals = await engine.removals
+        XCTAssertEqual(added.count, 1, "Playback must reuse the Download's torrent")
+        XCTAssertTrue(removals.isEmpty)
+        XCTAssertEqual(prepared.torrentID, added.first?.torrentID)
+
+        let current = await engine.currentStatus(id: prepared.torrentID)
+        var finished = try XCTUnwrap(current)
+        finished.finished = true
+        finished.progressBytes = 100
+        await engine.setStatus(finished)
+        await manager.refresh()
+        removals = await engine.removals
+        XCTAssertTrue(removals.isEmpty, "Finishing must not cut off the player")
+        XCTAssertEqual(manager.downloads.first { $0.id == item.id }?.state, .downloading)
+
+        await cache.stopStreamingSession(torrentID: prepared.torrentID, infoHash: hash)
+        let paused = await engine.pausedTorrentIDs
+        XCTAssertTrue(paused.isEmpty, "Closing the player must not pause the Download")
+        await manager.refresh()
+        XCTAssertEqual(manager.downloads.first { $0.id == item.id }?.state, .completed)
+    }
+
+    func testPlayingAPausedDownloadPausesItAgainAfterwards() async throws {
+        let (engine, cache, manager, item, hash) = try await makePlayableDownload()
+        try await manager.pause(id: item.id)
+        let prepared = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "stream", infoHash: hash),
+            titleID: "tmdb:550"
+        )
+        var status = await engine.currentStatus(id: prepared.torrentID)
+        XCTAssertEqual(status?.paused, false)
+        await cache.stopStreamingSession(torrentID: prepared.torrentID, infoHash: hash)
+        status = await engine.currentStatus(id: prepared.torrentID)
+        XCTAssertEqual(status?.paused, true)
+        XCTAssertEqual(manager.downloads.first { $0.id == item.id }?.state, .paused)
+    }
+
     func testByteReusePromotionMovesCacheBytesAndRemovesCacheEntry() async throws {
         let cacheDirectory = try makeDirectory("cache")
         let downloadsDirectory = try makeDirectory("downloads")
@@ -121,7 +201,11 @@ final class DownloadManagerTests: XCTestCase {
         let addedTorrents = await engine.addedTorrents
         XCTAssertEqual(addedTorrents.count, 2)
         XCTAssertEqual(addedTorrents.last?.outputDirectory, outputDirectory.path)
-        XCTAssertEqual(addedTorrents.last?.magnetURI, "magnet:?xt=urn:btih:\(hash)")
+        let promotedMagnet = try XCTUnwrap(addedTorrents.last?.magnetURI)
+        XCTAssertTrue(
+            promotedMagnet.hasPrefix("magnet:?xt=urn:btih:\(hash)&tr="),
+            "Bare magnets should receive default public trackers: \(promotedMagnet)"
+        )
         XCTAssertEqual(item.state, .downloading)
         XCTAssertEqual(item.infoHash, hash)
         XCTAssertEqual(item.outputPath, promotedFile.path)
@@ -354,4 +438,460 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: finalItem.outputPath))
         XCTAssertTrue(profileManager.downloads.isEmpty)
     }
+
+    func testPausedCachedStreamPromotionStopsPausedTorrentAndMovesBytes() async throws {
+        let cacheDirectory = try makeDirectory("cache-paused")
+        let downloadsDirectory = try makeDirectory("downloads-paused")
+        let engine = FakeTorrentEngine()
+        await engine.setSuspendPausesTorrent(true)
+        let file = TorrentFile(index: 0, name: "Movie.mkv", length: 50_000_000)
+        await engine.configure(files: [file])
+        let storeDirectory = try makeDirectory("store-paused")
+        let profileManager = try await TorrentTestSupport.makeProfileManager(
+            baseDirectory: storeDirectory
+        )
+        let cache = StreamCacheManager(
+            engine: engine,
+            profileManager: profileManager,
+            cacheDirectory: cacheDirectory
+        )
+        let hash = String(repeating: "d", count: 40)
+        let prepared = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "stream-paused", infoHash: hash),
+            titleID: "tmdb:551",
+            episodeID: nil,
+            infoHashOverride: nil
+        )
+        let cachedFile = URL(fileURLWithPath: prepared.cacheDirectoryPath, isDirectory: true)
+            .appendingPathComponent("Movie.mkv")
+        try Data("cached-paused-bytes".utf8).write(to: cachedFile)
+
+        // Closing playback leaves the torrent paused in the session.
+        await cache.stopStreamingSession(torrentID: prepared.torrentID, infoHash: hash)
+        let pausedList = try await engine.list()
+        XCTAssertEqual(pausedList.count, 1)
+        XCTAssertTrue(pausedList[0].paused)
+        let removalsBeforePromotion = await engine.removals
+        XCTAssertTrue(removalsBeforePromotion.isEmpty)
+
+        let keepAlive = BackgroundDownloadKeepAlive(driver: SpySilentAudioDriver(), isEnabled: true)
+        let manager = DownloadManager(
+            profileManager: profileManager,
+            torrentEngine: engine,
+            streamCacheManager: cache,
+            backgroundKeepAlive: keepAlive,
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: 1.0
+        )
+        let item = try await manager.enqueueTorrentDownload(
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            infoHash: hash,
+            titleID: "tmdb:551",
+            displayName: "Movie"
+        )
+        XCTAssertTrue(profileManager.streamCache.isEmpty)
+        let outputDirectory = URL(fileURLWithPath: item.outputPath).deletingLastPathComponent()
+        let promotedFile = outputDirectory.appendingPathComponent("Movie.mkv")
+        XCTAssertEqual(try Data(contentsOf: promotedFile), Data("cached-paused-bytes".utf8))
+        let removals = await engine.removals
+        XCTAssertTrue(
+            removals.contains { $0.torrentID == prepared.torrentID && $0.deleteFiles == false },
+            "Promotion must remove the paused cached torrent"
+        )
+        let added = await engine.addedTorrents
+        XCTAssertEqual(added.count, 2)
+        XCTAssertEqual(item.state, .downloading)
+        try await manager.delete(id: item.id)
+        XCTAssertTrue(profileManager.downloads.isEmpty)
+    }
+
+    func testRestoredPausedDownloadResumesThenPausesAndDeletes() async throws {
+        let downloadsDirectory = try makeDirectory("downloads-restored")
+        let storeDirectory = try makeDirectory("store-restored")
+        let profileManager = try await TorrentTestSupport.makeProfileManager(
+            baseDirectory: storeDirectory
+        )
+        let firstEngine = FakeTorrentEngine()
+        let file = TorrentFile(index: 0, name: "Movie.mkv", length: 2_000)
+        await firstEngine.configure(files: [file])
+        let keepAlive = BackgroundDownloadKeepAlive(driver: SpySilentAudioDriver(), isEnabled: true)
+        let firstManager = DownloadManager(
+            profileManager: profileManager,
+            torrentEngine: firstEngine,
+            backgroundKeepAlive: keepAlive,
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: 1.0
+        )
+        let hash = String(repeating: "e", count: 40)
+        let item = try await firstManager.enqueueTorrentDownload(
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            infoHash: hash,
+            titleID: "tmdb:552",
+            displayName: "Movie"
+        )
+        try await firstManager.pause(id: item.id)
+        let itemDirectory = URL(fileURLWithPath: item.outputPath).deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: itemDirectory, withIntermediateDirectories: true)
+        try Data("partial".utf8).write(to: itemDirectory.appendingPathComponent("Movie.mkv"))
+
+        // New app run: no in-memory mapping, but the engine restored the
+        // torrent paused from disk.
+        let secondEngine = FakeTorrentEngine()
+        await secondEngine.configure(files: [file])
+        let restoredOnSecond = await secondEngine.simulateRestoredTorrent(
+            infoHash: hash,
+            outputDirectory: itemDirectory.path,
+            files: [file]
+        )
+        let secondManager = DownloadManager(
+            profileManager: profileManager,
+            torrentEngine: secondEngine,
+            backgroundKeepAlive: keepAlive,
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: 1.0
+        )
+
+        try await secondManager.resume(id: item.id)
+        let resumed = try XCTUnwrap(secondManager.downloads.first(where: { $0.id == item.id }))
+        XCTAssertEqual(resumed.state, .downloading)
+        let resumedIDs = await secondEngine.resumedTorrentIDs
+        XCTAssertEqual(resumedIDs, [restoredOnSecond.id])
+        let addedTorrents = await secondEngine.addedTorrents
+        XCTAssertTrue(addedTorrents.isEmpty, "Restored torrent should be reused, not re-added")
+
+        try await secondManager.pause(id: item.id)
+        XCTAssertEqual(secondManager.downloads.first(where: { $0.id == item.id })?.state, .paused)
+        let pausedIDs = await secondEngine.pausedTorrentIDs
+        XCTAssertEqual(pausedIDs, [restoredOnSecond.id])
+
+        try await secondManager.delete(id: item.id)
+        let removals = await secondEngine.removals
+        XCTAssertTrue(removals.contains { $0.torrentID == restoredOnSecond.id && $0.deleteFiles == true })
+        XCTAssertTrue(secondManager.downloads.isEmpty)
+        XCTAssertTrue(profileManager.downloads.isEmpty)
+    }
+
+    func testDeleteRestoredPausedDownloadWithoutMapping() async throws {
+        let downloadsDirectory = try makeDirectory("downloads-restored-delete")
+        let storeDirectory = try makeDirectory("store-restored-delete")
+        let profileManager = try await TorrentTestSupport.makeProfileManager(
+            baseDirectory: storeDirectory
+        )
+        let hash = String(repeating: "f", count: 40)
+        let item = DownloadItem(
+            titleID: "tmdb:553",
+            displayName: "Movie",
+            infoHash: hash,
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            fileIndex: 0,
+            outputPath: downloadsDirectory.appendingPathComponent("movie/Movie.mkv").path,
+            totalBytes: 2_000,
+            state: .paused
+        )
+        try await profileManager.upsertDownload(item)
+        let engine = FakeTorrentEngine()
+        let file = TorrentFile(index: 0, name: "Movie.mkv", length: 2_000)
+        await engine.configure(files: [file])
+        let restored = await engine.simulateRestoredTorrent(
+            infoHash: hash,
+            outputDirectory: downloadsDirectory.appendingPathComponent("movie").path,
+            files: [file]
+        )
+        let manager = DownloadManager(
+            profileManager: profileManager,
+            torrentEngine: engine,
+            backgroundKeepAlive: BackgroundDownloadKeepAlive(
+                driver: SpySilentAudioDriver(),
+                isEnabled: true
+            ),
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: 1.0
+        )
+        try await manager.delete(id: item.id)
+        let removals = await engine.removals
+        XCTAssertTrue(removals.contains { $0.torrentID == restored.id && $0.deleteFiles == true })
+        XCTAssertTrue(profileManager.downloads.isEmpty)
+    }
+
+    func testTrackerDefaultsAppliedToBareMagnetsAndExistingTrackersPreserved() async throws {
+        let downloadsDirectory = try makeDirectory("downloads-trackers")
+        let engine = FakeTorrentEngine()
+        await engine.configure(files: [TorrentFile(index: 0, name: "Movie.mkv", length: 1_000)])
+        let (_, manager) = try await makeDownloadManager(
+            engine: engine,
+            keepAlive: BackgroundDownloadKeepAlive(driver: SpySilentAudioDriver(), isEnabled: true),
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: 1.0
+        )
+        let hashA = String(repeating: "1", count: 40)
+        _ = try await manager.enqueueTorrentDownload(
+            magnetURI: "magnet:?xt=urn:btih:\(hashA)",
+            infoHash: hashA,
+            titleID: "tmdb:600",
+            displayName: "Bare"
+        )
+        let addedA = await engine.addedTorrents
+        let magnetA = try XCTUnwrap(addedA.last?.magnetURI)
+        XCTAssertTrue(magnetA.hasPrefix("magnet:?xt=urn:btih:\(hashA)&tr="), magnetA)
+        let encodedFirst = TorrentMagnet.defaultPublicTrackers[0]
+            .addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~")))
+        XCTAssertTrue(magnetA.contains("tr=\(encodedFirst!)"), magnetA)
+
+        let hashB = String(repeating: "2", count: 40)
+        let privateMagnet = "magnet:?xt=urn:btih:\(hashB)&tr=https%3A%2F%2Fprivate.example%2Fannounce"
+        _ = try await manager.enqueueTorrentDownload(
+            magnetURI: privateMagnet,
+            infoHash: hashB,
+            titleID: "tmdb:601",
+            displayName: "Private"
+        )
+        let addedB = await engine.addedTorrents
+        XCTAssertEqual(addedB.last?.magnetURI, privateMagnet)
+    }
+    func testEnqueueReconcilesSameInfoHashTorrentInDifferentFolder() async throws {
+        let cacheDirectory = try makeDirectory("cache-reconcile-enqueue")
+        let downloadsDirectory = try makeDirectory("downloads-reconcile-enqueue")
+        let engine = FakeTorrentEngine()
+        let file = TorrentFile(index: 0, name: "Movie.mkv", length: 2_000)
+        await engine.configure(files: [file])
+        let keepAlive = BackgroundDownloadKeepAlive(
+            driver: SpySilentAudioDriver(),
+            isEnabled: true
+        )
+        let (_, manager) = try await makeDownloadManager(
+            engine: engine,
+            keepAlive: keepAlive,
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: 1.0
+        )
+        let hash = String(repeating: "7", count: 40)
+        let oldFile = cacheDirectory.appendingPathComponent("Movie.mkv")
+        try Data("cache-copy".utf8).write(to: oldFile)
+        let existing = try await engine.addMagnet(
+            "magnet:?xt=urn:btih:\(hash)",
+            outputDirectory: cacheDirectory.path,
+            paused: true
+        )
+
+        let item = try await manager.enqueueTorrentDownload(
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            infoHash: hash,
+            titleID: "tmdb:700",
+            displayName: "Movie"
+        )
+        let outputDirectory = URL(fileURLWithPath: item.outputPath).deletingLastPathComponent()
+        let managed = try await engine.list()
+        XCTAssertEqual(managed.count, 1)
+        XCTAssertEqual(managed[0].outputFolder, outputDirectory.path)
+        let added = await engine.addedTorrents
+        XCTAssertEqual(added.last?.outputDirectory, outputDirectory.path)
+        let removals = await engine.removals
+        XCTAssertTrue(
+            removals.contains { $0.torrentID == existing.id && $0.deleteFiles == false }
+        )
+        XCTAssertEqual(try Data(contentsOf: oldFile), Data("cache-copy".utf8))
+        try await manager.delete(id: item.id)
+    }
+
+    func testResumeRestoredPausedDownloadReconcilesWrongFolder() async throws {
+        let cacheDirectory = try makeDirectory("cache-reconcile-resume")
+        let downloadsDirectory = try makeDirectory("downloads-reconcile-resume")
+        let storeDirectory = try makeDirectory("store-reconcile-resume")
+        let profileManager = try await TorrentTestSupport.makeProfileManager(
+            baseDirectory: storeDirectory
+        )
+        let hash = String(repeating: "8", count: 40)
+        let itemID = "tmdb:701:Movie"
+        let expectedDirectory = downloadsDirectory.appendingPathComponent("tmdb_701_Movie")
+        let item = DownloadItem(
+            id: itemID,
+            titleID: "tmdb:701",
+            displayName: "Movie",
+            infoHash: hash,
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            fileIndex: 0,
+            outputPath: expectedDirectory.appendingPathComponent("Movie.mkv").path,
+            totalBytes: 2_000,
+            state: .paused
+        )
+        try await profileManager.upsertDownload(item)
+
+        let engine = FakeTorrentEngine()
+        let file = TorrentFile(index: 0, name: "Movie.mkv", length: 2_000)
+        await engine.configure(files: [file])
+        let oldFile = cacheDirectory.appendingPathComponent("Movie.mkv")
+        try Data("wrong-folder".utf8).write(to: oldFile)
+        let existing = try await engine.addMagnet(
+            "magnet:?xt=urn:btih:\(hash)",
+            outputDirectory: cacheDirectory.path,
+            paused: true
+        )
+        let manager = DownloadManager(
+            profileManager: profileManager,
+            torrentEngine: engine,
+            backgroundKeepAlive: BackgroundDownloadKeepAlive(
+                driver: SpySilentAudioDriver(),
+                isEnabled: true
+            ),
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: 1.0
+        )
+
+        try await manager.resume(id: itemID)
+        let resumed = try XCTUnwrap(manager.downloads.first(where: { $0.id == itemID }))
+        XCTAssertEqual(resumed.state, .downloading)
+        let managed = try await engine.list()
+        XCTAssertEqual(managed.count, 1)
+        XCTAssertEqual(managed[0].outputFolder, expectedDirectory.path)
+        let removals = await engine.removals
+        XCTAssertTrue(
+            removals.contains { $0.torrentID == existing.id && $0.deleteFiles == false }
+        )
+        XCTAssertEqual(try Data(contentsOf: oldFile), Data("wrong-folder".utf8))
+        try await manager.delete(id: itemID)
+    }
+
+    func testPauseAndDeleteDoNotTouchSameHashTorrentInDifferentFolder() async throws {
+        let cacheDirectory = try makeDirectory("cache-wrong-pause")
+        let downloadsDirectory = try makeDirectory("downloads-wrong-pause")
+        let storeDirectory = try makeDirectory("store-wrong-pause")
+        let profileManager = try await TorrentTestSupport.makeProfileManager(
+            baseDirectory: storeDirectory
+        )
+        let hash = String(repeating: "9", count: 40)
+        let item = DownloadItem(
+            titleID: "tmdb:702",
+            displayName: "Movie",
+            infoHash: hash,
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            fileIndex: 0,
+            outputPath: downloadsDirectory.appendingPathComponent("tmdb_702_Movie/Movie.mkv").path,
+            totalBytes: 2_000,
+            state: .downloading
+        )
+        try await profileManager.upsertDownload(item)
+        let engine = FakeTorrentEngine()
+        await engine.configure(files: [TorrentFile(index: 0, name: "Movie.mkv", length: 2_000)])
+        let existing = try await engine.addMagnet(
+            "magnet:?xt=urn:btih:\(hash)",
+            outputDirectory: cacheDirectory.path,
+            paused: false
+        )
+        let manager = DownloadManager(
+            profileManager: profileManager,
+            torrentEngine: engine,
+            backgroundKeepAlive: BackgroundDownloadKeepAlive(
+                driver: SpySilentAudioDriver(),
+                isEnabled: true
+            ),
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: 1.0
+        )
+
+        try await manager.pause(id: item.id)
+        XCTAssertEqual(manager.downloads.first(where: { $0.id == item.id })?.state, .paused)
+        let pausedIDs = await engine.pausedTorrentIDs
+        XCTAssertFalse(pausedIDs.contains(existing.id))
+        let stillLive = try await engine.status(torrentID: existing.id)
+        XCTAssertFalse(stillLive.paused)
+
+        try await manager.delete(id: item.id)
+        let removals = await engine.removals
+        XCTAssertFalse(removals.contains { $0.torrentID == existing.id })
+        let remaining = try await engine.list()
+        XCTAssertTrue(remaining.contains { $0.id == existing.id })
+    }
+
+    func testResumeInitializingTorrentStaysDownloading() async throws {
+        let downloadsDirectory = try makeDirectory("downloads-init-resume")
+        let storeDirectory = try makeDirectory("store-init-resume")
+        let profileManager = try await TorrentTestSupport.makeProfileManager(
+            baseDirectory: storeDirectory
+        )
+        let hash = String(repeating: "a", count: 40)
+        let itemID = "tmdb:703:Movie"
+        let expectedDirectory = downloadsDirectory.appendingPathComponent("tmdb_703_Movie")
+        let item = DownloadItem(
+            id: itemID,
+            titleID: "tmdb:703",
+            displayName: "Movie",
+            infoHash: hash,
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            fileIndex: 0,
+            outputPath: expectedDirectory.appendingPathComponent("Movie.mkv").path,
+            totalBytes: 2_000,
+            state: .paused
+        )
+        try await profileManager.upsertDownload(item)
+        let engine = FakeTorrentEngine()
+        let file = TorrentFile(index: 0, name: "Movie.mkv", length: 2_000)
+        await engine.configure(files: [file])
+        let restored = await engine.simulateRestoredTorrent(
+            infoHash: hash,
+            outputDirectory: expectedDirectory.path,
+            files: [file]
+        )
+        var initializing = restored
+        initializing.state = "initializing"
+        initializing.paused = true
+        await engine.setStatus(initializing)
+        await engine.setResumePreservesInitializing(true)
+        let manager = DownloadManager(
+            profileManager: profileManager,
+            torrentEngine: engine,
+            backgroundKeepAlive: BackgroundDownloadKeepAlive(
+                driver: SpySilentAudioDriver(),
+                isEnabled: true
+            ),
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: 1.0
+        )
+
+        try await manager.resume(id: itemID)
+        let resumed = try XCTUnwrap(manager.downloads.first(where: { $0.id == itemID }))
+        XCTAssertEqual(resumed.state, .downloading)
+        XCTAssertNotNil(manager.liveTransferStats[itemID])
+        try await manager.pause(id: itemID)
+    }
+
+    func testRestoredCompletedDownloadResolvesFileUnderCurrentDownloadsDirectory() async throws {
+        let downloadsDirectory = try makeDirectory("downloads-current-container")
+        let storeDirectory = try makeDirectory("store-current-container")
+        let profileManager = try await TorrentTestSupport.makeProfileManager(
+            baseDirectory: storeDirectory
+        )
+        let itemID = "tmdb:704:Movie"
+        let currentDirectory = downloadsDirectory.appendingPathComponent("tmdb_704_Movie")
+        try FileManager.default.createDirectory(at: currentDirectory, withIntermediateDirectories: true)
+        let currentFile = currentDirectory.appendingPathComponent("Movie.mkv")
+        try Data("video".utf8).write(to: currentFile)
+        let item = DownloadItem(
+            id: itemID,
+            titleID: "tmdb:704",
+            displayName: "Movie",
+            outputPath: "/var/mobile/Containers/Data/Application/OLD-UUID/Library/Application Support/Vesper/Downloads/tmdb_704_Movie/Movie.mkv",
+            totalBytes: 5,
+            state: .completed,
+            completedAt: Date()
+        )
+        try await profileManager.upsertDownload(item)
+        let engine = FakeTorrentEngine()
+        let manager = DownloadManager(
+            profileManager: profileManager,
+            torrentEngine: engine,
+            backgroundKeepAlive: BackgroundDownloadKeepAlive(
+                driver: SpySilentAudioDriver(),
+                isEnabled: true
+            ),
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: 1.0
+        )
+        XCTAssertEqual(
+            manager.localPlaybackURL(titleID: "tmdb:704", episodeID: nil)?.standardizedFileURL,
+            currentFile.standardizedFileURL
+        )
+        try await manager.delete(id: itemID)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: currentFile.path))
+    }
+
 }
