@@ -1416,7 +1416,7 @@ public final class PlayerController {
             isCompleted: completed,
             updatedAt: Date()
         )
-        try? await profileManager.upsertWatchProgress(progress)
+        try? await profileManager.upsertWatchProgress(progress, title: title)
         lastCheckpointTime = position
         return progress
     }

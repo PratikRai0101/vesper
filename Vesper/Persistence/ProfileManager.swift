@@ -199,7 +199,9 @@ public final class ProfileManager {
 
     // MARK: - Per-Profile Watch Progress
 
-    public func upsertWatchProgress(_ progress: WatchProgress) async throws {
+    /// Saves Watch Progress. Pass the Title when it is known so it can still
+    /// be shown and used for recommendations while TMDB is unreachable.
+    public func upsertWatchProgress(_ progress: WatchProgress, title: Title? = nil) async throws {
         try await ensureBootstrapped()
         guard profiles.contains(where: { $0.id == progress.profileID }) else {
             throw ProfileManagerError.profileNotFound
@@ -210,6 +212,7 @@ public final class ProfileManager {
             } else {
                 state.watchProgress.append(progress)
             }
+            if let title { state.rememberWatched(title) }
         }
     }
 
@@ -314,6 +317,100 @@ public final class ProfileManager {
 
     public func library(for profileID: UUID) -> [LibraryItem] {
         profileStates[profileID]?.library ?? []
+    }
+
+    // MARK: - Per-Profile Recommendations
+
+    /// Recommendation feedback and onboarding state for the active Profile.
+    public var recommendationState: ProfileRecommendationState {
+        activeProfileState.recommendations
+    }
+
+    public func recommendationState(for profileID: UUID) -> ProfileRecommendationState {
+        profileStates[profileID]?.recommendations ?? ProfileRecommendationState()
+    }
+
+    public func recommendationFeedback(for profileID: UUID) -> [RecommendationFeedback] {
+        profileStates[profileID]?.recommendations.feedback ?? []
+    }
+
+    /// Records explicit feedback ("Love it", "Not for me", "Not Interested",
+    /// or "Mark Watched") for the active Profile. Any previous feedback for
+    /// the same kind-aware Title identity is replaced.
+    @discardableResult
+    public func setRecommendationFeedback(
+        _ kind: RecommendationFeedbackKind,
+        for title: Title,
+        now: Date = Date()
+    ) async throws -> RecommendationFeedback {
+        try await ensureBootstrapped()
+        guard let profileID = activeProfileID else {
+            throw ProfileManagerError.noActiveProfile
+        }
+        let feedback = RecommendationFeedback(kind: kind, title: title, updatedAt: now)
+        try await mutateProfileState(profileID: profileID) { state in
+            state.recommendations.feedback.removeAll { $0.titleKey == feedback.titleKey }
+            state.recommendations.feedback.append(feedback)
+            if state.recommendations.onboarding.seededAt == nil {
+                state.recommendations.onboarding.seededAt = now
+            }
+        }
+        return feedback
+    }
+
+    /// Removes explicit feedback for a Title identity from the active Profile.
+    public func clearRecommendationFeedback(for identity: TitleIdentity) async throws {
+        try await ensureBootstrapped()
+        guard let profileID = activeProfileID else {
+            throw ProfileManagerError.noActiveProfile
+        }
+        try await mutateProfileState(profileID: profileID) { state in
+            state.recommendations.feedback.removeAll { $0.titleKey == identity.key }
+        }
+    }
+
+    /// Toggles the "Personalized recommendations" switch for the active Profile.
+    public func setRecommendationsEnabled(_ isEnabled: Bool) async throws {
+        try await ensureBootstrapped()
+        guard let profileID = activeProfileID else {
+            throw ProfileManagerError.noActiveProfile
+        }
+        try await mutateProfileState(profileID: profileID) { state in
+            state.recommendations.onboarding.isEnabled = isEnabled
+        }
+    }
+
+    /// Dismisses the cold-start "Pick a few you like" card for the active Profile.
+    public func dismissRecommendationPicker() async throws {
+        try await ensureBootstrapped()
+        guard let profileID = activeProfileID else {
+            throw ProfileManagerError.noActiveProfile
+        }
+        try await mutateProfileState(profileID: profileID) { state in
+            state.recommendations.onboarding.isPickerDismissed = true
+        }
+    }
+
+    /// Clears all learned taste for the active Profile (feedback and
+    /// onboarding progress) and removes its derived recommendation caches.
+    /// The "Personalized recommendations" switch keeps its current value.
+    public func resetRecommendations() async throws {
+        try await ensureBootstrapped()
+        guard let profileID = activeProfileID else {
+            throw ProfileManagerError.noActiveProfile
+        }
+        try await mutateProfileState(profileID: profileID) { state in
+            let enabled = state.recommendations.onboarding.isEnabled
+            state.recommendations = ProfileRecommendationState(
+                feedback: [],
+                onboarding: RecommendationOnboardingState(
+                    isEnabled: enabled,
+                    isPickerDismissed: false,
+                    seededAt: nil
+                )
+            )
+        }
+        try? await store.deleteRecommendationCache(profileID: profileID)
     }
 
     // MARK: - Shared device-wide state

@@ -11,15 +11,82 @@ public enum LocalStoreError: Error, LocalizedError, Equatable {
     }
 }
 
-/// Per-Profile Watch Progress and Library. Stored in its own JSON file so
-/// Profiles remain physically isolated on disk.
+/// Per-Profile Watch Progress, Library, and recommendation state. Stored in
+/// its own JSON file so Profiles remain physically isolated on disk.
 public struct ProfileState: Codable, Sendable, Equatable {
     public var watchProgress: [WatchProgress]
     public var library: [LibraryItem]
+    public var recommendations: ProfileRecommendationState
+    /// Names, artwork, and IDs of played Titles. Watch Progress stores only an
+    /// ID, and a Title found while TMDB was unreachable has a synthetic one
+    /// that cannot be looked up again.
+    public var watchedTitles: [Title]
 
-    public init(watchProgress: [WatchProgress] = [], library: [LibraryItem] = []) {
+    static let watchedTitleLimit = 300
+
+    /// Remembers a played Title, replacing an entry only with a better one.
+    mutating func rememberWatched(_ title: Title) {
+        var slim = title
+        slim.overview = ""
+        let identity = TitleIdentity(title: title)
+        if let index = watchedTitles.firstIndex(where: { TitleIdentity(title: $0).key == identity.key }) {
+            let known = watchedTitles[index]
+            let isBetter = (known.imdbID == nil && slim.imdbID != nil)
+                || (known.genres.isEmpty && !slim.genres.isEmpty)
+                || (known.posterPath == nil && slim.posterPath != nil)
+            if isBetter {
+                if slim.imdbID == nil { slim.externalIDs.imdbID = known.imdbID }
+                watchedTitles[index] = slim
+            }
+            return
+        }
+        watchedTitles.append(slim)
+        if watchedTitles.count > Self.watchedTitleLimit {
+            watchedTitles.removeFirst(watchedTitles.count - Self.watchedTitleLimit)
+        }
+    }
+
+    public init(
+        watchProgress: [WatchProgress] = [],
+        library: [LibraryItem] = [],
+        recommendations: ProfileRecommendationState = ProfileRecommendationState(),
+        watchedTitles: [Title] = []
+    ) {
         self.watchProgress = watchProgress
         self.library = library
+        self.recommendations = recommendations
+        self.watchedTitles = watchedTitles
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case watchProgress
+        case library
+        case recommendations
+        case watchedTitles
+    }
+
+    /// Backward-compatible decoding: `state.json` files and backups written
+    /// before recommendations existed only contain `watchProgress` and
+    /// `library`, and must keep decoding without losing any data.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.watchProgress = try container.decodeIfPresent([WatchProgress].self, forKey: .watchProgress) ?? []
+        self.library = try container.decodeIfPresent([LibraryItem].self, forKey: .library) ?? []
+        // Never let unreadable recommendation data cost the viewer their
+        // Library or Watch Progress.
+        self.recommendations = (try? container.decodeIfPresent(
+            ProfileRecommendationState.self,
+            forKey: .recommendations
+        )) ?? ProfileRecommendationState()
+        self.watchedTitles = (try? container.decodeIfPresent([Title].self, forKey: .watchedTitles)) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(watchProgress, forKey: .watchProgress)
+        try container.encode(library, forKey: .library)
+        try container.encode(recommendations, forKey: .recommendations)
+        try container.encode(watchedTitles, forKey: .watchedTitles)
     }
 }
 
@@ -127,6 +194,13 @@ public actor LocalStore {
         profileDirectory(for: id).appendingPathComponent("state.json", isDirectory: false)
     }
 
+    /// Derived recommendation caches (extracted taste features, cached Home
+    /// shelves, series airing info) live inside the Profile's own directory so
+    /// they are isolated between Profiles and removed with the Profile.
+    private func recommendationsDirectory(for id: UUID) -> URL {
+        profileDirectory(for: id).appendingPathComponent("recommendations", isDirectory: true)
+    }
+
     // MARK: - JSON coding
 
     static func makeEncoder() -> JSONEncoder {
@@ -227,6 +301,43 @@ public actor LocalStore {
         }
     }
 
+    // MARK: - Per-Profile derived recommendation caches
+
+    /// Loads a derived recommendation cache file (for example
+    /// `features.json` or `shelves.json`) for one Profile. Returns nil when
+    /// the file is absent or empty; corrupt cache files are treated as absent
+    /// so derived data can never block Home.
+    public func loadRecommendationCache<T: Decodable>(
+        _ type: T.Type,
+        name: String,
+        profileID: UUID
+    ) throws -> T? {
+        let url = recommendationsDirectory(for: profileID).appendingPathComponent(name, isDirectory: false)
+        do {
+            return try readOptional(type, from: url)
+        } catch {
+            return nil
+        }
+    }
+
+    public func saveRecommendationCache<T: Encodable>(
+        _ value: T,
+        name: String,
+        profileID: UUID
+    ) throws {
+        let url = recommendationsDirectory(for: profileID).appendingPathComponent(name, isDirectory: false)
+        try writeAtomic(value, to: url)
+    }
+
+    /// Removes every derived recommendation cache for a Profile. Called by
+    /// "Reset recommendations" and after importing a backup.
+    public func deleteRecommendationCache(profileID: UUID) throws {
+        let directory = recommendationsDirectory(for: profileID)
+        if FileManager.default.fileExists(atPath: directory.path) {
+            try FileManager.default.removeItem(at: directory)
+        }
+    }
+
     // MARK: - Backup export / import
 
     public func makeBackup() throws -> VesperBackup {
@@ -294,6 +405,10 @@ public actor LocalStore {
         for profile in profilesState.profiles {
             let key = profile.id.uuidString.lowercased()
             let state = statesByID[key] ?? ProfileState()
+            // Derived recommendation caches are never part of a backup; drop
+            // any existing ones so restored Profiles recompute from their own
+            // restored state only.
+            try? deleteRecommendationCache(profileID: profile.id)
             try saveProfileState(state, id: profile.id)
         }
     }
