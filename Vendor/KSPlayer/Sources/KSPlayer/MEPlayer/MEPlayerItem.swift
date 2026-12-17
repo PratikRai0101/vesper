@@ -23,7 +23,19 @@ public final class MEPlayerItem: Sendable {
     private var openOperation: BlockOperation?
     private var readOperation: BlockOperation?
     private var closeOperation: BlockOperation?
+    // Vesper: seek requests, the abort flag, and playback state are shared
+    // between the main thread, the read thread, and FFmpeg's interrupt
+    // callback, so all of them are guarded by stateLock.
+    private let stateLock = NSLock()
+    private var storedState = MESourceState.idle
+    private var seekRequestGeneration: UInt64 = 0
+    private var abortRequested = false
     private var seekingCompletionHandler: ((Bool) -> Void)?
+    private var isSeekAbortRequested: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return abortRequested
+    }
     // 没有音频数据可以渲染
     private var isAudioStalled = true
     private var audioClock = KSClock()
@@ -42,7 +54,12 @@ public final class MEPlayerItem: Sendable {
     private var lastVideoDisplayTime = CACurrentMediaTime()
     public private(set) var chapters: [Chapter] = []
     public var currentPlaybackTime: TimeInterval {
-        state == .seeking ? seekTime : (mainClock().time - startTime).seconds
+        // Vesper: read the shared seek state under stateLock.
+        stateLock.lock()
+        let isSeeking = storedState == .seeking
+        let requestedTime = seekTime
+        stateLock.unlock()
+        return isSeeking ? requestedTime : (mainClock().time - startTime).seconds
     }
 
     private var seekTime = TimeInterval(0)
@@ -58,22 +75,51 @@ public final class MEPlayerItem: Sendable {
         }
     }
 
-    private var state = MESourceState.idle {
-        didSet {
-            switch state {
-            case .opened:
-                delegate?.sourceDidOpened()
-            case .reading:
-                timer.fireDate = Date.distantPast
-            case .closed:
-                timer.invalidate()
-            case .failed:
-                delegate?.sourceDidFailed(error: error)
-                timer.fireDate = Date.distantFuture
-            case .idle, .opening, .seeking, .paused, .finished:
-                break
-            }
+    // Vesper: guard playback state transitions with stateLock.
+    private var state: MESourceState {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return storedState
         }
+        set {
+            stateLock.lock()
+            storedState = newValue
+            stateLock.unlock()
+            stateDidChange(to: newValue)
+        }
+    }
+
+    private func stateDidChange(to newValue: MESourceState) {
+        switch newValue {
+        case .opened:
+            delegate?.sourceDidOpened()
+        case .reading:
+            timer.fireDate = Date.distantPast
+        case .closed:
+            timer.invalidate()
+        case .failed:
+            delegate?.sourceDidFailed(error: error)
+            timer.fireDate = Date.distantFuture
+        case .idle, .opening, .seeking, .paused, .finished:
+            break
+        }
+    }
+
+    // Vesper: change state only if nothing else changed it first. A plain
+    // check-then-set could overwrite a seek requested in between, which lost
+    // the seek and left the abort flag set forever.
+    @discardableResult
+    private func transition(from expected: MESourceState, to newValue: MESourceState, seekGeneration: UInt64? = nil) -> Bool {
+        stateLock.lock()
+        guard storedState == expected, seekGeneration == nil || seekGeneration == seekRequestGeneration else {
+            stateLock.unlock()
+            return false
+        }
+        storedState = newValue
+        stateLock.unlock()
+        stateDidChange(to: newValue)
+        return true
     }
 
     private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
@@ -175,7 +221,16 @@ extension MEPlayerItem {
                 return 0
             }
             let formatContext = Unmanaged<MEPlayerItem>.fromOpaque(ctx).takeUnretainedValue()
-            switch formatContext.state {
+            // Vesper: abort a blocked read or in-progress seek when a newer
+            // seek is requested, as well as on shutdown/finished/failure.
+            formatContext.stateLock.lock()
+            let abort = formatContext.abortRequested
+            let currentState = formatContext.storedState
+            formatContext.stateLock.unlock()
+            if abort {
+                return 1
+            }
+            switch currentState {
             case .finished, .closed, .failed:
                 return 1
             default:
@@ -448,12 +503,28 @@ extension MEPlayerItem {
         allPlayerItemTracks.forEach { $0.decode() }
         while [MESourceState.paused, .seeking, .reading].contains(state) {
             if state == .paused {
-                condition.wait()
+                // Vesper: re-check the predicate under the condition lock.
+                condition.lock()
+                while state == .paused {
+                    condition.wait()
+                }
+                condition.unlock()
             }
             if state == .seeking {
+                // Vesper: snapshot the newest seek request and clear any
+                // pending abort before starting its avformat_seek_file.
+                stateLock.lock()
+                let generation = seekRequestGeneration
                 let seekToTime = seekTime
+                abortRequested = false
+                stateLock.unlock()
+                if let pb = formatCtx?.pointee.pb {
+                    // Vesper: clear I/O errors/EOF left by an aborted read.
+                    pb.pointee.error = 0
+                    pb.pointee.eof_reached = 0
+                }
                 let time = mainClock().time
-                var increase = Int64(seekTime + startTime.seconds - time.seconds)
+                var increase = Int64(seekToTime + startTime.seconds - time.seconds)
                 var seekFlags = options.seekFlags
                 let timeStamp: Int64
                 if seekByBytes {
@@ -484,6 +555,16 @@ extension MEPlayerItem {
                 let seekStartTime = CACurrentMediaTime()
                 var result = avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags)
 //                var result = av_seek_frame(formatCtx, -1, timeStamp, seekFlags)
+                // Vesper: an aborted seek must not run the retry fallback or
+                // mutate seekFlags; a newer seek will replace it.
+                if result < 0 {
+                    stateLock.lock()
+                    let abortedByNewerSeek = generation != seekRequestGeneration
+                    stateLock.unlock()
+                    if abortedByNewerSeek {
+                        continue
+                    }
+                }
                 // When seeking before the beginning of the file, and seeking fails,
                 // try again without the backwards flag to make it seek to the
                 // beginning.
@@ -497,19 +578,34 @@ extension MEPlayerItem {
                 if state == .closed {
                     break
                 }
-                if seekToTime != seekTime {
+                stateLock.lock()
+                let superseded = generation != seekRequestGeneration
+                stateLock.unlock()
+                if superseded {
+                    // Vesper: a newer seek (or abort) replaced this one; its
+                    // completion was already called with false in seek(time:).
                     continue
                 }
                 isSeek = true
                 allPlayerItemTracks.forEach { $0.seek(time: seekToTime) }
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    self.seekingCompletionHandler?(result >= 0)
-                    self.seekingCompletionHandler = nil
+                    // Vesper: only the newest seek delivers its completion.
+                    self.stateLock.lock()
+                    let stillLatest = generation == self.seekRequestGeneration
+                    let completion = stillLatest ? self.seekingCompletionHandler : nil
+                    if stillLatest {
+                        self.seekingCompletionHandler = nil
+                    }
+                    self.stateLock.unlock()
+                    if stillLatest {
+                        completion?(result >= 0)
+                    }
                 }
                 audioClock.time = CMTime(seconds: seekToTime, preferredTimescale: time.timescale) + startTime
                 videoClock.time = CMTime(seconds: seekToTime, preferredTimescale: time.timescale) + startTime
-                state = .reading
+                // Vesper: stay in .seeking if a newer seek arrived meanwhile.
+                transition(from: .seeking, to: .reading, seekGeneration: generation)
             } else if state == .reading {
                 autoreleasepool {
                     _ = reading()
@@ -526,6 +622,11 @@ extension MEPlayerItem {
         let readResult = av_read_frame(formatCtx, corePacket)
         if state == .closed {
             return 0
+        }
+        // Vesper: an aborted read belongs to a pending seek; do not report it
+        // as EOF or a playback error, and do not feed stale packets onward.
+        if isSeekAbortRequested || readResult == AVError.exit.code {
+            return readResult
         }
         if readResult == 0 {
             if let outputFormatCtx, let formatCtx {
@@ -571,8 +672,10 @@ extension MEPlayerItem {
                     allPlayerItemTracks.forEach { $0.isLoopModel = true }
                     _ = av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)
                 } else {
-                    allPlayerItemTracks.forEach { $0.isEndOfFile = true }
-                    state = .finished
+                    // Vesper: end of file must not overwrite a new seek.
+                    if transition(from: .reading, to: .finished) {
+                        allPlayerItemTracks.forEach { $0.isEndOfFile = true }
+                    }
                 }
             } else {
                 //                        if IS_AVERROR_INVALIDDATA(readResult)
@@ -583,15 +686,15 @@ extension MEPlayerItem {
     }
 
     private func pause() {
-        if state == .reading {
-            state = .paused
-        }
+        transition(from: .reading, to: .paused)
     }
 
     private func resume() {
-        if state == .paused {
-            state = .reading
+        if transition(from: .paused, to: .reading) {
+            // Vesper: signal under the condition lock to avoid lost wake-ups.
+            condition.lock()
             condition.signal()
+            condition.unlock()
         }
     }
 }
@@ -627,7 +730,17 @@ extension MEPlayerItem: MediaPlayback {
 
     public func shutdown() {
         guard state != .closed else { return }
+        // Vesper: never drop a pending seek completion on shutdown.
+        stateLock.lock()
+        let pendingSeekCompletion = seekingCompletionHandler
+        seekingCompletionHandler = nil
+        stateLock.unlock()
         state = .closed
+        if let pendingSeekCompletion {
+            DispatchQueue.main.async {
+                pendingSeekCompletion(false)
+            }
+        }
         av_packet_free(&outputPacket)
         stopRecord()
         // 故意循环引用。等结束了。才释放
@@ -660,7 +773,10 @@ extension MEPlayerItem: MediaPlayback {
             closeOperation.addDependency(openOperation)
         }
         operationQueue.addOperation(closeOperation)
+        // Vesper: signal under the condition lock to avoid lost wake-ups.
+        condition.lock()
         condition.signal()
+        condition.unlock()
         if options.syncDecodeVideo || options.syncDecodeAudio {
             DispatchQueue.global().async { [weak self] in
                 self?.allPlayerItemTracks.forEach { $0.shutdown() }
@@ -676,20 +792,41 @@ extension MEPlayerItem: MediaPlayback {
     }
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
-        if state == .reading || state == .paused {
+        // Vesper: keep only the newest seek request. A superseded completion
+        // is called with false so no caller is left hanging; the read thread
+        // aborts any blocked read/in-progress seek and performs the newest
+        // seek on a clean I/O context.
+        stateLock.lock()
+        let currentState = storedState
+        switch currentState {
+        case .reading, .paused, .finished, .seeking:
+            let supersededCompletion = seekingCompletionHandler
+            seekRequestGeneration &+= 1
             seekTime = time
-            state = .seeking
             seekingCompletionHandler = completion
+            // The reader may still be inside a blocked read while .paused.
+            abortRequested = currentState != .finished
+            if currentState != .seeking {
+                storedState = .seeking
+            }
+            stateLock.unlock()
+            if let supersededCompletion {
+                DispatchQueue.main.async {
+                    supersededCompletion(false)
+                }
+            }
+            if currentState == .finished {
+                read()
+            }
+            condition.lock()
             condition.broadcast()
+            condition.unlock()
             allPlayerItemTracks.forEach { $0.seek(time: time) }
-        } else if state == .finished {
-            seekTime = time
-            state = .seeking
-            seekingCompletionHandler = completion
-            read()
-        } else if state == .seeking {
-            seekTime = time
-            seekingCompletionHandler = completion
+        default:
+            stateLock.unlock()
+            DispatchQueue.main.async {
+                completion(false)
+            }
         }
         isAudioStalled = audioTrack == nil
     }
