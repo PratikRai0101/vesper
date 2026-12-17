@@ -1,53 +1,5 @@
 import SwiftUI
 
-enum LibraryFilter: String, CaseIterable, Identifiable, Hashable {
-    case all
-    case movies
-    case series
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .all: return "All"
-        case .movies: return "Movies"
-        case .series: return "Series"
-        }
-    }
-
-    func matches(_ title: Title) -> Bool {
-        switch self {
-        case .all: return true
-        case .movies: return title.kind == .movie
-        case .series: return title.kind == .series
-        }
-    }
-}
-
-enum LibrarySort: String, CaseIterable, Identifiable, Hashable {
-    case recentlyAdded
-    case titleAZ
-    case rating
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .recentlyAdded: return "Recently Added"
-        case .titleAZ: return "Title A–Z"
-        case .rating: return "Rating"
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .recentlyAdded: return "clock"
-        case .titleAZ: return "textformat.abc"
-        case .rating: return "star"
-        }
-    }
-}
-
 struct LibraryView: View {
     @Environment(AppContainer.self) private var container
     @Environment(AppRouter.self) private var router
@@ -62,7 +14,7 @@ struct LibraryView: View {
     private var displayedItems: [LibraryItem] {
         let filtered = allItems.filter { filter.matches($0.title) }
         switch sort {
-        case .recentlyAdded:
+        case .recentlyAdded, .bestMatch, .recentlyWatched, .releaseDate, .runtime:
             return filtered.sorted { $0.addedAt > $1.addedAt }
         case .titleAZ:
             return filtered.sorted {
@@ -158,7 +110,7 @@ struct LibraryView: View {
             Spacer(minLength: 8)
 
             Menu {
-                ForEach(LibrarySort.allCases) { option in
+                ForEach([LibrarySort.recentlyAdded, .titleAZ, .rating]) { option in
                     Button {
                         sort = option
                     } label: {
