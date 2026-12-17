@@ -20,8 +20,7 @@ settings:
 
 packages:
   KSPlayer:
-    url: https://github.com/kingslay/KSPlayer.git
-    exactVersion: 2.3.4
+    path: Vendor/KSPlayer
 
 targets:
   Vesper:
