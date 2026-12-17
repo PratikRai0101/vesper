@@ -81,6 +81,12 @@ public final class P2PNetworkGuard: @unchecked Sendable {
         guard stream.isTorrent else {
             return .allowed
         }
+        return decision(settings: settings)
+    }
+
+    /// Whether P2P traffic in general is allowed by the current network
+    /// snapshot and safety toggles (used to gate engine warm-start / DHT).
+    public func decision(settings: AppSettings) -> P2PGuardDecision {
         let snapshot = snapshotProvider()
         if settings.vpnOnlyP2P && !snapshot.isVPNActive {
             return .blocked(.vpnRequired)

@@ -144,6 +144,19 @@ final class AppContainer {
 
     @ObservationIgnored private let settingsBox: SettingsLiveBox
     @ObservationIgnored private var isObservingSettings = false
+    @ObservationIgnored private var prewarmTask: Task<Void, Never>?
+    @ObservationIgnored private var didScheduleTorrentPrewarm = false
+    @ObservationIgnored private var didPrewarmTorrentEngine = false
+    @ObservationIgnored private let networkPathObserver: NetworkPathObserver
+    @ObservationIgnored private var networkPathObserverID: UUID?
+    @ObservationIgnored private let p2pPollInterval: TimeInterval
+    @ObservationIgnored private var p2pPollTask: Task<Void, Never>?
+    @ObservationIgnored private var p2pPollGeneration = 0
+    @ObservationIgnored private var p2pTrafficAllowed: Bool?
+    @ObservationIgnored private var isEngineRunning = false
+    @ObservationIgnored private var didObserveEngineRunningState = false
+
+    var isP2PPollingActive: Bool { p2pPollTask != nil }
 
     // MARK: - Init
 
@@ -162,14 +175,26 @@ final class AppContainer {
         traktClient: TraktClient? = nil,
         simklClient: SimklClient? = nil,
         downloadsDirectory: URL? = nil,
-        cacheDirectory: URL? = nil
+        cacheDirectory: URL? = nil,
+        networkPathObserver: NetworkPathObserver? = nil,
+        p2pPollInterval: TimeInterval = 2.0
     ) {
         let store = localStore ?? LocalStore()
         let manager = ProfileManager(store: store)
         let settings = manager.settings
         let box = SettingsLiveBox(settings)
 
-        let engine: TorrentEngineProtocol = torrentEngine ?? TorrentEngine()
+        let resolvedDownloadsDirectory = downloadsDirectory
+            ?? (localStore != nil
+                ? store.baseDirectory.appendingPathComponent("Downloads", isDirectory: true)
+                : LocalStore.defaultBaseDirectory().appendingPathComponent("Downloads", isDirectory: true))
+
+        let engine: TorrentEngineProtocol = torrentEngine ?? TorrentEngine(
+            config: .persistent(
+                baseDirectory: store.baseDirectory,
+                downloadsDirectory: resolvedDownloadsDirectory
+            )
+        )
         let keepAlive = backgroundKeepAlive
             ?? BackgroundDownloadKeepAlive(isEnabled: settings.backgroundDownloadKeepAlive)
         let guardInstance = p2pGuard ?? P2PNetworkGuard()
@@ -186,11 +211,6 @@ final class AppContainer {
                 : LocalStore.defaultBaseDirectory().appendingPathComponent("Plugins", isDirectory: true))
         let repoManager = pluginRepositoryManager
             ?? PluginRepositoryManager(cacheDirectory: pluginCacheDirectory)
-
-        let resolvedDownloadsDirectory = downloadsDirectory
-            ?? (localStore != nil
-                ? store.baseDirectory.appendingPathComponent("Downloads", isDirectory: true)
-                : LocalStore.defaultBaseDirectory().appendingPathComponent("Downloads", isDirectory: true))
 
         let downloader = DownloadManager(
             profileManager: manager,
@@ -266,6 +286,8 @@ final class AppContainer {
         self.skipSegmentResolver = skipSegmentResolver
         self.syncCoordinator = coordinator
         self.trackerConfiguration = config
+        self.networkPathObserver = networkPathObserver ?? .shared
+        self.p2pPollInterval = max(0.005, p2pPollInterval)
 
         self.backgroundKeepAlive.isEnabled = settings.backgroundDownloadKeepAlive
         ensureSettingsObservation()
@@ -284,8 +306,179 @@ final class AppContainer {
             }
         }
         applyCurrentSettings()
+        await registerEngineRunningObserverIfNeeded()
+        registerNetworkPathObserverIfNeeded()
+        await applyP2PTrafficPolicyFromSystem()
         await downloadManager.refresh()
         ensureSettingsObservation()
+        scheduleTorrentEnginePrewarm()
+    }
+
+    // MARK: - P2P traffic gating and network observation
+
+    private var isStrictP2PSettingEnabled: Bool {
+        let settings = profileManager.settings
+        return settings.vpnOnlyP2P || settings.wifiOnlyP2P
+    }
+
+    private func currentP2PAllowed() -> Bool {
+        p2pGuard.decision(settings: profileManager.settings).isAllowed
+    }
+
+    private func registerEngineRunningObserverIfNeeded() async {
+        guard !didObserveEngineRunningState else { return }
+        didObserveEngineRunningState = true
+        await torrentEngine.observeRunningState { [weak self] running in
+            Task { @MainActor [weak self] in
+                self?.handleEngineRunningStateChange(running)
+            }
+        }
+    }
+
+    private func registerNetworkPathObserverIfNeeded() {
+        guard networkPathObserverID == nil else { return }
+        networkPathObserverID = networkPathObserver.addObserver { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.handleNetworkPathChange()
+            }
+        }
+    }
+
+    private func handleNetworkPathChange() async {
+        guard profileManager.isBootstrapped else { return }
+        await applyP2PTrafficPolicyFromSystem()
+        updateP2PPolling()
+    }
+
+    private func handleEngineRunningStateChange(_ running: Bool) {
+        isEngineRunning = running
+        updateP2PPolling()
+    }
+
+    private func applyP2PTrafficPolicyFromSystem() async {
+        guard profileManager.isBootstrapped else { return }
+        let allowed = currentP2PAllowed()
+        await applyP2PTrafficPolicy(allowed: allowed)
+    }
+
+    private func applyP2PTrafficPolicy(allowed: Bool) async {
+        let previous = p2pTrafficAllowed
+        if previous == allowed {
+            if !allowed {
+                let running = await torrentEngine.isRunning()
+                if running {
+                    await torrentEngine.setP2PTrafficAllowed(false)
+                    isEngineRunning = false
+                    updateP2PPolling()
+                }
+            } else {
+                updateP2PPolling()
+            }
+            return
+        }
+        p2pTrafficAllowed = allowed
+        await torrentEngine.setP2PTrafficAllowed(allowed)
+        if !allowed {
+            isEngineRunning = false
+            didPrewarmTorrentEngine = false
+            prewarmTask?.cancel()
+            prewarmTask = nil
+            stopP2PPolling()
+            return
+        }
+        updateP2PPolling()
+        if didScheduleTorrentPrewarm && !didPrewarmTorrentEngine {
+            Task { @MainActor [weak self] in
+                _ = await self?.prewarmTorrentEngineIfAllowed()
+            }
+        }
+    }
+
+    private func updateP2PPolling() {
+        let shouldPoll = isStrictP2PSettingEnabled && isEngineRunning
+        if shouldPoll {
+            guard p2pPollTask == nil else { return }
+            p2pPollGeneration += 1
+            let generation = p2pPollGeneration
+            let interval = p2pPollInterval
+            p2pPollTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    let shouldContinue = self.map {
+                        $0.isStrictP2PSettingEnabled && $0.isEngineRunning
+                    } ?? false
+                    if !shouldContinue { break }
+                    let nanoseconds = UInt64(max(0.005, interval) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: nanoseconds)
+                    if Task.isCancelled { break }
+                    guard let self else { return }
+                    if !self.isStrictP2PSettingEnabled || !self.isEngineRunning {
+                        break
+                    }
+                    await self.applyP2PTrafficPolicyFromSystem()
+                }
+                if let self, self.p2pPollGeneration == generation {
+                    self.p2pPollTask = nil
+                }
+            }
+        } else {
+            stopP2PPolling()
+        }
+    }
+
+    private func stopP2PPolling() {
+        p2pPollGeneration += 1
+        p2pPollTask?.cancel()
+        p2pPollTask = nil
+    }
+
+    // MARK: - Torrent engine warm start
+
+    private func scheduleTorrentEnginePrewarm(delayNanoseconds: UInt64 = 350_000_000) {
+        guard !didScheduleTorrentPrewarm else { return }
+        didScheduleTorrentPrewarm = true
+        prewarmTask = Task { @MainActor [weak self] in
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            guard let self, !Task.isCancelled else { return }
+            _ = await self.prewarmTorrentEngineIfAllowed()
+        }
+    }
+
+    /// Starts the engine (DHT warm-up, restored paused torrents) only when an
+    /// enabled source can supply torrents and the P2P safety toggles allow P2P
+    /// on the current network. Returns whether the engine was started.
+    @discardableResult
+    func prewarmTorrentEngineIfAllowed() async -> Bool {
+        if didPrewarmTorrentEngine {
+            let running = await torrentEngine.isRunning()
+            if running { return true }
+            didPrewarmTorrentEngine = false
+        }
+        let allowed = TorrentPrewarmPolicy.shouldPrewarm(
+            settings: profileManager.settings,
+            guard: p2pGuard,
+            addons: profileManager.addons,
+            plugins: profileManager.plugins
+        )
+        guard allowed, currentP2PAllowed() else { return false }
+        if p2pTrafficAllowed != true {
+            p2pTrafficAllowed = true
+            await torrentEngine.setP2PTrafficAllowed(true)
+        }
+        do {
+            _ = try await torrentEngine.start()
+            guard currentP2PAllowed() else { return false }
+            let running = await torrentEngine.isRunning()
+            guard running else { return false }
+            didPrewarmTorrentEngine = true
+            isEngineRunning = true
+            updateP2PPolling()
+            return true
+        } catch {
+            return false
+        }
     }
 
     // MARK: - Settings observation & propagation
@@ -303,6 +496,7 @@ final class AppContainer {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.applyCurrentSettings()
+                await self.applyP2PTrafficPolicyFromSystem()
                 self.armSettingsObservation()
             }
         }
@@ -314,6 +508,7 @@ final class AppContainer {
         if backgroundKeepAlive.isEnabled != settings.backgroundDownloadKeepAlive {
             backgroundKeepAlive.isEnabled = settings.backgroundDownloadKeepAlive
         }
+        updateP2PPolling()
     }
 
     /// Synchronizes `BackgroundDownloadKeepAlive.isEnabled` with the device-wide
@@ -325,6 +520,7 @@ final class AppContainer {
     func updateSettings(_ newSettings: AppSettings) async throws {
         try await profileManager.updateSettings(newSettings)
         applyCurrentSettings()
+        await applyP2PTrafficPolicyFromSystem()
     }
 
     func updateSettings(_ mutate: (inout AppSettings) -> Void) async throws {
@@ -556,6 +752,8 @@ final class AppContainer {
             Task { await previous.close() }
         }
         await controller.start()
+        let running = await torrentEngine.isRunning()
+        handleEngineRunningStateChange(running)
     }
 
     func dismissActivePlayer() async {
@@ -746,6 +944,7 @@ final class AppContainer {
     func importBackup(_ data: Data) async throws {
         try await profileManager.importBackup(data)
         applyCurrentSettings()
+        await applyP2PTrafficPolicyFromSystem()
         await downloadManager.refresh()
     }
 
