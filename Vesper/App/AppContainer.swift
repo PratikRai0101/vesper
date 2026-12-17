@@ -124,6 +124,7 @@ final class AppContainer {
     let profileManager: ProfileManager
     let tmdbClient: TMDBClient
     let cinemetaClient: CinemetaFallbackClient
+    let recommendationService: RecommendationService
     let homeFeedLoader: HomeFeedLoader
     let searchLoader: SearchLoader
     let stremioClient: StremioAddonClient
@@ -229,6 +230,12 @@ final class AppContainer {
         let cinemeta = CinemetaFallbackClient(
             stremioClient: StremioAddonClient(session: .shared, perAddonTimeout: 5)
         )
+        let recommendationService = RecommendationService(
+            store: store,
+            tmdbClient: tmdb,
+            cinemetaClient: cinemeta,
+            tmdbKeyProvider: { box.settings.tmdbAPIKey }
+        )
         let homeFeedLoader = HomeFeedLoader(
             tmdbClient: tmdb,
             cinemetaClient: cinemeta,
@@ -272,6 +279,7 @@ final class AppContainer {
         self.settingsBox = box
         self.tmdbClient = tmdb
         self.cinemetaClient = cinemeta
+        self.recommendationService = recommendationService
         self.homeFeedLoader = homeFeedLoader
         self.searchLoader = searchLoader
         self.stremioClient = stremioClient
