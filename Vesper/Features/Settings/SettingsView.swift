@@ -165,7 +165,7 @@ struct SettingsView: View {
                     Text("Stream Start Mode")
                         .font(VesperFont.headline)
                         .foregroundStyle(VesperTheme.textPrimary)
-                    Text("Stream Picker lets you choose between Addon, Plugin, and Download Streams. Instant Auto-Play picks the highest-ranked allowed Stream automatically and falls back to the Stream Picker when none is playable.")
+                    Text("Stream Picker lets you choose between Addon, Plugin, and Download Streams. Instant Auto-Play picks the highest-ranked allowed Stream automatically and falls back to the Stream Picker when none is playable. Either way, a Title you have already watched starts again with the same Stream.")
                         .font(VesperFont.caption)
                         .foregroundStyle(VesperTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)

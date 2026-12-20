@@ -18,6 +18,7 @@ struct TitleDetailView: View {
     @State private var pendingPickerPlayback: PendingPlayback?
     @State private var noticeMessage: String?
     @State private var isAggregating = false
+    @State private var streamStartTask: Task<Void, Never>?
     @State private var libraryBusy = false
 
     // MARK: - Loader state
@@ -227,6 +228,7 @@ struct TitleDetailView: View {
                 appliedDetailsVersion = version
             }
         }
+        .onDisappear(perform: cancelStreamStart)
         .sheet(item: $pickerContext, onDismiss: launchPendingPickerPlayback) { context in
             StreamPickerSheet(context: context) { stream, available in
                 pendingPickerPlayback = PendingPlayback(
@@ -349,6 +351,15 @@ struct TitleDetailView: View {
                         }
                         .buttonStyle(VesperPrimaryButtonStyle())
                         .disabled(isAggregating)
+
+                        if offersOtherStreams(episode: mainEpisode) {
+                            Button {
+                                chooseStream(episode: mainEpisode)
+                            } label: {
+                                Label("Change Stream", systemImage: "list.bullet")
+                            }
+                            .buttonStyle(VesperSecondaryButtonStyle())
+                        }
 
                         Button {
                             toggleLibrary()
@@ -675,6 +686,17 @@ struct TitleDetailView: View {
                     Label("Play", systemImage: "play.fill")
                 }
                 .buttonStyle(VesperSecondaryButtonStyle(tint: VesperTheme.accent))
+                .disabled(isAggregating)
+
+                if offersOtherStreams(episode: episode) {
+                    Button {
+                        chooseStream(episode: episode)
+                    } label: {
+                        Image(systemName: "list.bullet")
+                    }
+                    .buttonStyle(VesperSecondaryButtonStyle())
+                    .accessibilityLabel("Change Stream")
+                }
 
                 Button {
                     openDownloadPicker(episode: episode)
@@ -875,7 +897,12 @@ struct TitleDetailView: View {
             }
             return
         }
-        beginPlay(episode: primaryEpisode ?? episodes.first)
+        beginPlay(episode: mainEpisode)
+    }
+
+    /// The Episode the main Play button starts; nil for movies.
+    private var mainEpisode: Episode? {
+        currentTitle.kind == .movie ? nil : primaryEpisode ?? episodes.first
     }
 
     private func openDownloadPicker() {
@@ -901,47 +928,59 @@ struct TitleDetailView: View {
 
     private func beginPlay(episode: Episode?) {
         noticeMessage = nil
-        let targetTitle = currentTitle
-        let mode = container.profileManager.activeProfile?.playbackPreferences.streamStartMode
-            ?? .picker
-        if mode == .picker {
-            pickerContext = StreamPickerContext(
-                title: targetTitle,
-                episode: episode,
-                nextEpisode: nextEpisode(after: episode),
-                purpose: .play
-            )
+        guard container.startsWithoutPicker(title: currentTitle, episode: episode) else {
+            chooseStream(episode: episode)
             return
         }
         guard !isAggregating else { return }
         isAggregating = true
-        Task {
-            let ranked = await container.collectRankedStreams(for: targetTitle, episode: episode)
-            isAggregating = false
+        let targetTitle = currentTitle
+        let following = nextEpisode(after: episode)
+        streamStartTask = Task {
+            let start = await container.prepareStreamStart(title: targetTitle, episode: episode)
             guard !Task.isCancelled else { return }
-            let outcome = StreamStartPolicy.decide(
-                rankedStreams: ranked,
-                streamStartMode: .autoPlay
-            )
-            switch outcome {
+            isAggregating = false
+            switch start.outcome {
             case .autoPlay(let stream, let available):
-                await container.startPlayback(
-                    title: targetTitle,
-                    episode: episode,
-                    nextEpisode: nextEpisode(after: episode),
-                    initialStream: stream,
-                    availableStreams: available
-                )
+                // Its own task, so leaving this screen can't interrupt it.
+                Task {
+                    await container.startPlayback(
+                        title: targetTitle,
+                        episode: episode,
+                        nextEpisode: following,
+                        initialStream: stream,
+                        availableStreams: available,
+                        search: start.search
+                    )
+                }
             case .openPicker(let message):
-                pickerContext = StreamPickerContext(
-                    title: targetTitle,
-                    episode: episode,
-                    nextEpisode: nextEpisode(after: episode),
-                    purpose: .play,
-                    initialMessage: message
-                )
+                chooseStream(episode: episode, message: message)
             }
         }
+    }
+
+    private func cancelStreamStart() {
+        streamStartTask?.cancel()
+        streamStartTask = nil
+        isAggregating = false
+    }
+
+    private func chooseStream(episode: Episode?, message: String? = nil) {
+        cancelStreamStart()
+        pickerContext = StreamPickerContext(
+            title: currentTitle,
+            episode: episode,
+            nextEpisode: nextEpisode(after: episode),
+            purpose: .play,
+            initialMessage: message
+        )
+    }
+
+    /// Play starts right away once a Stream is known, so choosing another one
+    /// needs its own button.
+    private func offersOtherStreams(episode: Episode?) -> Bool {
+        (currentTitle.kind == .movie || episode != nil)
+            && container.startsWithoutPicker(title: currentTitle, episode: episode)
     }
 
     private func toggleLibrary() {

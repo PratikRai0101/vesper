@@ -759,15 +759,6 @@ final class AppContainer {
         )
     }
 
-    func collectRankedStreams(for title: Title, episode: Episode? = nil) async -> [RankedStream] {
-        var candidates: [Stream] = []
-        for await batch in streamAggregator.streams(for: title, episode: episode) {
-            candidates.append(contentsOf: batch.streams)
-            if batch.isFinal { break }
-        }
-        return rankStreams(candidates)
-    }
-
     func playbackDecision(
         for rankedStreams: [RankedStream],
         mode: StreamStartMode? = nil
@@ -788,7 +779,8 @@ final class AppContainer {
         nextEpisode: Episode? = nil,
         initialStream: RankedStream,
         availableStreams: [RankedStream] = [],
-        initialSubtitleChoice: SubtitleChoice? = nil
+        initialSubtitleChoice: SubtitleChoice? = nil,
+        search: StreamSearch? = nil
     ) async {
         let previous = activePlayerController
         let controller = PlayerController(
@@ -810,6 +802,7 @@ final class AppContainer {
             initialSubtitleChoice: initialSubtitleChoice
         )
         activePlayerController = controller
+        if let search { finish(search, for: controller) }
         if let previous, previous !== controller {
             Task { await previous.close() }
         }
@@ -824,25 +817,29 @@ final class AppContainer {
         await controller.close()
     }
 
-    /// Plays the next Episode of the current series Title by aggregating fresh
-    /// Streams and auto-selecting the highest-ranked allowed Stream.
+    /// Plays the next Episode of the current series Title with the same Stream,
+    /// or with the highest-ranked allowed one when that has no such Episode.
     func playNextEpisode(from controller: PlayerController) async {
         guard let upcoming = controller.nextEpisode else { return }
         let title = controller.title
-        let ranked = await collectRankedStreams(for: title, episode: upcoming)
-        let outcome = StreamStartPolicy.decide(
-            rankedStreams: ranked,
-            streamStartMode: .autoPlay
+        let start = await prepareStreamStart(
+            title: title,
+            episode: upcoming,
+            watching: controller.playedStream,
+            mode: .autoPlay
         )
-        guard case .autoPlay(let stream, let available) = outcome else { return }
+        guard case .autoPlay(let stream, let available) = start.outcome else { return }
         let following = await followingEpisode(after: upcoming, in: title)
+        // The viewer may have closed the player during the search.
+        guard activePlayerController === controller else { return }
         await startPlayback(
             title: title,
             episode: upcoming,
             nextEpisode: following,
             initialStream: stream,
             availableStreams: available,
-            initialSubtitleChoice: controller.manualSubtitleChoice
+            initialSubtitleChoice: controller.manualSubtitleChoice,
+            search: start.search
         )
     }
 

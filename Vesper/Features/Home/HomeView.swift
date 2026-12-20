@@ -521,61 +521,23 @@ struct HomeView: View {
             router.push(title)
             return
         }
-        let mode = container.profileManager.activeProfile?.playbackPreferences.streamStartMode
-            ?? .picker
-        let needsEnrichment = (title.externalIDs.imdbID?
-            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            && hasTMDBKey
-            && title.tmdbID > 0
-
-        if mode == .picker {
-            if needsEnrichment {
-                guard isAggregatingTitleID == nil else { return }
-                isAggregatingTitleID = title.id
-                Task {
-                    let enriched = await resolvePlayableTitle(title)
-                    isAggregatingTitleID = nil
-                    guard !Task.isCancelled else { return }
-                    pickerContext = StreamPickerContext(
-                        title: enriched,
-                        episode: nil,
-                        nextEpisode: nil,
-                        purpose: .play
-                    )
-                }
-            } else {
-                pickerContext = StreamPickerContext(
-                    title: title,
-                    episode: nil,
-                    nextEpisode: nil,
-                    purpose: .play
-                )
-            }
-            return
-        }
         guard isAggregatingTitleID == nil else { return }
+        let startsWithoutPicker = container.startsWithoutPicker(title: title, episode: nil)
         isAggregatingTitleID = title.id
         Task {
             let targetTitle = await resolvePlayableTitle(title)
-            guard !Task.isCancelled else {
-                isAggregatingTitleID = nil
-                return
-            }
-            let ranked = await container.collectRankedStreams(for: targetTitle)
+            let start = startsWithoutPicker
+                ? await container.prepareStreamStart(title: targetTitle, episode: nil)
+                : StreamStart(outcome: .openPicker(message: nil))
             isAggregatingTitleID = nil
             guard !Task.isCancelled else { return }
-            let outcome = StreamStartPolicy.decide(
-                rankedStreams: ranked,
-                streamStartMode: .autoPlay
-            )
-            switch outcome {
+            switch start.outcome {
             case .autoPlay(let stream, let available):
                 await container.startPlayback(
                     title: targetTitle,
-                    episode: nil,
-                    nextEpisode: nil,
                     initialStream: stream,
-                    availableStreams: available
+                    availableStreams: available,
+                    search: start.search
                 )
             case .openPicker(let message):
                 pickerContext = StreamPickerContext(
