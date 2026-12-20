@@ -233,6 +233,22 @@ public enum TorrentEngineError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+// MARK: - Engine health
+
+/// Outcome of checking the engine's local HTTP server.
+public enum TorrentEngineHealth: Equatable, Sendable {
+    /// P2P traffic is disallowed; nothing was probed or started.
+    case disallowed
+    /// No engine was running; nothing was probed or started.
+    case notRunning
+    /// The local HTTP server answered within the probe timeout.
+    case healthy
+    /// The local HTTP server was dead; the engine was stopped and started again.
+    case restarted
+    /// The local HTTP server was dead and the engine could not be started again.
+    case restartFailed(String)
+}
+
 // MARK: - Protocol
 
 /// Thin control surface over the embedded `librqbit` FFI.
@@ -270,6 +286,11 @@ public protocol TorrentEngineProtocol: Sendable {
     func isRunning() async -> Bool
     /// Receives changes to `isRunning()`. Default is a no-op for test doubles.
     func observeRunningState(_ handler: @escaping @Sendable (Bool) -> Void) async
+    /// Probes the local HTTP server only while the engine is running and P2P
+    /// traffic is allowed, restarting the engine once if the server is dead.
+    /// Never starts an engine that was not already running and never probes
+    /// while traffic is disallowed. Default is a no-op for test doubles.
+    func ensureEngineHealthy() async -> TorrentEngineHealth
     func stop() async
 }
 
@@ -284,6 +305,7 @@ public extension TorrentEngineProtocol {
     func setP2PTrafficAllowed(_ allowed: Bool) async {}
     func isRunning() async -> Bool { false }
     func observeRunningState(_ handler: @escaping @Sendable (Bool) -> Void) async {}
+    func ensureEngineHealthy() async -> TorrentEngineHealth { .notRunning }
 }
 
 // MARK: - Video file selection
@@ -377,13 +399,26 @@ private final class EngineHandleBox: @unchecked Sendable {
 /// Actor wrapping the C-FFI torrent engine. The engine is started lazily on
 /// the first P2P operation and torn down on `stop()` or deallocation.
 public actor TorrentEngine: TorrentEngineProtocol {
+    public typealias HealthProbe = @Sendable (_ port: UInt16) async -> Bool
+
     public let config: TorrentEngineConfig
+    private let healthProbe: HealthProbe
+    private let healthProbeRetryDelay: TimeInterval
     private var handleBox: EngineHandleBox?
     private var p2pTrafficAllowed = true
     private var runningObservers: [UUID: @Sendable (Bool) -> Void] = [:]
+    private var healthCheckTask: Task<TorrentEngineHealth, Never>?
 
-    public init(config: TorrentEngineConfig = .default) {
+    public init(
+        config: TorrentEngineConfig = .default,
+        healthProbe: @escaping HealthProbe = { port in
+            await TorrentEngine.probeLoopbackHTTPServer(port: port)
+        },
+        healthProbeRetryDelay: TimeInterval = 0.25
+    ) {
         self.config = config
+        self.healthProbe = healthProbe
+        self.healthProbeRetryDelay = max(0, healthProbeRetryDelay)
     }
 
     deinit {
@@ -421,6 +456,126 @@ public actor TorrentEngine: TorrentEngineProtocol {
 
     public func stop() async {
         stopRunningEngine()
+    }
+
+    // MARK: - Health
+
+    /// Probes the local HTTP server once per call (one retry), only while the
+    /// engine is running and P2P traffic is allowed. If the server does not
+    /// answer, the engine is stopped and started again; restored torrents come
+    /// back paused under new IDs. Concurrent callers share one in-flight check
+    /// and all observe the same outcome.
+    public func ensureEngineHealthy() async -> TorrentEngineHealth {
+        if let inFlight = healthCheckTask {
+            return await inFlight.value
+        }
+        guard p2pTrafficAllowed else { return .disallowed }
+        guard let handle = handleBox?.handle else { return .notRunning }
+
+        let task = Task { await self.performHealthCheck(handle: handle) }
+        healthCheckTask = task
+        let result = await task.value
+        healthCheckTask = nil
+        return result
+    }
+
+    private func performHealthCheck(handle: OpaquePointer) async -> TorrentEngineHealth {
+        guard p2pTrafficAllowed else { return .disallowed }
+        guard handleBox?.handle == handle else {
+            return currentHealthWithoutTouchingEngine()
+        }
+
+        let port = vesper_engine_http_port(handle)
+        let probe = healthProbe
+        let retryDelay = healthProbeRetryDelay
+        var alive = false
+
+        for attempt in 0..<2 {
+            let answered = await probe(port)
+            // Re-check gating and the handle after every suspension point.
+            guard p2pTrafficAllowed else { return .disallowed }
+            guard handleBox?.handle == handle else {
+                return currentHealthWithoutTouchingEngine()
+            }
+            if answered {
+                alive = true
+                break
+            }
+            if attempt == 0, retryDelay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(retryDelay * 1_000_000_000))
+                guard p2pTrafficAllowed else { return .disallowed }
+                guard handleBox?.handle == handle else {
+                    return currentHealthWithoutTouchingEngine()
+                }
+            }
+        }
+
+        if alive { return .healthy }
+
+        guard p2pTrafficAllowed else { return .disallowed }
+        guard handleBox?.handle == handle else {
+            return currentHealthWithoutTouchingEngine()
+        }
+        // No suspension point between stopping and starting, so the gate
+        // cannot change in between.
+        stopRunningEngine()
+        do {
+            _ = try startIfNeeded()
+            return .restarted
+        } catch {
+            return .restartFailed(error.localizedDescription)
+        }
+    }
+
+    private func currentHealthWithoutTouchingEngine() -> TorrentEngineHealth {
+        guard p2pTrafficAllowed else { return .disallowed }
+        return handleBox?.handle == nil ? .notRunning : .healthy
+    }
+
+    /// Any HTTP response (including 4xx/5xx) means the local server is alive.
+    /// Uses an ephemeral session with proxies disabled and a hard timeout.
+    public nonisolated static func probeLoopbackHTTPServer(
+        port: UInt16,
+        timeout: TimeInterval = 2.0
+    ) async -> Bool {
+        guard port > 0, let url = URL(string: "http://127.0.0.1:\(port)/") else {
+            return false
+        }
+        let effectiveTimeout = max(0.05, timeout)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [:]
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = effectiveTimeout
+        configuration.timeoutIntervalForResource = effectiveTimeout
+        configuration.waitsForConnectivity = false
+        configuration.httpMaximumConnectionsPerHost = 1
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = effectiveTimeout
+        request.setValue("close", forHTTPHeaderField: "Connection")
+        let timeoutNanoseconds = UInt64(effectiveTimeout * 1_000_000_000)
+
+        return await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
+            group.addTask {
+                do {
+                    let (_, response) = try await session.bytes(for: request)
+                    return response is HTTPURLResponse
+                } catch {
+                    return false
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                return false
+            }
+            let result = await group.next() ?? false
+            group.cancelAll()
+            return result
+        }
     }
 
     private func stopRunningEngine() {

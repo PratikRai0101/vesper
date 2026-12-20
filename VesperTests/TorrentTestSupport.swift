@@ -28,7 +28,9 @@ actor FakeTorrentEngine: TorrentEngineProtocol {
     private(set) var startCount = 0
     private(set) var stopCount = 0
     private(set) var p2pAllowedCalls: [Bool] = []
+    private(set) var healthCheckCalls = 0
     private(set) var running = false
+    private var healthResults: [TorrentEngineHealth] = []
     private var runningObservers: [UUID: @Sendable (Bool) -> Void] = [:]
 
     var httpPortValue: UInt16 = 45_678
@@ -70,6 +72,41 @@ actor FakeTorrentEngine: TorrentEngineProtocol {
 
     func setResumePreservesInitializing(_ value: Bool) {
         resumePreservesInitializing = value
+    }
+
+    /// Queues results for upcoming `ensureEngineHealthy()` calls; once drained
+    /// the fake falls back to `.healthy` when running or `.notRunning`.
+    func enqueueHealthResults(_ results: [TorrentEngineHealth]) {
+        healthResults.append(contentsOf: results)
+    }
+
+    func ensureEngineHealthy() async -> TorrentEngineHealth {
+        healthCheckCalls += 1
+        if !healthResults.isEmpty {
+            return healthResults.removeFirst()
+        }
+        return running ? .healthy : .notRunning
+    }
+
+    /// Simulates the engine coming back after a restart: every torrent gets a
+    /// fresh ID and returns paused, like librqbit restoring its session.
+    func simulateRestartPreservingTorrents() {
+        var rebuilt: [Int: TorrentStatus] = [:]
+        for old in statuses.values.sorted(by: { $0.id < $1.id }) {
+            var copy = old
+            let newID = nextID
+            nextID += 1
+            copy.id = newID
+            if !copy.finished {
+                copy.paused = true
+                copy.state = "paused"
+                copy.downloadSpeedBps = 0
+                copy.uploadSpeedBps = 0
+            }
+            rebuilt[newID] = copy
+        }
+        statuses = rebuilt
+        setRunning(true)
     }
 
     @discardableResult
@@ -338,4 +375,14 @@ enum TorrentTestSupport {
             sizeBytes: sizeBytes
         )
     }
+}
+
+/// `XCTUnwrap` takes an autoclosure, which cannot contain `await`. Await the
+/// value first and pass it here.
+func requireValue<T>(
+    _ value: T?,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) throws -> T {
+    try XCTUnwrap(value, file: file, line: line)
 }

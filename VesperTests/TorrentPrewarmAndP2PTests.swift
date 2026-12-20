@@ -513,4 +513,66 @@ final class AppContainerP2PGatingTests: XCTestCase {
         let stoppedPolling = await waitUntil { !container.isP2PPollingActive }
         XCTAssertTrue(stoppedPolling)
     }
+
+    func testForegroundHealthCheckRestartsDeadEngineAndResumesDownloads() async throws {
+        let store = try await prepareStore(settings: AppSettings(), addonEnabled: true)
+        let engine = FakeTorrentEngine()
+        let guardInstance = P2PNetworkGuard(snapshotProvider: {
+            P2PNetworkSnapshot(isConnected: true, isCellular: false, isWiFi: true, isVPNActive: false)
+        })
+        let container = try await makeContainer(
+            storeDirectory: store,
+            engine: engine,
+            guardInstance: guardInstance
+        )
+        let hash = String(repeating: "c", count: 40)
+        let item = try await container.downloadManager.enqueueTorrentDownload(
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            infoHash: hash,
+            titleID: "tmdb:70",
+            displayName: "Movie"
+        )
+        XCTAssertEqual(item.state, .downloading)
+
+        await engine.simulateRestartPreservingTorrents()
+        let restored = try requireValue(await engine.list().first)
+        XCTAssertEqual(restored.id, 2)
+        XCTAssertTrue(restored.paused)
+        await engine.enqueueHealthResults([.restarted])
+
+        await container.handleAppBecameActive()
+
+        let healthCalls = await engine.healthCheckCalls
+        XCTAssertGreaterThanOrEqual(healthCalls, 1)
+        let resumed = await engine.resumedTorrentIDs
+        XCTAssertEqual(resumed, [restored.id], "downloading items must resume after a restart")
+        let status = try requireValue(await engine.currentStatus(id: restored.id))
+        XCTAssertFalse(status.paused)
+        XCTAssertEqual(
+            container.downloadManager.downloads.first { $0.id == item.id }?.state,
+            .downloading
+        )
+    }
+
+    func testForegroundHealthCheckNeverStartsStoppedEngine() async throws {
+        let store = try await prepareStore(settings: AppSettings(), addonEnabled: false)
+        let engine = FakeTorrentEngine()
+        let guardInstance = P2PNetworkGuard(snapshotProvider: {
+            P2PNetworkSnapshot(isConnected: true, isCellular: false, isWiFi: true, isVPNActive: false)
+        })
+        let container = try await makeContainer(
+            storeDirectory: store,
+            engine: engine,
+            guardInstance: guardInstance
+        )
+
+        await container.handleAppBecameActive()
+
+        let healthCalls = await engine.healthCheckCalls
+        let startCount = await engine.startCount
+        let running = await engine.isRunning()
+        XCTAssertEqual(healthCalls, 1)
+        XCTAssertEqual(startCount, 0, "foreground health check must not start a stopped engine")
+        XCTAssertFalse(running)
+    }
 }

@@ -741,6 +741,96 @@ final class StreamCacheManagerTests: XCTestCase {
         let removalsAfterClear = await engine.removals
         XCTAssertFalse(removalsAfterClear.contains { $0.torrentID == downloadTorrent.id })
     }
+
+    func testPrepareStreamAfterEngineRestartUsesRestoredTorrentIDAndRebuildsMaps() async throws {
+        let cacheDirectory = try makeDirectory("cache-restart")
+        let engine = FakeTorrentEngine()
+        await engine.configure(files: [TorrentFile(index: 0, name: "Movie.mkv", length: 1_000)])
+        await engine.setSuspendPausesTorrent(true)
+        let (_, cache) = try await makeManager(engine: engine, cacheDirectory: cacheDirectory)
+        let hash = hexHash("e")
+        let stream = TorrentTestSupport.torrentStream(id: "stream-restart", infoHash: hash)
+
+        let first = try await cache.prepareStream(stream: stream, titleID: "tmdb:60")
+        XCTAssertEqual(first.torrentID, 1)
+
+        await engine.simulateRestartPreservingTorrents()
+        let restored = try await engine.list()
+        let restoredID = try XCTUnwrap(restored.first?.id)
+        XCTAssertNotEqual(restoredID, first.torrentID)
+        XCTAssertTrue(try XCTUnwrap(restored.first).paused)
+        await engine.enqueueHealthResults([.restarted])
+
+        let second = try await cache.prepareStream(stream: stream, titleID: "tmdb:60")
+
+        XCTAssertEqual(second.torrentID, restoredID)
+        let added = await engine.addedTorrents
+        XCTAssertEqual(added.count, 1, "the restored torrent must be reused, not re-added")
+        let resumed = await engine.resumedTorrentIDs
+        XCTAssertEqual(resumed, [restoredID])
+
+        // The active map must point at the restored ID so closing pauses it.
+        await cache.stopStreamingSession(torrentID: restoredID, infoHash: hash)
+        let paused = await engine.pausedTorrentIDs
+        XCTAssertEqual(paused, [restoredID])
+        let afterCloseStatus = await engine.currentStatus(id: restoredID)
+        let afterClose = try XCTUnwrap(afterCloseStatus)
+        XCTAssertTrue(afterClose.paused)
+    }
+
+    func testRecoverAfterEngineRestartRebuildsBorrowedDownloadTorrentIDs() async throws {
+        let cacheDirectory = try makeDirectory("cache-borrowed-restart")
+        let downloadsDirectory = try makeDirectory("downloads-borrowed-restart")
+        let engine = FakeTorrentEngine()
+        await engine.configure(files: [TorrentFile(index: 0, name: "Movie.mkv", length: 1_000)])
+        await engine.setSuspendPausesTorrent(true)
+        let (profileManager, cache) = try await makeManager(
+            engine: engine,
+            cacheDirectory: cacheDirectory
+        )
+        let hash = hexHash("b")
+        try FileManager.default.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
+        let restored = await engine.simulateRestoredTorrent(
+            infoHash: hash,
+            outputDirectory: downloadsDirectory.path
+        )
+        try await profileManager.upsertDownload(
+            DownloadItem(
+                id: "tmdb:61:Movie",
+                titleID: "tmdb:61",
+                displayName: "Movie",
+                infoHash: hash,
+                magnetURI: "magnet:?xt=urn:btih:\(hash)",
+                outputPath: downloadsDirectory.appendingPathComponent("Movie.mkv").path,
+                totalBytes: 1_000,
+                downloadedBytes: 10,
+                state: .paused
+            )
+        )
+
+        let prepared = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "stream-borrowed", infoHash: hash),
+            titleID: "tmdb:61"
+        )
+        XCTAssertEqual(prepared.torrentID, restored.id)
+        XCTAssertTrue(cache.isPlayingDownload(torrentID: restored.id))
+
+        await engine.simulateRestartPreservingTorrents()
+        let reissued = try requireValue(await engine.list().first)
+        XCTAssertNotEqual(reissued.id, restored.id)
+
+        await cache.recoverAfterEngineRestart()
+        XCTAssertFalse(cache.isPlayingDownload(torrentID: restored.id))
+        XCTAssertTrue(cache.isPlayingDownload(torrentID: reissued.id))
+
+        await cache.stopStreamingSession(torrentID: reissued.id, infoHash: hash)
+        let paused = await engine.pausedTorrentIDs
+        XCTAssertEqual(
+            paused,
+            [reissued.id],
+            "closing a borrowed playback must pause the rebuilt torrent ID"
+        )
+    }
 }
 
 /// Wraps `FakeTorrentEngine` to record `selectOnlyFile` calls without

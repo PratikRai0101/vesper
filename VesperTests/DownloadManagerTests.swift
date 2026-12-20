@@ -894,4 +894,105 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: currentFile.path))
     }
 
+    func testRecoverAfterEngineRestartRebuildsMapsAndResumesDownloadingItems() async throws {
+        let engine = FakeTorrentEngine()
+        await engine.configure(
+            files: [TorrentFile(index: 0, name: "Movie.mkv", length: 1_000)],
+            progressBytes: 100
+        )
+        let downloadsDirectory = try makeDirectory("downloads")
+        let keepAlive = BackgroundDownloadKeepAlive(
+            driver: SpySilentAudioDriver(),
+            isEnabled: true
+        )
+        let (_, manager) = try await makeDownloadManager(
+            engine: engine,
+            keepAlive: keepAlive,
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: 60
+        )
+        let hash = String(repeating: "e", count: 40)
+        let item = try await manager.enqueueTorrentDownload(
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            infoHash: hash,
+            titleID: "tmdb:1",
+            displayName: "Movie"
+        )
+        XCTAssertEqual(item.state, .downloading)
+        let oldStatus = try requireValue(await engine.currentStatus(id: 1))
+        XCTAssertEqual(oldStatus.id, 1)
+
+        await engine.simulateRestartPreservingTorrents()
+        let restored = try requireValue(await engine.list().first)
+        XCTAssertNotEqual(restored.id, 1)
+        XCTAssertTrue(restored.paused)
+
+        await manager.recoverAfterEngineRestart()
+
+        let resumed = await engine.resumedTorrentIDs
+        XCTAssertEqual(resumed, [restored.id], "restored paused torrent must be resumed")
+        let resumedStatus = try requireValue(await engine.currentStatus(id: restored.id))
+        XCTAssertFalse(resumedStatus.paused)
+        XCTAssertEqual(manager.downloads.first { $0.id == item.id }?.state, .downloading)
+
+        var progressed = resumedStatus
+        progressed.progressBytes = 750
+        progressed.downloadSpeedBps = 2_048
+        await engine.setStatus(progressed)
+        await manager.refresh()
+        XCTAssertEqual(manager.downloads.first { $0.id == item.id }?.downloadedBytes, 750)
+        XCTAssertEqual(manager.liveTransferStats[item.id]?.downloadSpeedBps, 2_048)
+
+        // A paused Download must stay paused across another restart.
+        try await manager.pause(id: item.id)
+        await engine.simulateRestartPreservingTorrents()
+        let reissued = try requireValue(await engine.list().first)
+        XCTAssertFalse(manager.downloads.first { $0.id == item.id }?.state == .downloading)
+        let resumedBefore = await engine.resumedTorrentIDs
+        await manager.recoverAfterEngineRestart()
+        let resumedAfter = await engine.resumedTorrentIDs
+        XCTAssertEqual(resumedAfter, resumedBefore, "paused Downloads must not resume")
+        let pausedStatus = try requireValue(await engine.currentStatus(id: reissued.id))
+        XCTAssertTrue(pausedStatus.paused)
+    }
+
+    func testResumeChecksEngineHealthAndUsesRestoredTorrentID() async throws {
+        let engine = FakeTorrentEngine()
+        await engine.configure(files: [TorrentFile(index: 0, name: "Movie.mkv", length: 1_000)])
+        let downloadsDirectory = try makeDirectory("downloads-resume")
+        let keepAlive = BackgroundDownloadKeepAlive(
+            driver: SpySilentAudioDriver(),
+            isEnabled: true
+        )
+        let (_, manager) = try await makeDownloadManager(
+            engine: engine,
+            keepAlive: keepAlive,
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: 60
+        )
+        let hash = String(repeating: "f", count: 40)
+        let item = try await manager.enqueueTorrentDownload(
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            infoHash: hash,
+            titleID: "tmdb:2",
+            displayName: "Movie"
+        )
+        let enqueueHealthCalls = await engine.healthCheckCalls
+        XCTAssertGreaterThanOrEqual(enqueueHealthCalls, 1, "starting a torrent must check engine health")
+        try await manager.pause(id: item.id)
+
+        await engine.simulateRestartPreservingTorrents()
+        let restored = try requireValue(await engine.list().first)
+        XCTAssertNotEqual(restored.id, 1)
+        await engine.enqueueHealthResults([.restarted])
+
+        try await manager.resume(id: item.id)
+
+        let resumed = await engine.resumedTorrentIDs
+        XCTAssertEqual(resumed, [restored.id])
+        XCTAssertEqual(manager.downloads.first { $0.id == item.id }?.state, .downloading)
+        let status = try requireValue(await engine.currentStatus(id: restored.id))
+        XCTAssertFalse(status.paused)
+    }
+
 }

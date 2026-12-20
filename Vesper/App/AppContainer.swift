@@ -298,6 +298,12 @@ final class AppContainer {
         self.p2pPollInterval = max(0.005, p2pPollInterval)
 
         self.backgroundKeepAlive.isEnabled = settings.backgroundDownloadKeepAlive
+        cacheManager.onEngineRestart = { [weak self] in
+            await self?.recoverAfterEngineRestart()
+        }
+        downloader.onEngineRestart = { [weak self] in
+            await self?.recoverAfterEngineRestart()
+        }
         ensureSettingsObservation()
     }
 
@@ -320,6 +326,37 @@ final class AppContainer {
         await downloadManager.refresh()
         ensureSettingsObservation()
         scheduleTorrentEnginePrewarm()
+    }
+
+    // MARK: - Foreground engine health
+
+    /// Called when the app returns to the foreground. Re-applies the current
+    /// network P2P rules, then probes a warm engine because iPadOS suspension
+    /// can kill the engine's local sockets while leaving its handle alive.
+    func handleAppBecameActive() async {
+        guard profileManager.isBootstrapped else { return }
+        await applyP2PTrafficPolicyFromSystem()
+        _ = await refreshTorrentEngineHealth()
+    }
+
+    /// Probes the engine's local HTTP server (only while running and allowed)
+    /// and repairs service state when the engine had to be restarted.
+    @discardableResult
+    func refreshTorrentEngineHealth() async -> TorrentEngineHealth {
+        let health = await torrentEngine.ensureEngineHealthy()
+        if health == .restarted {
+            await recoverAfterEngineRestart()
+        }
+        return health
+    }
+
+    /// Rebuilds stale torrent-ID mappings and resumes Downloads after the
+    /// engine restarted. Restored torrents come back paused under new IDs.
+    private func recoverAfterEngineRestart() async {
+        isEngineRunning = true
+        updateP2PPolling()
+        await streamCacheManager.recoverAfterEngineRestart()
+        await downloadManager.recoverAfterEngineRestart()
     }
 
     // MARK: - P2P traffic gating and network observation

@@ -67,6 +67,12 @@ public final class StreamCacheManager {
     @ObservationIgnored private var activeTorrentIDsByHash: [String: Int] = [:]
     /// IDs of Download torrents the player is currently reading from.
     @ObservationIgnored private var borrowedDownloadTorrents: Set<Int> = []
+    /// Info hashes whose Download torrents the player is reading from, kept so
+    /// the ID set can be rebuilt after an engine restart.
+    @ObservationIgnored private var borrowedDownloadHashes: Set<String> = []
+    /// Invoked when an engine health check detected a dead server and
+    /// restarted the engine, so the owner can repair cross-service state.
+    @ObservationIgnored var onEngineRestart: (@MainActor () async -> Void)?
 
     // @inline(never): see BackgroundDownloadKeepAlive.init for why.
     @inline(never)
@@ -100,6 +106,7 @@ public final class StreamCacheManager {
         infoHashOverride: String? = nil
     ) async throws -> PreparedTorrentStream {
         try await ensureBootstrapped()
+        await ensureEngineHealthy()
 
         let magnetURI: String
         let sourceInfoHash: String?
@@ -284,6 +291,7 @@ public final class StreamCacheManager {
             throw StreamCacheError.engineFailure(error.localizedDescription)
         }
         borrowedDownloadTorrents.insert(torrent.id)
+        borrowedDownloadHashes.insert(infoHash.lowercased())
         return PreparedTorrentStream(
             torrentID: torrent.id,
             fileIndex: fileIndex,
@@ -307,6 +315,7 @@ public final class StreamCacheManager {
     /// play resumes without re-hashing the cached file.
     public func stopStreamingSession(torrentID: Int, infoHash: String) async {
         if borrowedDownloadTorrents.remove(torrentID) != nil {
+            borrowedDownloadHashes.remove(Self.normalizedInfoHash(infoHash) ?? infoHash.lowercased())
             // Playing a paused Download resumed its torrent; a running one
             // carries on.
             let isDownloading = profileManager.downloads.contains {
@@ -329,6 +338,44 @@ public final class StreamCacheManager {
             activeTorrentIDsByHash.removeValue(forKey: hash)
         }
         pinnedInfoHashes.remove(hash)
+    }
+
+    // MARK: - Engine restart recovery
+
+    /// Probes a running engine before preparing a torrent. If the local HTTP
+    /// server was dead and the engine restarted, stale state is repaired.
+    private func ensureEngineHealthy() async {
+        let health = await engine.ensureEngineHealthy()
+        guard health == .restarted else { return }
+        if let onEngineRestart {
+            await onEngineRestart()
+        } else {
+            await recoverAfterEngineRestart()
+        }
+    }
+
+    /// Rebuilds torrent-ID mappings after the engine restarted. Torrents are
+    /// restored from the session under new IDs, so the old IDs are dropped and
+    /// re-derived from the engine's current list instead of being trusted.
+    public func recoverAfterEngineRestart() async {
+        if !profileManager.isBootstrapped {
+            try? await profileManager.bootstrap()
+        }
+        activeTorrentIDsByHash.removeAll()
+        borrowedDownloadTorrents.removeAll()
+        guard let managed = try? await engine.list() else { return }
+        let entryDirectories = profileManager.streamCache.map { resolvedDirectoryURL(for: $0) }
+        for torrent in managed {
+            let hash = torrent.infoHash.lowercased()
+            let matchesEntry = entryDirectories.contains {
+                sameDirectory(torrent.outputFolder, $0)
+            }
+            if isInsideCacheRoot(torrent.outputFolder) || matchesEntry {
+                activeTorrentIDsByHash[hash] = torrent.id
+            } else if borrowedDownloadHashes.contains(hash) {
+                borrowedDownloadTorrents.insert(torrent.id)
+            }
+        }
     }
 
     // MARK: - Promotion into persistent Downloads

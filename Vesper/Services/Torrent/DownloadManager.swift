@@ -68,6 +68,10 @@ public final class DownloadManager {
     @ObservationIgnored private var directSources: [String: DirectSource] = [:]
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var didLoadPersistentState = false
+    @ObservationIgnored private var isRecoveringFromEngineRestart = false
+    /// Invoked when an engine health check restarted a dead engine, so the
+    /// owner can repair cross-service state (stream cache, player).
+    @ObservationIgnored var onEngineRestart: (@MainActor () async -> Void)?
 
     public private(set) var downloads: [DownloadItem] = []
     public private(set) var liveTransferStats: [String: DownloadLiveStats] = [:]
@@ -145,6 +149,7 @@ public final class DownloadManager {
         fileName: String? = nil
     ) async throws -> DownloadItem {
         await ensureLoaded()
+        await ensureEngineHealthyForTorrentStart()
 
         let resolvedHash = StreamCacheManager.normalizedInfoHash(infoHash)
             ?? StreamCacheManager.infoHash(fromMagnet: magnetURI)
@@ -344,6 +349,7 @@ public final class DownloadManager {
 
     public func resume(id: String) async throws {
         await ensureLoaded()
+        await ensureEngineHealthyForTorrentStart()
         guard let index = downloads.firstIndex(where: { $0.id == id }) else {
             throw DownloadManagerError.downloadNotFound(id)
         }
@@ -465,6 +471,91 @@ public final class DownloadManager {
         refreshKeepAlive()
     }
 
+    // MARK: - Engine restart recovery
+
+    /// Probes a running engine before starting or resuming a torrent.
+    private func ensureEngineHealthyForTorrentStart() async {
+        guard !isRecoveringFromEngineRestart else { return }
+        let health = await torrentEngine.ensureEngineHealthy()
+        guard health == .restarted else { return }
+        if let onEngineRestart {
+            await onEngineRestart()
+        } else {
+            await recoverAfterEngineRestart()
+        }
+    }
+
+    /// Rebuilds torrent-ID mappings after the engine restarted and resumes
+    /// torrent Downloads that were `.downloading`. Restored torrents come back
+    /// paused under new IDs, so stale IDs are discarded instead of trusted.
+    public func recoverAfterEngineRestart() async {
+        guard !isRecoveringFromEngineRestart else { return }
+        isRecoveringFromEngineRestart = true
+        defer { isRecoveringFromEngineRestart = false }
+        await ensureLoaded()
+
+        guard let managed = try? await torrentEngine.list() else {
+            updatePolling()
+            refreshKeepAlive()
+            return
+        }
+        torrentIDsByDownloadID.removeAll()
+        downloadIDsByTorrentID.removeAll()
+        let downloadingItems = downloads.filter {
+            $0.state == .downloading && $0.magnetURI != nil
+        }
+        for item in downloadingItems {
+            guard let hash = StreamCacheManager.normalizedInfoHash(item.infoHash) else {
+                continue
+            }
+            guard let match = managed.first(where: {
+                $0.infoHash.lowercased() == hash
+                    && matchesDownloadFolder($0.outputFolder, item: item, id: item.id)
+            }) else {
+                // The restored session no longer lists the torrent; let the
+                // normal resume path re-add it from the stored magnet.
+                do {
+                    try await resume(id: item.id)
+                } catch {
+                    await markTorrentDownloadFailed(itemID: item.id, error: error)
+                }
+                continue
+            }
+
+            var status = match
+            if status.paused && !status.finished {
+                do {
+                    try await torrentEngine.resume(torrentID: status.id)
+                    status = try await torrentEngine.status(torrentID: status.id)
+                } catch {
+                    await markTorrentDownloadFailed(itemID: item.id, error: error)
+                    continue
+                }
+            }
+            torrentIDsByDownloadID[item.id] = status.id
+            downloadIDsByTorrentID[status.id] = item.id
+            await apply(status: status, toItemID: item.id)
+        }
+        updatePolling()
+        refreshKeepAlive()
+    }
+
+    private func markTorrentDownloadFailed(itemID id: String, error: Error) async {
+        guard let index = downloads.firstIndex(where: { $0.id == id }),
+              downloads[index].state == .downloading else {
+            return
+        }
+        var updated = downloads[index]
+        updated.state = .failed
+        updated.errorMessage = error.localizedDescription
+        downloads[index] = updated
+        liveTransferStats.removeValue(forKey: id)
+        if let torrentID = torrentIDsByDownloadID.removeValue(forKey: id) {
+            downloadIDsByTorrentID.removeValue(forKey: torrentID)
+        }
+        try? await persist(updated)
+    }
+
     // MARK: - Polling and status application
 
     /// Manually polls all active torrent Downloads. The periodic polling loop
@@ -480,18 +571,11 @@ public final class DownloadManager {
                 let status = try await torrentEngine.status(torrentID: torrentID)
                 await apply(status: status, toItemID: item.id)
             } catch {
-                guard let index = downloads.firstIndex(where: { $0.id == item.id }),
-                      downloads[index].state == .downloading else {
-                    continue
-                }
-                var updated = downloads[index]
-                updated.state = .failed
-                updated.errorMessage = error.localizedDescription
-                downloads[index] = updated
-                liveTransferStats.removeValue(forKey: item.id)
-                torrentIDsByDownloadID.removeValue(forKey: item.id)
-                downloadIDsByTorrentID.removeValue(forKey: torrentID)
-                try? await persist(updated)
+                // A failed lookup usually means the engine restarted and the
+                // old torrent ID is stale. Rebuild from the live session
+                // instead of failing Downloads on a dead ID.
+                await recoverAfterEngineRestart()
+                return
             }
         }
         updatePolling()

@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 struct VesperApp: App {
     @State private var container: AppContainer
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         _container = State(initialValue: AppContainer())
@@ -17,6 +18,10 @@ struct VesperApp: App {
                 .preferredColorScheme(.dark)
                 .task {
                     await container.bootstrap()
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    guard phase == .active else { return }
+                    Task { await container.handleAppBecameActive() }
                 }
                 .fullScreenCover(isPresented: playerPresentedBinding) {
                     if let controller = container.activePlayerController {
