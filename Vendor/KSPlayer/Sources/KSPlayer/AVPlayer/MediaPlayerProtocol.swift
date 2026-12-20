@@ -319,6 +319,9 @@ public extension CMFormatDescription {
 }
 
 func setHttpProxy() {
+    // Vesper: keep loopback hosts in no_proxy so FFmpeg never sends local
+    // engine traffic (127.0.0.1) through a system HTTP proxy.
+    appendLoopbackHostsToNoProxy()
     guard KSOptions.useSystemHTTPProxy else {
         return
     }
@@ -332,4 +335,21 @@ func setHttpProxy() {
     }
     let httpProxy = "http://\(proxyHost):\(proxyPort)"
     setenv("http_proxy", httpProxy, 0)
+}
+
+// Vesper: FFmpeg's HTTP protocol reads http_proxy/no_proxy from the process
+// environment; append loopback hosts to any existing no_proxy list.
+private func appendLoopbackHostsToNoProxy() {
+    let loopbackHosts = ["127.0.0.1", "localhost", "::1", "[::1]"]
+    let current = getenv("no_proxy").map { String(cString: $0) } ?? ""
+    let existing = Set(
+        current.split(separator: ",").map {
+            $0.trimmingCharacters(in: .whitespaces).lowercased()
+        }
+    )
+    let missing = loopbackHosts.filter { !existing.contains($0) }
+    guard !missing.isEmpty else { return }
+    let appended = missing.joined(separator: ",")
+    let updated = current.isEmpty ? appended : "\(current),\(appended)"
+    setenv("no_proxy", updated, 1)
 }

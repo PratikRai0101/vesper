@@ -43,6 +43,13 @@ Every behavior change below is marked with a `// Vesper:` comment in source.
   compares and sets under `stateLock`. Upstream's separate check and set
   could discard a seek requested in between.
 
+## `Sources/KSPlayer/AVPlayer/MediaPlayerProtocol.swift`
+
+- **Loopback bypasses system proxies.** `setHttpProxy()` appends
+  `127.0.0.1`, `localhost`, `::1`, and `[::1]` to FFmpeg's `no_proxy`
+  environment list, so a system HTTP proxy can never capture traffic to the
+  local torrent engine even when `http_proxy` is set.
+
 ## `Sources/KSPlayer/MEPlayer/KSMEPlayer.swift`
 
 - **A paused seek stays paused and shows the new frame.** `seek` records

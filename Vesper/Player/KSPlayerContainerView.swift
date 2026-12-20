@@ -167,7 +167,11 @@ public struct KSPlayerContainerView: UIViewRepresentable {
 
         /// Builds per-playback `KSOptions` tuned for fast startup, keep-alive
         /// Range reuse, and weak-network recovery.
-        static func makePlaybackOptions(startTime: TimeInterval, headers: [String: String]) -> KSOptions {
+        static func makePlaybackOptions(
+            url: URL,
+            startTime: TimeInterval,
+            headers: [String: String]
+        ) -> KSOptions {
             let options = KSOptions()
             // `.plane` selects the AVSampleBufferDisplayLayer rendering path so
             // native PiP and HDR/Dolby Vision stay in one pipeline.
@@ -198,12 +202,25 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             options.formatContextOptions["reconnect_streamed"] = 1
             options.formatContextOptions["reconnect_on_network_error"] = 1
             options.formatContextOptions["reconnect_delay_max"] = 5
-            options.formatContextOptions["rw_timeout"] = 15_000_000
+            // Vesper: the local engine may wait a long time for a season
+            // pack's first piece before sending body bytes, so loopback must
+            // not time out the read; its lifetime is bounded by stop()'s
+            // interrupt callback instead. Remote URLs keep the 15s timeout.
+            if !Self.isLoopbackURL(url) {
+                options.formatContextOptions["rw_timeout"] = 15_000_000
+            }
 
             if !headers.isEmpty {
                 options.appendHeader(headers)
             }
             return options
+        }
+
+        static func isLoopbackURL(_ url: URL) -> Bool {
+            let host = url.host?
+                .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                .lowercased()
+            return host == "127.0.0.1" || host == "localhost" || host == "::1"
         }
 
         private func reportBufferedTime(from layer: KSPlayerLayer) {
@@ -248,7 +265,11 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             cleanupPlayer()
 
             Self.configureGlobalOptions()
-            let options = Self.makePlaybackOptions(startTime: startTime, headers: headers)
+            let options = Self.makePlaybackOptions(
+                url: url,
+                startTime: startTime,
+                headers: headers
+            )
 
             storedCurrentTime = max(0, startTime)
             storedDuration = 0
