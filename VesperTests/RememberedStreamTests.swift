@@ -359,4 +359,67 @@ final class RememberedStreamTests: XCTestCase {
         XCTAssertEqual(controller.availableStreams.map(\.stream.id), [other.id, saved.id])
         await controller.close()
     }
+
+    // MARK: - Start from beginning
+
+    func testStartingFromBeginningKeepsOldPositionUntilSomethingPlays() async throws {
+        let container = try await makeContainer()
+        serve { _ in [] }
+        let stream = direct("Show.S01E01.1080p.WEB")
+        try await remember(remembered(stream, episode: 1), episode: 1, in: container)
+        func saved() -> TimeInterval? { container.profileManager.watchProgress.first?.positionSeconds }
+
+        await container.startPlayback(
+            title: series,
+            episode: episode(1),
+            initialStream: ranked([stream])[0],
+            fromBeginning: true
+        )
+        let first = try XCTUnwrap(container.activePlayerController)
+        XCTAssertEqual(first.resumeTime, 0)
+        await first.close()
+        XCTAssertEqual(saved(), 100)
+
+        await container.startPlayback(
+            title: series,
+            episode: episode(1),
+            initialStream: ranked([stream])[0],
+            fromBeginning: true
+        )
+        let second = try XCTUnwrap(container.activePlayerController)
+        second.updatePlaybackTime(5)
+        await second.close()
+        XCTAssertEqual(saved(), 5)
+    }
+
+    func testAStreamThatCannotStartKeepsTheSavedPosition() async throws {
+        let container = try await makeContainer(isVPNActive: false)
+        serve { _ in [] }
+        // Not a magnet, so preparing it fails.
+        let broken = Vesper.Stream(
+            id: "broken",
+            source: .torrent(magnetURI: "", infoHash: nil, fileIndex: nil, fileName: nil)
+        )
+        try await remember(remembered(direct("Show"), episode: 1), episode: 1, in: container)
+        await container.startPlayback(
+            title: series,
+            episode: episode(1),
+            initialStream: ranked([broken])[0]
+        )
+        let controller = try XCTUnwrap(container.activePlayerController)
+        XCTAssertNotNil(controller.errorMessage)
+        await controller.close()
+        XCTAssertEqual(container.profileManager.watchProgress.first?.positionSeconds, 100)
+    }
+
+    func testMarkWatchedCompletesProgress() async throws {
+        let container = try await makeContainer()
+        try await remember(remembered(direct("Show"), episode: 1), episode: 1, in: container)
+        let progress = try XCTUnwrap(container.profileManager.watchProgress.first)
+        try await container.profileManager.markWatched(progress)
+        let watched = try XCTUnwrap(container.profileManager.watchProgress.first)
+        XCTAssertTrue(watched.isCompleted)
+        XCTAssertEqual(watched.positionSeconds, 1_000)
+        XCTAssertEqual(container.profileManager.watchProgress.count, 1)
+    }
 }

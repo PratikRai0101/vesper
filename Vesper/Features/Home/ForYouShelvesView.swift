@@ -6,6 +6,10 @@ import SwiftUI
 /// Cached shelves appear instantly, then refresh quietly; failures hide the
 /// section without blocking Home or leaving a spinner running.
 struct ForYouShelvesView: View {
+    /// The Next Up item whose Stream is being looked for.
+    var startingID: String?
+    let onPlayNextUp: (NextUpItem) -> Void
+
     @Environment(AppContainer.self) private var container
     @Environment(AppRouter.self) private var router
     @Environment(\.scenePhase) private var scenePhase
@@ -75,7 +79,9 @@ struct ForYouShelvesView: View {
                         ForYouNextUpShelf(
                             items: display.nextUp,
                             libraryIDs: libraryIDSet,
-                            onSelect: { router.push($0.series) },
+                            startingID: startingID,
+                            onPlay: onPlayNextUp,
+                            onDetails: { router.push($0.series) },
                             onToggleLibrary: toggleLibrary,
                             onMoreLike: { moreLikeTitle = $0 },
                             onNotInterested: notInterested,
@@ -437,7 +443,9 @@ private struct ForYouTitleCard: View {
 private struct ForYouNextUpShelf: View {
     let items: [NextUpItem]
     let libraryIDs: Set<String>
-    let onSelect: (NextUpItem) -> Void
+    let startingID: String?
+    let onPlay: (NextUpItem) -> Void
+    let onDetails: (NextUpItem) -> Void
     let onToggleLibrary: (Title) -> Void
     let onMoreLike: (Title) -> Void
     let onNotInterested: (Title) -> Void
@@ -458,12 +466,18 @@ private struct ForYouNextUpShelf: View {
                 LazyHStack(alignment: .top, spacing: 16) {
                     ForEach(items) { item in
                         Button {
-                            onSelect(item)
+                            onPlay(item)
                         } label: {
                             card(item)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityHint("Plays right away. Touch and hold for more options.")
                         .contextMenu {
+                            Button {
+                                onDetails(item)
+                            } label: {
+                                Label("Go to Series", systemImage: "info.circle")
+                            }
                             Button {
                                 onToggleLibrary(item.series)
                             } label: {
@@ -517,10 +531,7 @@ private struct ForYouNextUpShelf: View {
                     HStack(spacing: 6) {
                         VesperBadge(text: item.episodeTag, tint: VesperTheme.accent, onArtwork: true)
                         Spacer()
-                        Image(systemName: "play.circle.fill")
-                            .font(.system(size: 26, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.92))
-                            .shadow(color: .black.opacity(0.5), radius: 6, x: 0, y: 2)
+                        CardPlayIcon(isStarting: startingID == item.id)
                     }
                     Spacer(minLength: 18)
                     Text("After \(item.lastWatchedLabel)")

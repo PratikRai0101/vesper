@@ -12,6 +12,7 @@ struct StreamPickerContext: Identifiable, Hashable {
     let nextEpisode: Episode?
     let purpose: StreamPickerPurpose
     var initialMessage: String? = nil
+    var fromBeginning = false
 }
 
 struct PendingPlayback {
@@ -20,6 +21,7 @@ struct PendingPlayback {
     let nextEpisode: Episode?
     let stream: RankedStream
     let availableStreams: [RankedStream]
+    var fromBeginning = false
 }
 
 private enum DownloadRowState: Equatable {

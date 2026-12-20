@@ -9,7 +9,9 @@ struct HomeView: View {
     @State private var continueItems: [ContinueWatchingEntry] = []
 
     @State private var isLoadingStremio = false
-    @State private var isAggregatingTitleID: String?
+    /// The banner Title or card whose Stream is being looked for.
+    @State private var startingID: String?
+    @State private var startTask: Task<Void, Never>?
     @State private var resolvingPreviewID: String?
     @State private var stremioAlertMessage: String?
 
@@ -94,14 +96,14 @@ struct HomeView: View {
                     HeroSpotlightView(
                         titles: hero,
                         libraryIDs: libraryIDs,
-                        onPlay: { handleHeroPlay($0) },
+                        onPlay: { play($0, id: $0.id) },
                         onDetails: { router.push($0) },
                         onToggleLibrary: { toggleLibrary($0) }
                     )
                 }
 
                 VStack(alignment: .leading, spacing: 28) {
-                    if isAggregatingTitleID != nil {
+                    if let startingID, hero.contains(where: { $0.id == startingID }) {
                         HStack(spacing: 10) {
                             ProgressView().tint(VesperTheme.accent)
                             Text("Finding the best Stream…")
@@ -112,11 +114,23 @@ struct HomeView: View {
 
                     ContinueWatchingRow(
                         entries: continueItems,
-                        onSelect: { entry in router.push(entry.title) },
+                        startingID: startingID,
+                        onPlay: { play($0) },
+                        onStartFromBeginning: { play($0, fromBeginning: true) },
+                        onMarkWatched: { entry in
+                            Task { try? await container.profileManager.markWatched(entry.progress) }
+                        },
+                        onDetails: { router.push($0.title) },
                         onRemove: { entry in removeWatchProgress(entry) }
                     )
 
-                    ForYouShelvesView()
+                    ForYouShelvesView(startingID: startingID) { item in
+                        play(
+                            item.series,
+                            id: item.id,
+                            episode: (item.seasonNumber, item.episodeNumber)
+                        )
+                    }
                     // Home discovery shelves are inserted directly below
                     // Continue Watching. Keep new rows anchored here.
                     DownloadShelfRow(
@@ -195,6 +209,7 @@ struct HomeView: View {
             await loadStremioShelves()
             await loadContinueWatching()
         }
+        .onDisappear(perform: cancelStart)
         .sheet(item: $pickerContext, onDismiss: launchPendingPickerPlayback) { context in
             StreamPickerSheet(context: context) { stream, available in
                 pendingPickerPlayback = PendingPlayback(
@@ -202,7 +217,8 @@ struct HomeView: View {
                     episode: context.episode,
                     nextEpisode: context.nextEpisode,
                     stream: stream,
-                    availableStreams: available
+                    availableStreams: available,
+                    fromBeginning: context.fromBeginning
                 )
                 pickerContext = nil
             }
@@ -507,48 +523,77 @@ struct HomeView: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let imdbID, !imdbID.isEmpty { return title }
         guard !tmdbKey.isEmpty, title.tmdbID > 0 else { return title }
-        if let details = try? await container.tmdbClient.titleDetails(
-            tmdbID: title.tmdbID,
-            kind: title.kind
-        ) {
-            return details.title
+        let client = container.tmdbClient
+        let details = await AppContainer.value(within: 4) {
+            try? await client.titleDetails(tmdbID: title.tmdbID, kind: title.kind)
         }
-        return title
+        return details??.title ?? title
     }
 
-    private func handleHeroPlay(_ title: Title) {
-        if title.kind == .series {
-            router.push(title)
-            return
+    private func play(_ entry: ContinueWatchingEntry, fromBeginning: Bool = false) {
+        var episode: (season: Int, number: Int)?
+        if case .episode(_, let season, let number) = entry.progress.target {
+            episode = (season, number)
         }
-        guard isAggregatingTitleID == nil else { return }
-        let startsWithoutPicker = container.startsWithoutPicker(title: title, episode: nil)
-        isAggregatingTitleID = title.id
-        Task {
-            let targetTitle = await resolvePlayableTitle(title)
-            let start = startsWithoutPicker
-                ? await container.prepareStreamStart(title: targetTitle, episode: nil)
-                : StreamStart(outcome: .openPicker(message: nil))
-            isAggregatingTitleID = nil
+        play(entry.title, id: entry.id, episode: episode, fromBeginning: fromBeginning)
+    }
+
+    /// Starts playing with the Stream used before, or asks for one when there
+    /// is none. Tapping again while it is looking stops it.
+    private func play(
+        _ title: Title,
+        id: String,
+        episode: (season: Int, number: Int)? = nil,
+        fromBeginning: Bool = false
+    ) {
+        let isRepeatedTap = startingID == id
+        cancelStart()
+        guard !isRepeatedTap else { return }
+        startingID = id
+        startTask = Task {
+            let title = await resolvePlayableTitle(title)
+            let target = await container.playTarget(for: title, episode: episode)
             guard !Task.isCancelled else { return }
+            guard let target else {
+                // Every Episode so far has been watched.
+                startingID = nil
+                router.push(title)
+                return
+            }
+            let start = await container.prepareStreamStart(title: title, episode: target.episode)
+            guard !Task.isCancelled else { return }
+            startingID = nil
             switch start.outcome {
             case .autoPlay(let stream, let available):
-                await container.startPlayback(
-                    title: targetTitle,
-                    initialStream: stream,
-                    availableStreams: available,
-                    search: start.search
-                )
+                // Its own task, so leaving Home can't interrupt it.
+                Task {
+                    await container.startPlayback(
+                        title: title,
+                        episode: target.episode,
+                        nextEpisode: target.nextEpisode,
+                        initialStream: stream,
+                        availableStreams: available,
+                        search: start.search,
+                        fromBeginning: fromBeginning
+                    )
+                }
             case .openPicker(let message):
                 pickerContext = StreamPickerContext(
-                    title: targetTitle,
-                    episode: nil,
-                    nextEpisode: nil,
+                    title: title,
+                    episode: target.episode,
+                    nextEpisode: target.nextEpisode,
                     purpose: .play,
-                    initialMessage: message
+                    initialMessage: message,
+                    fromBeginning: fromBeginning
                 )
             }
         }
+    }
+
+    private func cancelStart() {
+        startTask?.cancel()
+        startTask = nil
+        startingID = nil
     }
 
     private func launchPendingPickerPlayback() {
@@ -560,7 +605,8 @@ struct HomeView: View {
                 episode: pending.episode,
                 nextEpisode: pending.nextEpisode,
                 initialStream: pending.stream,
-                availableStreams: pending.availableStreams
+                availableStreams: pending.availableStreams,
+                fromBeginning: pending.fromBeginning
             )
         }
     }
