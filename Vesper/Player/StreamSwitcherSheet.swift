@@ -98,6 +98,10 @@ struct StreamSwitcherSheet: View {
                             Label("Blocked by P2P guard", systemImage: "lock.fill")
                                 .foregroundStyle(.orange)
                         }
+                        if ranked.opensWebPage {
+                            Label("Web page, won't play", systemImage: "globe")
+                                .foregroundStyle(.orange)
+                        }
                         if isSwitching {
                             ProgressView()
                                 .controlSize(.mini)

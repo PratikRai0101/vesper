@@ -146,6 +146,8 @@ public final class PlayerController {
     @ObservationIgnored private let syncCoordinator: SyncCoordinator?
     @ObservationIgnored private let torrentEngine: TorrentEngineProtocol?
     @ObservationIgnored private let subtitleSession: URLSession
+    @ObservationIgnored private let webPageLinks: WebPageLinks?
+    @ObservationIgnored private let webPageCheckDelay: TimeInterval
     @ObservationIgnored private let torrentPollInterval: TimeInterval
     @ObservationIgnored private let progressCheckpointInterval: TimeInterval
     @ObservationIgnored public let seekCoalesceInterval: TimeInterval
@@ -246,6 +248,10 @@ public final class PlayerController {
     @ObservationIgnored private var pendingRelativeSeekTask: Task<Void, Never>?
     @ObservationIgnored private var recoveryTask: Task<Void, Never>?
     @ObservationIgnored private var recoveryAttempts = 0
+    @ObservationIgnored private var webPageCheck: Task<Void, Never>?
+    /// The error card says the link is a web page; later engine callbacks for
+    /// the same load must not replace it or reconnect.
+    @ObservationIgnored private var stoppedAtWebPage = false
     /// Bumped whenever a new prepare starts or the session closes/switches so
     /// an in-flight re-prepare never installs stale playback.
     @ObservationIgnored private var playbackGeneration: UInt64 = 0
@@ -271,7 +277,7 @@ public final class PlayerController {
 
     // @inline(never): see BackgroundDownloadKeepAlive.init for why.
     @inline(never)
-    public init(
+    init(
         title: Title,
         episode: Episode? = nil,
         nextEpisode: Episode? = nil,
@@ -293,6 +299,8 @@ public final class PlayerController {
         recoveryBackoffBase: TimeInterval = 1.0,
         maxRecoveryAttempts: Int = 2,
         torrentStallLimit: TimeInterval = 90,
+        webPageLinks: WebPageLinks? = nil,
+        webPageCheckDelay: TimeInterval = 4,
         deviceLanguages: [String] = Locale.preferredLanguages,
         initialSubtitleChoice: SubtitleChoice? = nil
     ) {
@@ -314,6 +322,8 @@ public final class PlayerController {
         self.syncCoordinator = syncCoordinator
         self.torrentEngine = torrentEngine
         self.subtitleSession = subtitleSession
+        self.webPageLinks = webPageLinks
+        self.webPageCheckDelay = max(0, webPageCheckDelay)
         self.torrentPollInterval = max(0.005, torrentPollInterval)
         self.progressCheckpointInterval = max(0.1, progressCheckpointInterval)
         self.seekCoalesceInterval = max(0, seekCoalesceInterval)
@@ -639,6 +649,7 @@ public final class PlayerController {
         isClosed = true
         playbackGeneration &+= 1
         isPreparingForViewer = false
+        cancelWebPageCheck()
         cancelPendingRelativeSeek()
         cancelRecovery()
         isRecoveringFromDrop = false
@@ -673,6 +684,7 @@ public final class PlayerController {
         guard !isClosed else { return }
         guard newStream.stream.id != currentStream.stream.id else { return }
 
+        cancelWebPageCheck()
         cancelPendingRelativeSeek()
         cancelRecovery()
         isRecoveringFromDrop = false
@@ -727,6 +739,7 @@ public final class PlayerController {
 
         playbackGeneration &+= 1
         let generation = playbackGeneration
+        cancelWebPageCheck()
         cancelPendingRelativeSeek()
         cancelRecovery()
         isRecoveringFromDrop = false
@@ -1038,7 +1051,7 @@ public final class PlayerController {
             }
         }
         if isPlaying, isBuffering != true {
-            if !hasPlayedCurrentStream { hasPlayedCurrentStream = true }
+            noteVideoPlayed()
             markPlaybackRecoveredIfNeeded()
             // Whatever path got playback running again (seek, reconnect,
             // viewer retry), the error card must clear as soon as playback is
@@ -1066,6 +1079,8 @@ public final class PlayerController {
             isPlaying = false
             return
         }
+        guard !stoppedAtWebPage else { return }
+        checkForWebPage(after: 0)
         // A retry is already queued for this failure; ignore duplicate
         // callbacks (e.g. `.error` state followed by `finish(error:)`).
         guard recoveryTask == nil else { return }
@@ -1082,6 +1097,70 @@ public final class PlayerController {
         isBuffering = false
         isPlaying = false
         bufferedTime = currentTime
+    }
+
+    private func noteVideoPlayed() {
+        guard !hasPlayedCurrentStream else { return }
+        hasPlayedCurrentStream = true
+        cancelWebPageCheck()
+        guard let webPageLinks, let url = currentStream.stream.webURL,
+              webPageLinks.contains(url) else { return }
+        webPageLinks.forget(url)
+        markWebPageStreams()
+    }
+
+    // MARK: - Links that open a web page
+
+    private func cancelWebPageCheck() {
+        webPageCheck?.cancel()
+        webPageCheck = nil
+        stoppedAtWebPage = false
+    }
+
+    /// Looks at what a direct link serves once it has failed, or has shown
+    /// nothing for a while. A web page never becomes a video, so it ends the
+    /// reconnects.
+    private func checkForWebPage(after delay: TimeInterval) {
+        guard let webPageLinks, !isClosed, !hasPlayedCurrentStream,
+              let url = currentStream.stream.webURL else { return }
+        let streamID = currentStream.stream.id
+        let requestHeaders = currentStream.stream.headers
+        webPageCheck?.cancel()
+        webPageCheck = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled,
+                  await webPageLinks.opensWebPage(url, headers: requestHeaders),
+                  !Task.isCancelled, let self,
+                  !self.isClosed, !self.hasPlayedCurrentStream,
+                  self.currentStream.stream.id == streamID else { return }
+            webPageLinks.remember(url)
+            self.markWebPageStreams()
+            self.stopAtWebPage()
+        }
+    }
+
+    private func stopAtWebPage() {
+        stoppedAtWebPage = true
+        cancelPendingRelativeSeek()
+        cancelRecovery()
+        isRecoveringFromDrop = false
+        recoveryAttempts = 0
+        presentPlaybackError(PlaybackErrorPresentation(kind: .webPage))
+        isBuffering = false
+        isPlaying = false
+        bufferedTime = currentTime
+        engine?.stop()
+    }
+
+    private func markWebPageStreams() {
+        guard let webPageLinks else { return }
+        func marked(_ ranked: RankedStream) -> RankedStream {
+            var ranked = ranked
+            ranked.opensWebPage = ranked.stream.webURL.map(webPageLinks.contains) ?? false
+            return ranked
+        }
+        currentStream = marked(currentStream)
+        availableStreams = availableStreams.map(marked)
     }
 
     private func presentPlaybackError(_ error: Error) {
@@ -1135,7 +1214,7 @@ public final class PlayerController {
         let didAdvance = clamped > currentTime + 0.000_001
         currentTime = clamped
         if didAdvance {
-            if !hasPlayedCurrentStream { hasPlayedCurrentStream = true }
+            noteVideoPlayed()
             // Time advancing is proof playback is actually running, so clear
             // any error card even if state callbacks lag behind.
             clearPlaybackError()
@@ -1770,6 +1849,7 @@ public final class PlayerController {
         activate(prepared)
         engine?.setExpectedFileSize(prepared.torrent?.fileSizeBytes ?? 0)
         engine?.load(url: prepared.url, headers: prepared.headers, startTime: startAt)
+        checkForWebPage(after: webPageCheckDelay)
         if pausedByViewer { holdPausedAfterReload() }
     }
 

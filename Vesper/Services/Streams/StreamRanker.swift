@@ -7,6 +7,8 @@ public struct RankedStream: Sendable, Equatable {
     public var guardDecision: P2PGuardDecision
     public var isLocalDownload: Bool
     public var score: Int
+    /// Links like this one opened a web page instead of a video.
+    public var opensWebPage: Bool
 
     public var isAllowed: Bool { guardDecision.isAllowed }
 
@@ -14,12 +16,24 @@ public struct RankedStream: Sendable, Equatable {
         stream: Stream,
         guardDecision: P2PGuardDecision,
         isLocalDownload: Bool,
-        score: Int
+        score: Int,
+        opensWebPage: Bool = false
     ) {
+        self.opensWebPage = opensWebPage
         self.stream = stream
         self.guardDecision = guardDecision
         self.isLocalDownload = isLocalDownload
         self.score = score
+    }
+}
+
+extension Stream {
+    /// The address of a direct link on the internet; nil for torrents and
+    /// local files.
+    var webURL: URL? {
+        guard case .direct(let url) = source,
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+        return url
     }
 }
 
@@ -31,7 +45,11 @@ public struct StreamRanker: Sendable {
         self.networkGuard = networkGuard
     }
 
-    public func rank(candidates: [Stream], settings: AppSettings) -> [RankedStream] {
+    public func rank(
+        candidates: [Stream],
+        settings: AppSettings,
+        opensWebPage: (URL) -> Bool = { _ in false }
+    ) -> [RankedStream] {
         let deduplicated = deduplicate(candidates)
         let ranked = deduplicated.map { stream -> RankedStream in
             let isLocal = Self.isLocalDownload(stream)
@@ -41,10 +59,12 @@ public struct StreamRanker: Sendable {
                 stream: stream,
                 guardDecision: decision,
                 isLocalDownload: isLocal,
-                score: score
+                score: score,
+                opensWebPage: stream.webURL.map(opensWebPage) ?? false
             )
         }
         return ranked.sorted { lhs, rhs in
+            if lhs.opensWebPage != rhs.opensWebPage { return rhs.opensWebPage }
             if lhs.score != rhs.score { return lhs.score > rhs.score }
             if lhs.isLocalDownload != rhs.isLocalDownload { return lhs.isLocalDownload }
             let lhsSeeders = lhs.stream.seeders ?? -1
@@ -55,9 +75,10 @@ public struct StreamRanker: Sendable {
     }
 
     /// Instant Auto-Play picks the highest-ranked stream that the network
-    /// guard allows, automatically skipping VPN/Wi-Fi-blocked torrents.
+    /// guard allows, automatically skipping VPN/Wi-Fi-blocked torrents and
+    /// links known to open a web page.
     public func pickAutoPlayStream(from ranked: [RankedStream]) -> RankedStream? {
-        let allowed = ranked.filter { $0.guardDecision.isAllowed }
+        let allowed = ranked.filter { $0.guardDecision.isAllowed && !$0.opensWebPage }
         guard !allowed.isEmpty else { return nil }
         return allowed.enumerated().max { lhs, rhs in
             if lhs.element.score != rhs.element.score {

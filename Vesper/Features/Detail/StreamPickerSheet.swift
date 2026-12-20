@@ -312,6 +312,9 @@ struct StreamPickerSheet: View {
                         if isLocal {
                             metaItem(icon: "checkmark.circle.fill", text: "On this iPad")
                         }
+                        if ranked.opensWebPage {
+                            metaItem(icon: "globe", text: "Web page, won't play")
+                        }
                         Spacer(minLength: 0)
                     }
                 }

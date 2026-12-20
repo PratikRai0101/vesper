@@ -60,6 +60,11 @@ enum StreamStartPolicy {
                     message: "All P2P Streams are blocked by P2P safety settings. \(detail)"
                 )
             }
+            if rankedStreams.contains(where: \.opensWebPage) {
+                return .openPicker(
+                    message: "The only Streams found are links that open a web page instead of a video."
+                )
+            }
             return .openPicker(message: "No playable Stream is currently allowed.")
         }
     }
@@ -136,6 +141,7 @@ final class AppContainer {
     let downloadManager: DownloadManager
     let p2pGuard: P2PNetworkGuard
     let streamAggregator: StreamAggregator
+    let webPageLinks: WebPageLinks
     let skipSegmentResolver: SkipSegmentResolver
     private(set) var syncCoordinator: SyncCoordinator
 
@@ -291,6 +297,7 @@ final class AppContainer {
         self.downloadManager = downloader
         self.p2pGuard = guardInstance
         self.streamAggregator = aggregator
+        self.webPageLinks = WebPageLinks(directory: store.baseDirectory)
         self.skipSegmentResolver = skipSegmentResolver
         self.syncCoordinator = coordinator
         self.trackerConfiguration = config
@@ -745,7 +752,8 @@ final class AppContainer {
     func rankStreams(_ candidates: [Stream]) -> [RankedStream] {
         StreamRanker(networkGuard: p2pGuard).rank(
             candidates: candidates,
-            settings: profileManager.settings
+            settings: profileManager.settings,
+            opensWebPage: webPageLinks.contains
         )
     }
 
@@ -795,6 +803,7 @@ final class AppContainer {
             stremioClient: stremioClient,
             syncCoordinator: syncCoordinator,
             torrentEngine: torrentEngine,
+            webPageLinks: webPageLinks,
             initialSubtitleChoice: initialSubtitleChoice
         )
         activePlayerController = controller

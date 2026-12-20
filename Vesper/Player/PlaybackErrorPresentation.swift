@@ -16,6 +16,8 @@ public enum PlaybackErrorKind: String, Equatable, Sendable {
     case noPeers
     /// People share the torrent, but no data has arrived.
     case stalledTorrent
+    /// A direct link that leads to a web page.
+    case webPage
     case other
 
     public var plainMessage: String {
@@ -38,6 +40,8 @@ public enum PlaybackErrorKind: String, Equatable, Sendable {
             return "Nobody seems to be sharing this video right now. Try again later or choose another Stream."
         case .stalledTorrent:
             return "The people sharing this video aren't sending any data. Try again or choose another Stream."
+        case .webPage:
+            return "This link opens a web page, not a video. Choose another Stream."
         case .other:
             return "Something went wrong while playing this Stream."
         }
