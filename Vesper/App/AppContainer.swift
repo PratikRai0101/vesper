@@ -780,7 +780,8 @@ final class AppContainer {
         initialStream: RankedStream,
         availableStreams: [RankedStream] = [],
         initialSubtitleChoice: SubtitleChoice? = nil,
-        search: StreamSearch? = nil
+        search: StreamSearch? = nil,
+        fromBeginning: Bool = false
     ) async {
         let previous = activePlayerController
         let controller = PlayerController(
@@ -799,7 +800,8 @@ final class AppContainer {
             torrentEngine: torrentEngine,
             webPageLinks: webPageLinks,
             playbackLog: playbackLog,
-            initialSubtitleChoice: initialSubtitleChoice
+            initialSubtitleChoice: initialSubtitleChoice,
+            startsFromBeginning: fromBeginning
         )
         activePlayerController = controller
         if let search { finish(search, for: controller) }

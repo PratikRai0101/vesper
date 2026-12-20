@@ -148,6 +148,7 @@ public final class PlayerController {
     @ObservationIgnored private let subtitleSession: URLSession
     @ObservationIgnored private let webPageLinks: WebPageLinks?
     @ObservationIgnored private let webPageCheckDelay: TimeInterval
+    @ObservationIgnored private let startsFromBeginning: Bool
     @ObservationIgnored private let playbackLog: PlaybackLog?
     @ObservationIgnored private var lastLoadAt: Date?
     @ObservationIgnored private var lastLogWrite: Task<Void, Never>?
@@ -306,7 +307,8 @@ public final class PlayerController {
         webPageCheckDelay: TimeInterval = 4,
         playbackLog: PlaybackLog? = nil,
         deviceLanguages: [String] = Locale.preferredLanguages,
-        initialSubtitleChoice: SubtitleChoice? = nil
+        initialSubtitleChoice: SubtitleChoice? = nil,
+        startsFromBeginning: Bool = false
     ) {
         self.title = title
         self.episode = episode
@@ -338,6 +340,7 @@ public final class PlayerController {
         self.torrentStallLimit = max(0.001, torrentStallLimit)
         self.deviceLanguages = deviceLanguages
         self.manualSubtitleChoice = initialSubtitleChoice
+        self.startsFromBeginning = startsFromBeginning
     }
 
     // MARK: - Derived state
@@ -539,6 +542,8 @@ public final class PlayerController {
         }
         profileID = profileManager.activeProfileID
         loadSavedResumePosition()
+        // Closing saves the current time, also when the Stream never starts.
+        currentTime = resumeTime
 
         duration = estimatedDuration
         guard await prepareAndInstall(currentStream, startAt: resumeTime, generation: generation) else {
@@ -1770,7 +1775,7 @@ public final class PlayerController {
     // MARK: - Watch Progress
 
     private func loadSavedResumePosition() {
-        guard let profileID else {
+        guard let profileID, !startsFromBeginning else {
             resumeTime = 0
             lastCheckpointTime = 0
             return
@@ -1798,6 +1803,8 @@ public final class PlayerController {
     private func persistWatchProgress(isCompleted: Bool? = nil) async -> WatchProgress? {
         guard let profileID else { return nil }
         let position = max(0, currentTime)
+        // Nothing played, so the position from before still counts.
+        if startsFromBeginning, position == 0 { return nil }
         let total = effectiveDuration
         let completed = isCompleted
             ?? (didReachEnd || (total > 0 && position >= total * 0.9))

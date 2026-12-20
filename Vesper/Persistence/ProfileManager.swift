@@ -254,6 +254,15 @@ public final class ProfileManager {
         return progress
     }
 
+    /// Marks what this Watch Progress belongs to as watched to the end.
+    public func markWatched(_ progress: WatchProgress) async throws {
+        var watched = progress
+        watched.positionSeconds = progress.durationSeconds
+        watched.isCompleted = true
+        watched.updatedAt = Date()
+        try await upsertWatchProgress(watched)
+    }
+
     public func removeWatchProgress(target: WatchTarget) async throws {
         try await ensureBootstrapped()
         guard let profileID = activeProfileID else {
