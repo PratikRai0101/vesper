@@ -624,7 +624,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
         public func player(layer: KSPlayerLayer, finish error: Error?) {
             guard layer === playerLayer else { return }
             if let error {
-                controller?.handlePlaybackError(error.localizedDescription)
+                controller?.handlePlaybackError(error)
             }
         }
 

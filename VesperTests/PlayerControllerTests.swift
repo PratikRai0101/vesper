@@ -838,7 +838,8 @@ final class PlayerControllerTests: XCTestCase {
         mock: MockPlayerEngine,
         runtimeMinutes: Int? = 120,
         seekCoalesceInterval: TimeInterval = 0.22,
-        recoveryBackoffBase: TimeInterval = 1.0
+        recoveryBackoffBase: TimeInterval = 1.0,
+        maxRecoveryAttempts: Int = 2
     ) -> PlayerController {
         let controller = PlayerController(
             title: makeTitle(runtimeMinutes: runtimeMinutes),
@@ -848,7 +849,8 @@ final class PlayerControllerTests: XCTestCase {
             backgroundKeepAlive: keepAlive,
             torrentPollInterval: 0.01,
             seekCoalesceInterval: seekCoalesceInterval,
-            recoveryBackoffBase: recoveryBackoffBase
+            recoveryBackoffBase: recoveryBackoffBase,
+            maxRecoveryAttempts: maxRecoveryAttempts
         )
         controller.attachEngine(mock)
         return controller
@@ -1004,7 +1006,9 @@ final class PlayerControllerTests: XCTestCase {
         // Failures before playback has started never auto-recover.
         controller.handlePlaybackError("Early failure")
         XCTAssertFalse(controller.isRecoveringFromDrop)
-        XCTAssertEqual(controller.errorMessage, "Early failure")
+        let earlyFailure = PlaybackErrorMapper.presentation(forTechnicalMessage: "Early failure")
+        XCTAssertEqual(controller.errorMessage, earlyFailure.message)
+        XCTAssertEqual(controller.errorDetail, "Early failure")
 
         await controller.start()
         XCTAssertNil(controller.errorMessage)
@@ -1045,7 +1049,9 @@ final class PlayerControllerTests: XCTestCase {
         XCTAssertFalse(controller.isRecoveringFromDrop)
         XCTAssertFalse(controller.isBuffering)
         XCTAssertFalse(controller.isPlaying)
-        XCTAssertEqual(controller.errorMessage, "Playback failed.")
+        let terminalFailure = PlaybackErrorMapper.presentation(forTechnicalMessage: "Playback failed.")
+        XCTAssertEqual(controller.errorMessage, terminalFailure.message)
+        XCTAssertEqual(controller.errorDetail, "Playback failed.")
         try? await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertEqual(mock.loadCount, 3, "No further reloads after the terminal error")
 
@@ -1094,6 +1100,156 @@ final class PlayerControllerTests: XCTestCase {
 
         await controller.close()
         XCTAssertFalse(controller.isRecoveringFromDrop)
+    }
+
+    // MARK: - Error card & Try Again
+
+    func testStickyErrorClearsAsSoonAsPlaybackActuallyRuns() async throws {
+        let torrentEngine = FakeTorrentEngine()
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: torrentEngine, profileManager: profileManager)
+        let (keepAlive, _) = makeKeepAlive()
+        let mock = MockPlayerEngine()
+        let controller = makePlaybackController(
+            profileManager: profileManager,
+            cache: cache,
+            keepAlive: keepAlive,
+            mock: mock,
+            runtimeMinutes: 120,
+            maxRecoveryAttempts: 0
+        )
+        await controller.start()
+        controller.play()
+        controller.updatePlaybackTime(120, duration: 7200)
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+
+        controller.handlePlaybackError("avformat can't open input")
+        XCTAssertEqual(controller.errorMessage, PlaybackErrorKind.other.plainMessage)
+        XCTAssertEqual(controller.errorDetail, "avformat can't open input")
+        XCTAssertFalse((controller.errorMessage ?? "").contains("avformat"))
+
+        // A playing-but-buffering callback is not proof playback recovered.
+        controller.handleEngineState(isPlaying: true, isBuffering: true)
+        XCTAssertNotNil(controller.errorMessage)
+
+        // Playing and not buffering clears the card.
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertNil(controller.errorDetail)
+
+        // Time advancing also clears it, since engine state callbacks may lag.
+        controller.handlePlaybackError("Connection refused")
+        XCTAssertEqual(controller.errorMessage, PlaybackErrorKind.connectionRefused.plainMessage)
+        controller.updatePlaybackTime(121, duration: 7200)
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertNil(controller.errorDetail)
+
+        // Repeating the same timestamp is not progress and leaves the card up.
+        controller.handlePlaybackError("Connection refused")
+        XCTAssertNotNil(controller.errorMessage)
+        controller.updatePlaybackTime(121, duration: 7200)
+        XCTAssertNotNil(controller.errorMessage)
+
+        await controller.close()
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertNil(controller.errorDetail)
+    }
+
+    func testTryAgainRePreparesDirectStreamAtSamePosition() async throws {
+        let torrentEngine = FakeTorrentEngine()
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: torrentEngine, profileManager: profileManager)
+        let (keepAlive, _) = makeKeepAlive()
+        let mock = MockPlayerEngine()
+        let controller = makePlaybackController(
+            profileManager: profileManager,
+            cache: cache,
+            keepAlive: keepAlive,
+            mock: mock,
+            runtimeMinutes: 120,
+            maxRecoveryAttempts: 0
+        )
+        await controller.start()
+        controller.play()
+        controller.updatePlaybackTime(300, duration: 7200)
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+
+        controller.handlePlaybackError("The request timed out.")
+        XCTAssertEqual(controller.errorMessage, PlaybackErrorKind.timedOut.plainMessage)
+        XCTAssertFalse(controller.isPlaying)
+
+        await controller.retryPlayback()
+
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertNil(controller.errorDetail)
+        XCTAssertEqual(mock.loadCount, 2)
+        XCTAssertEqual(mock.loadedURL, URL(string: "https://cdn.example.com/movie.mp4"))
+        XCTAssertEqual(mock.loadedStartTime, 300, accuracy: 0.0001)
+        XCTAssertEqual(controller.currentTime, 300, accuracy: 0.0001)
+        XCTAssertEqual(mock.stopCount, 1)
+        XCTAssertTrue(controller.isBuffering)
+        XCTAssertFalse(controller.isPlaying)
+
+        await controller.close()
+    }
+
+    func testTryAgainRePreparesTorrentStreamWithFreshURL() async throws {
+        let torrentEngine = FakeTorrentEngine()
+        let file = TorrentFile(index: 0, name: "Movie.2024.1080p.mkv", length: 1_000_000_000)
+        await torrentEngine.configure(files: [file], totalBytes: 1_000_000_000)
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: torrentEngine, profileManager: profileManager)
+        let (keepAlive, _) = makeKeepAlive()
+        let mock = MockPlayerEngine()
+        let hash = String(repeating: "a", count: 40)
+        let stream = TorrentTestSupport.torrentStream(id: "torrent-a", infoHash: hash)
+        let rankedStream = ranked(stream)
+        let controller = PlayerController(
+            title: makeTitle(runtimeMinutes: 120),
+            initialStream: rankedStream,
+            availableStreams: [rankedStream],
+            profileManager: profileManager,
+            streamCacheManager: cache,
+            backgroundKeepAlive: keepAlive,
+            torrentEngine: torrentEngine,
+            torrentPollInterval: 0.01,
+            recoveryBackoffBase: 0.02,
+            maxRecoveryAttempts: 0
+        )
+        controller.attachEngine(mock)
+        await controller.start()
+        XCTAssertEqual(controller.activeTorrentID, 1)
+        XCTAssertEqual(
+            mock.loadedURL?.absoluteString,
+            "http://127.0.0.1:45678/torrents/1/stream/0"
+        )
+
+        controller.play()
+        controller.updatePlaybackTime(300, duration: 7200)
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+
+        // After an engine restart the torrent has a new ID, so the old stream
+        // URL must never be reused.
+        await torrentEngine.simulateRestartPreservingTorrents()
+        controller.handlePlaybackError("avformat can't open input")
+        XCTAssertNotNil(controller.errorMessage)
+
+        await controller.retryPlayback()
+
+        let streamURLCalls = await torrentEngine.streamURLCalls
+        XCTAssertEqual(streamURLCalls.map(\.torrentID), [1, 2])
+        XCTAssertEqual(controller.activeTorrentID, 2)
+        XCTAssertEqual(
+            mock.loadedURL?.absoluteString,
+            "http://127.0.0.1:45678/torrents/2/stream/0"
+        )
+        XCTAssertEqual(mock.loadedStartTime, 300, accuracy: 0.0001)
+        XCTAssertEqual(controller.currentTime, 300, accuracy: 0.0001)
+        XCTAssertNil(controller.errorMessage)
+        let resumed = await torrentEngine.resumedTorrentIDs
+        XCTAssertTrue(resumed.contains(2))
+
+        await controller.close()
     }
 
     // MARK: - Helpers

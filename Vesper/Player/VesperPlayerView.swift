@@ -78,20 +78,12 @@ public struct VesperPlayerView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 }
 
-                if let error = controller.errorMessage {
-                    VStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.title2)
-                        Text(error)
-                            .font(.subheadline)
-                            .multilineTextAlignment(.center)
-                    }
-                    .foregroundStyle(.white)
-                    .padding(20)
-                    .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .padding(40)
+                if let message = controller.errorMessage {
+                    playbackErrorCard(message: message)
+                        .transition(.opacity.combined(with: .scale(scale: 0.97)))
                 }
             }
+            .animation(.easeInOut(duration: 0.2), value: controller.errorMessage)
             .frame(width: proxy.size.width, height: proxy.size.height)
             .contentShape(Rectangle())
             .focusable()
@@ -349,6 +341,77 @@ public struct VesperPlayerView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(.ultraThinMaterial, in: Capsule())
+    }
+
+    // MARK: - Error card
+
+    private func playbackErrorCard(message: String) -> some View {
+        VStack(spacing: 16) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(VesperTheme.danger)
+                .frame(width: 46, height: 46)
+                .background(VesperTheme.danger.opacity(0.14), in: Circle())
+                .overlay(
+                    Circle().strokeBorder(VesperTheme.danger.opacity(0.28), lineWidth: 1)
+                )
+                .accessibilityHidden(true)
+
+            VStack(spacing: 6) {
+                Text("Can't Play This Stream")
+                    .font(VesperFont.headline)
+                    .foregroundStyle(VesperTheme.textPrimary)
+                Text(message)
+                    .font(VesperFont.body)
+                    .foregroundStyle(VesperTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let detail = controller.errorDetail, !detail.isEmpty {
+                    Text(detail)
+                        .font(VesperFont.caption)
+                        .foregroundStyle(VesperTheme.textTertiary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityElement(children: .combine)
+
+            HStack(spacing: 10) {
+                Button {
+                    bumpInteraction()
+                    Task { await controller.retryPlayback() }
+                } label: {
+                    Text("Try Again")
+                }
+                .buttonStyle(VesperPrimaryButtonStyle())
+                .keyboardShortcut(.defaultAction)
+                .accessibilityHint("Tries to prepare this Stream again from the current position.")
+
+                Button {
+                    bumpInteraction()
+                    showStreamSheet = true
+                } label: {
+                    Text("Choose Another Stream")
+                }
+                .buttonStyle(VesperSecondaryButtonStyle())
+                .accessibilityHint("Opens the list of other Streams for this video.")
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: 460)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(VesperTheme.surface.opacity(0.97))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(VesperTheme.borderStrong, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.45), radius: 24, y: 10)
+        .padding(32)
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .accessibilityElement(children: .contain)
     }
 
     // MARK: - HUD

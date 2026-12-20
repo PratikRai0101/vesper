@@ -161,7 +161,11 @@ public final class PlayerController {
     public private(set) var isStarted: Bool = false
     public private(set) var isClosed: Bool = false
     public private(set) var resumeTime: TimeInterval = 0
+    /// Plain-language failure shown on the error card.
     public private(set) var errorMessage: String?
+    /// Raw engine/technical detail kept as small secondary text under
+    /// `errorMessage` for diagnosis.
+    public private(set) var errorDetail: String?
 
     // MARK: - Buffering, coalesced seek & recovery state
 
@@ -229,6 +233,9 @@ public final class PlayerController {
     @ObservationIgnored private var pendingRelativeSeekTask: Task<Void, Never>?
     @ObservationIgnored private var recoveryTask: Task<Void, Never>?
     @ObservationIgnored private var recoveryAttempts = 0
+    /// Bumped whenever a new prepare starts or the session closes/switches so
+    /// an in-flight re-prepare never installs stale playback.
+    @ObservationIgnored private var playbackGeneration: UInt64 = 0
     @ObservationIgnored private let deviceLanguages: [String]
     @ObservationIgnored private var subtitleSelectionResolved = false
     @ObservationIgnored private var hasEnumeratedEmbeddedTracks = false
@@ -461,6 +468,8 @@ public final class PlayerController {
         guard !isStarted else { return }
         isStarted = true
         isClosed = false
+        playbackGeneration &+= 1
+        let generation = playbackGeneration
         backgroundKeepAlive.suspendForVideoPlayback()
 
         if !profileManager.isBootstrapped {
@@ -473,7 +482,9 @@ public final class PlayerController {
         let initialStreamID = currentStream.stream.id
         do {
             let prepared = try await preparePlayback(for: currentStream)
-            guard !isClosed else {
+            guard !isClosed,
+                  generation == playbackGeneration,
+                  currentStream.stream.id == initialStreamID else {
                 if let torrent = prepared.torrent {
                     await streamCacheManager.stopStreamingSession(
                         torrentID: torrent.torrentID,
@@ -484,7 +495,10 @@ public final class PlayerController {
             }
             installPreparedPlayback(prepared, startAt: resumeTime)
         } catch {
-            errorMessage = error.localizedDescription
+            guard !isClosed,
+                  generation == playbackGeneration,
+                  currentStream.stream.id == initialStreamID else { return }
+            presentPlaybackError(error)
             isBuffering = false
             isPlaying = false
             return
@@ -527,6 +541,7 @@ public final class PlayerController {
     public func close() async {
         guard !isClosed else { return }
         isClosed = true
+        playbackGeneration &+= 1
         cancelPendingRelativeSeek()
         cancelRecovery()
         isRecoveringFromDrop = false
@@ -537,6 +552,7 @@ public final class PlayerController {
         lastTorrentProgressBytes = nil
         seekRecoveryAttempted = false
         seekTorrentProgressObserved = false
+        clearPlaybackError()
         engine?.setPictureInPictureEnabled(false)
         engine?.stop()
         isPlaying = false
@@ -564,6 +580,8 @@ public final class PlayerController {
         cancelRecovery()
         isRecoveringFromDrop = false
         recoveryAttempts = 0
+        playbackGeneration &+= 1
+        let generation = playbackGeneration
         let resumeAt = max(currentTime, engine?.currentTime ?? 0)
         currentTime = resumeAt
         resumeTime = resumeAt
@@ -591,7 +609,9 @@ public final class PlayerController {
 
         do {
             let prepared = try await preparePlayback(for: newStream)
-            guard !isClosed, currentStream.stream.id == newStream.stream.id else {
+            guard !isClosed,
+                  generation == playbackGeneration,
+                  currentStream.stream.id == newStream.stream.id else {
                 if let torrent = prepared.torrent {
                     await streamCacheManager.stopStreamingSession(
                         torrentID: torrent.torrentID,
@@ -602,10 +622,13 @@ public final class PlayerController {
             }
             installPreparedPlayback(prepared, startAt: resumeAt)
         } catch {
+            guard !isClosed,
+                  generation == playbackGeneration,
+                  currentStream.stream.id == newStream.stream.id else { return }
             playbackURL = nil
             headers = [:]
             resetSubtitleStateForPlayback()
-            errorMessage = error.localizedDescription
+            presentPlaybackError(error)
             isBuffering = false
             isPlaying = false
             bufferedTime = currentTime
@@ -630,6 +653,66 @@ public final class PlayerController {
         }
         updateActiveSkipSegment()
         evaluateAutoSkipIfNeeded()
+    }
+
+    /// "Try Again": re-runs full Stream preparation for the current Stream and
+    /// reloads the player at the position the viewer was at. Safe if the
+    /// player closes or switches Streams while preparation is in flight.
+    public func retryPlayback() async {
+        guard !isClosed, isStarted else { return }
+        let targetStream = currentStream
+        let targetStreamID = targetStream.stream.id
+        let retryPosition = max(0, max(currentTime, engine?.currentTime ?? 0))
+
+        playbackGeneration &+= 1
+        let generation = playbackGeneration
+        cancelPendingRelativeSeek()
+        cancelRecovery()
+        isRecoveringFromDrop = false
+        recoveryAttempts = 0
+        seekRecoveryAttempted = false
+        seekTorrentProgressObserved = false
+        lastTorrentProgressBytes = nil
+        isBuffering = true
+        isPlaying = false
+        bufferedTime = clampedTime(retryPosition)
+        torrentCachedRanges = []
+        cachedBarRanges = []
+        clearPlaybackError()
+        engine?.pause()
+        engine?.stop()
+        resetSubtitleStateForPlayback()
+        stopTorrentStatsPolling()
+        torrentStats = nil
+        await stopActiveTorrentSession()
+
+        do {
+            let prepared = try await preparePlayback(for: targetStream)
+            guard !isClosed,
+                  generation == playbackGeneration,
+                  currentStream.stream.id == targetStreamID else {
+                if let torrent = prepared.torrent {
+                    await streamCacheManager.stopStreamingSession(
+                        torrentID: torrent.torrentID,
+                        infoHash: torrent.infoHash
+                    )
+                }
+                return
+            }
+            installPreparedPlayback(prepared, startAt: retryPosition)
+        } catch {
+            guard !isClosed,
+                  generation == playbackGeneration,
+                  currentStream.stream.id == targetStreamID else { return }
+            playbackURL = nil
+            headers = [:]
+            resetSubtitleStateForPlayback()
+            presentPlaybackError(error)
+            isBuffering = false
+            isPlaying = false
+            bufferedTime = currentTime
+            cachedBarRanges = []
+        }
     }
 
     // MARK: - Playback controls
@@ -894,16 +977,28 @@ public final class PlayerController {
         }
         if isPlaying, isBuffering != true {
             markPlaybackRecoveredIfNeeded()
+            // Whatever path got playback running again (seek, reconnect,
+            // viewer retry), the error card must clear as soon as playback is
+            // actually running.
+            clearPlaybackError()
         }
         if wasPlaying && !isPlaying && !isClosed {
             scheduleProgressSave()
         }
     }
 
+    public func handlePlaybackError(_ error: Error) {
+        handlePlaybackError(PlaybackErrorMapper.presentation(for: error))
+    }
+
     public func handlePlaybackError(_ message: String) {
+        handlePlaybackError(PlaybackErrorMapper.presentation(forTechnicalMessage: message))
+    }
+
+    private func handlePlaybackError(_ presentation: PlaybackErrorPresentation) {
         cancelPendingRelativeSeek()
         guard !isClosed else {
-            errorMessage = message
+            presentPlaybackError(presentation)
             isBuffering = false
             isPlaying = false
             return
@@ -920,10 +1015,24 @@ public final class PlayerController {
         cancelRecovery()
         isRecoveringFromDrop = false
         recoveryAttempts = 0
-        errorMessage = message
+        presentPlaybackError(presentation)
         isBuffering = false
         isPlaying = false
         bufferedTime = currentTime
+    }
+
+    private func presentPlaybackError(_ error: Error) {
+        presentPlaybackError(PlaybackErrorMapper.presentation(for: error))
+    }
+
+    private func presentPlaybackError(_ presentation: PlaybackErrorPresentation) {
+        errorMessage = presentation.message
+        errorDetail = presentation.technicalDetail
+    }
+
+    private func clearPlaybackError() {
+        if errorMessage != nil { errorMessage = nil }
+        if errorDetail != nil { errorDetail = nil }
     }
 
     public func handlePlaybackEnded() async {
@@ -960,7 +1069,13 @@ public final class PlayerController {
             }
         }
         let clamped = max(0, time)
+        let didAdvance = clamped > currentTime + 0.000_001
         currentTime = clamped
+        if didAdvance {
+            // Time advancing is proof playback is actually running, so clear
+            // any error card even if state callbacks lag behind.
+            clearPlaybackError()
+        }
         updateActiveSkipSegment()
         evaluateAutoSkipIfNeeded()
         normalizeBufferedTime()
@@ -1024,7 +1139,7 @@ public final class PlayerController {
     private func scheduleDropRecovery() {
         recoveryAttempts += 1
         isRecoveringFromDrop = true
-        errorMessage = nil
+        clearPlaybackError()
         isBuffering = true
         isPlaying = false
         bufferedTime = currentTime
@@ -1074,7 +1189,7 @@ public final class PlayerController {
         cancelRecovery()
         isRecoveringFromDrop = false
         recoveryAttempts = 0
-        errorMessage = nil
+        clearPlaybackError()
     }
 
     /// Waits for any in-flight periodic/pause Watch Progress persistence.
