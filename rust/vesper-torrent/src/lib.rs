@@ -832,6 +832,39 @@ mod tests {
     }
 
     #[test]
+    fn magnet_nobody_answers_fails_instead_of_waiting_forever() {
+        let _guard = test_lock();
+        let dir = temp_dir("silent-magnet");
+        // A peer that accepts connections but never says anything.
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = EngineConfig {
+            download_dir: Some(dir.to_string_lossy().into_owned()),
+            disable_dht: true,
+            disable_trackers: true,
+            initial_peers: Some(vec![peer.local_addr().unwrap().to_string()]),
+            ..Default::default()
+        };
+        let config = CString::new(serde_json::to_string(&config).unwrap()).unwrap();
+        unsafe {
+            let mut err: *mut c_char = ptr::null_mut();
+            let handle = vesper_engine_start(config.as_ptr(), &mut err);
+            assert!(!handle.is_null());
+
+            let magnet = CString::new(format!("magnet:?xt=urn:btih:{}", "ab".repeat(20))).unwrap();
+            let started = std::time::Instant::now();
+            let mut err: *mut c_char = ptr::null_mut();
+            let result =
+                vesper_engine_add_magnet(handle, magnet.as_ptr(), ptr::null(), false, &mut err);
+            assert!(result.is_null());
+            assert!(!err.is_null());
+            let message = take_error(err);
+            assert!(message.contains("no peers"), "{message}");
+            assert!(started.elapsed() < Duration::from_secs(20));
+            vesper_engine_stop(handle);
+        }
+    }
+
+    #[test]
     fn invalid_config_json_is_reported_without_panicking() {
         let config = CString::new("{not json}").unwrap();
         let mut err: *mut c_char = ptr::null_mut();

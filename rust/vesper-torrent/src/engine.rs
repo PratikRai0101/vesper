@@ -24,6 +24,8 @@ const MAX_CACHED_RANGES: usize = 200;
 /// Each changed snapshot costs two fsyncs, so it stays infrequent. Pause,
 /// remove and shutdown also write one; a kill only re-fetches the last pieces.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(10);
+/// Longest wait for a magnet link's file list.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 45 });
 
 struct PendingResume {
     token: u64,
@@ -126,11 +128,15 @@ impl VesperEngineHandle {
             },
             ..Default::default()
         };
-        let response = self
-            .session
-            .add_torrent(add, Some(options))
-            .await
-            .context("failed to add torrent")?;
+        // A magnet link has no file list until a peer sends it. librqbit would
+        // wait for one forever, and callers queue up behind this request.
+        let response = tokio::time::timeout(
+            METADATA_TIMEOUT,
+            self.session.add_torrent(add, Some(options)),
+        )
+        .await
+        .map_err(|_| anyhow!("no peers: nobody sharing this torrent answered"))?
+        .context("failed to add torrent")?;
         match response {
             AddTorrentResponse::Added(id, handle) | AddTorrentResponse::AlreadyManaged(id, handle) => {
                 Ok((id, handle))
