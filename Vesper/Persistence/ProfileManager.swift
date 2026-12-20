@@ -200,8 +200,13 @@ public final class ProfileManager {
     // MARK: - Per-Profile Watch Progress
 
     /// Saves Watch Progress. Pass the Title when it is known so it can still
-    /// be shown and used for recommendations while TMDB is unreachable.
-    public func upsertWatchProgress(_ progress: WatchProgress, title: Title? = nil) async throws {
+    /// be shown and used for recommendations while TMDB is unreachable, and
+    /// the Stream that is playing so it can start again next time.
+    public func upsertWatchProgress(
+        _ progress: WatchProgress,
+        title: Title? = nil,
+        stream: RememberedStream? = nil
+    ) async throws {
         try await ensureBootstrapped()
         guard profiles.contains(where: { $0.id == progress.profileID }) else {
             throw ProfileManagerError.profileNotFound
@@ -213,7 +218,17 @@ public final class ProfileManager {
                 state.watchProgress.append(progress)
             }
             if let title { state.rememberWatched(title) }
+            if let stream { state.remember(stream) }
         }
+    }
+
+    /// The Stream the active Profile would expect to start again.
+    public func rememberedStream(for title: Title, episode: Episode?) -> RememberedStream? {
+        guard let activeProfileID else { return nil }
+        return profileStates[activeProfileID]?.rememberedStream(
+            titleID: title.id,
+            episodeID: episode?.id
+        )
     }
 
     @discardableResult

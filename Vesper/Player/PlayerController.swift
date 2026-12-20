@@ -688,6 +688,31 @@ public final class PlayerController {
         backgroundKeepAlive.resumeAfterVideoPlayback()
     }
 
+    /// The current Stream once it has really played, so one that never worked
+    /// is not started again next time.
+    var playedStream: RememberedStream? {
+        guard hasPlayedCurrentStream else { return nil }
+        return RememberedStream(
+            stream: currentStream.stream,
+            titleID: title.id,
+            episodeID: episode?.id
+        )
+    }
+
+    /// Fills the list of other Streams while a remembered one already plays.
+    func offerStreams(_ ranked: [RankedStream]) {
+        let currentKey = StreamRanker.deduplicationKey(for: currentStream.stream)
+        var streams = ranked
+        if let index = streams.firstIndex(where: {
+            StreamRanker.deduplicationKey(for: $0.stream) == currentKey
+        }) {
+            streams[index] = currentStream
+        } else {
+            streams.insert(currentStream, at: 0)
+        }
+        availableStreams = streams
+    }
+
     /// Stops the previous torrent and prepares the new Stream, preserving the
     /// exact playback timestamp.
     public func switchStream(to newStream: RankedStream) async {
@@ -1784,7 +1809,11 @@ public final class PlayerController {
             isCompleted: completed,
             updatedAt: Date()
         )
-        try? await profileManager.upsertWatchProgress(progress, title: title)
+        try? await profileManager.upsertWatchProgress(
+            progress,
+            title: title,
+            stream: playedStream
+        )
         lastCheckpointTime = position
         return progress
     }

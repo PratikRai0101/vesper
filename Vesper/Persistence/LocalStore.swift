@@ -21,8 +21,32 @@ public struct ProfileState: Codable, Sendable, Equatable {
     /// ID, and a Title found while TMDB was unreachable has a synthetic one
     /// that cannot be looked up again.
     public var watchedTitles: [Title]
+    /// Streams that were watched, oldest first.
+    public var rememberedStreams: [RememberedStream]
 
     static let watchedTitleLimit = 300
+
+    mutating func remember(_ stream: RememberedStream) {
+        rememberedStreams.removeAll {
+            $0.titleID == stream.titleID && $0.episodeID == stream.episodeID
+        }
+        rememberedStreams.append(stream)
+        let sameTitle = rememberedStreams.filter { $0.titleID == stream.titleID }
+        if sameTitle.count > RememberedStream.limitPerTitle,
+           let oldest = rememberedStreams.firstIndex(where: { $0.titleID == stream.titleID }) {
+            rememberedStreams.remove(at: oldest)
+        }
+        if rememberedStreams.count > RememberedStream.limit {
+            rememberedStreams.removeFirst(rememberedStreams.count - RememberedStream.limit)
+        }
+    }
+
+    /// The Stream this Episode was watched with, or else the last one watched
+    /// for any Episode of the same Title.
+    func rememberedStream(titleID: String, episodeID: String?) -> RememberedStream? {
+        let sameTitle = rememberedStreams.filter { $0.titleID == titleID }
+        return sameTitle.last { $0.episodeID == episodeID } ?? sameTitle.last
+    }
 
     /// Remembers a played Title, replacing an entry only with a better one.
     mutating func rememberWatched(_ title: Title) {
@@ -50,12 +74,14 @@ public struct ProfileState: Codable, Sendable, Equatable {
         watchProgress: [WatchProgress] = [],
         library: [LibraryItem] = [],
         recommendations: ProfileRecommendationState = ProfileRecommendationState(),
-        watchedTitles: [Title] = []
+        watchedTitles: [Title] = [],
+        rememberedStreams: [RememberedStream] = []
     ) {
         self.watchProgress = watchProgress
         self.library = library
         self.recommendations = recommendations
         self.watchedTitles = watchedTitles
+        self.rememberedStreams = rememberedStreams
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -63,6 +89,7 @@ public struct ProfileState: Codable, Sendable, Equatable {
         case library
         case recommendations
         case watchedTitles
+        case rememberedStreams
     }
 
     /// Backward-compatible decoding: `state.json` files and backups written
@@ -79,6 +106,10 @@ public struct ProfileState: Codable, Sendable, Equatable {
             forKey: .recommendations
         )) ?? ProfileRecommendationState()
         self.watchedTitles = (try? container.decodeIfPresent([Title].self, forKey: .watchedTitles)) ?? []
+        self.rememberedStreams = (try? container.decodeIfPresent(
+            [RememberedStream].self,
+            forKey: .rememberedStreams
+        )) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -87,6 +118,7 @@ public struct ProfileState: Codable, Sendable, Equatable {
         try container.encode(library, forKey: .library)
         try container.encode(recommendations, forKey: .recommendations)
         try container.encode(watchedTitles, forKey: .watchedTitles)
+        try container.encode(rememberedStreams, forKey: .rememberedStreams)
     }
 }
 
