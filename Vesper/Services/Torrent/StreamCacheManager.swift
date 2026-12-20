@@ -70,6 +70,12 @@ public final class StreamCacheManager {
     /// Info hashes whose Download torrents the player is reading from, kept so
     /// the ID set can be rebuilt after an engine restart.
     @ObservationIgnored private var borrowedDownloadHashes: Set<String> = []
+    /// Info hashes being prepared: their directory exists before their entry.
+    @ObservationIgnored private var preparingInfoHashes: [String: Int] = [:]
+    /// Info hashes whose folder was handed to a Download this launch.
+    @ObservationIgnored private var promotedInfoHashes: Set<String> = []
+    @ObservationIgnored private let measureDirectory: (URL) -> Int64
+    @ObservationIgnored private var didCleanUpOrphans = false
     /// Invoked when an engine health check detected a dead server and
     /// restarted the engine, so the owner can repair cross-service state.
     @ObservationIgnored var onEngineRestart: (@MainActor () async -> Void)?
@@ -79,8 +85,10 @@ public final class StreamCacheManager {
     public init(
         engine: TorrentEngineProtocol,
         profileManager: ProfileManager,
-        cacheDirectory: URL? = nil
+        cacheDirectory: URL? = nil,
+        measureDirectory: @escaping (URL) -> Int64 = StreamCacheManager.allocatedSize(of:)
     ) {
+        self.measureDirectory = measureDirectory
         self.engine = engine
         self.profileManager = profileManager
         self.cacheDirectory = cacheDirectory ?? Self.defaultCacheDirectory()
@@ -129,6 +137,12 @@ public final class StreamCacheManager {
             throw StreamCacheError.missingInfoHash
         }
 
+        preparingInfoHashes[infoHash, default: 0] += 1
+        defer {
+            let remaining = (preparingInfoHashes[infoHash] ?? 1) - 1
+            preparingInfoHashes[infoHash] = remaining > 0 ? remaining : nil
+        }
+
         let existingEntry = profileManager.streamCache
             .filter { $0.infoHash.lowercased() == infoHash }
             .sorted { $0.lastAccessedAt > $1.lastAccessedAt }
@@ -170,6 +184,7 @@ public final class StreamCacheManager {
                     paused: false
                 )
             } catch {
+                removeIfEmpty(directoryURL)
                 throw StreamCacheError.engineFailure(error.localizedDescription)
             }
         }
@@ -405,6 +420,7 @@ public final class StreamCacheManager {
             return nil
         }
 
+        promotedInfoHashes.insert(hash)
         let directory = resolvedDirectoryURL(for: entry)
         guard FileManager.default.fileExists(atPath: directory.path) else {
             try? await profileManager.removeStreamCacheEntry(id: entry.id)
@@ -479,10 +495,97 @@ public final class StreamCacheManager {
         }
     }
 
+    /// Space the Stream Cache takes up on disk right now.
     public func totalCacheBytes() -> Int64 {
         profileManager.streamCache.reduce(Int64(0)) { partial, entry in
-            partial + effectiveSize(of: entry)
+            partial + measureDirectory(resolvedDirectoryURL(for: entry))
         }
+    }
+
+    private static let trashPrefix = ".trash-"
+
+    /// Deletes torrent folders in the cache that no Stream Cache entry knows
+    /// about, once per launch. Waits for a running engine, because only its
+    /// session can say which folders are in use, and never starts one.
+    public func cleanUpOrphanedDirectories() async {
+        guard !didCleanUpOrphans, profileManager.isBootstrapped,
+              await engine.isRunning(),
+              let managed = try? await engine.list(),
+              !didCleanUpOrphans else { return }
+        didCleanUpOrphans = true
+
+        let fileManager = FileManager.default
+        let children = (try? fileManager.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey]
+        )) ?? []
+        var trash = children.filter { $0.lastPathComponent.hasPrefix(Self.trashPrefix) }
+        for folder in children {
+            let hash = folder.lastPathComponent.lowercased()
+            guard Self.looksLikeInfoHash(hash),
+                  (try? folder.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true,
+                  !isInUse(hash: hash, folder: folder) else { continue }
+            let torrents = managed.filter {
+                $0.infoHash.lowercased() == hash || sameDirectory($0.outputFolder, folder)
+            }
+            guard torrents.allSatisfy({ $0.paused && sameDirectory($0.outputFolder, folder) }) else {
+                continue
+            }
+            // The session must forget the torrent first, or it would later
+            // trust saved progress for files that are gone.
+            var isForgotten = true
+            for torrent in torrents {
+                do {
+                    try await engine.remove(torrentID: torrent.id, deleteFiles: false)
+                } catch {
+                    isForgotten = false
+                }
+            }
+            guard isForgotten, !isInUse(hash: hash, folder: folder) else { continue }
+            // Renaming is instant, so a Stream prepared while the bytes are
+            // being deleted gets a fresh folder.
+            let discarded = cacheDirectory.appendingPathComponent(
+                Self.trashPrefix + UUID().uuidString,
+                isDirectory: true
+            )
+            if (try? fileManager.moveItem(at: folder, to: discarded)) != nil {
+                trash.append(discarded)
+            }
+        }
+        guard !trash.isEmpty else { return }
+        let discarded = trash
+        await Task.detached(priority: .utility) {
+            for folder in discarded {
+                try? FileManager.default.removeItem(at: folder)
+            }
+        }.value
+    }
+
+    private static func looksLikeInfoHash(_ name: String) -> Bool {
+        (name.count == 40 && name.allSatisfy(\.isHexDigit))
+            || (name.count == 32 && name.allSatisfy { $0.isLetter || $0.isNumber })
+    }
+
+    private func isInUse(hash: String, folder: URL) -> Bool {
+        pinnedInfoHashes.contains(hash)
+            || preparingInfoHashes[hash] != nil
+            || promotedInfoHashes.contains(hash)
+            || activeTorrentIDsByHash[hash] != nil
+            || borrowedDownloadHashes.contains(hash)
+            || profileManager.streamCache.contains {
+                $0.infoHash.lowercased() == hash
+                    || sameDirectory(resolvedDirectoryURL(for: $0).path, folder)
+            }
+            || profileManager.downloads.contains {
+                $0.infoHash?.lowercased() == hash || ($0.outputPath + "/").contains("/\(hash)/")
+            }
+    }
+
+    private func removeIfEmpty(_ directory: URL) {
+        guard isInsideCacheRoot(directory.path), !sameDirectory(directory.path, cacheDirectory),
+              let contents = try? FileManager.default.contentsOfDirectory(atPath: directory.path),
+              contents.isEmpty else { return }
+        try? FileManager.default.removeItem(at: directory)
     }
 
     // MARK: - LRU eviction
@@ -493,7 +596,7 @@ public final class StreamCacheManager {
         var sizes: [String: Int64] = [:]
         var total: Int64 = 0
         for entry in entries {
-            let size = effectiveSize(of: entry)
+            let size = reservedSize(of: entry)
             sizes[entry.id] = size
             total += size
         }
@@ -547,10 +650,12 @@ public final class StreamCacheManager {
         pinnedInfoHashes.remove(hash)
     }
 
-    private func effectiveSize(of entry: StreamCacheEntry) -> Int64 {
-        let metadataSize = max(0, entry.sizeBytes)
-        let diskSize = Self.directorySize(at: resolvedDirectoryURL(for: entry))
-        return max(metadataSize, diskSize)
+    /// Space to set aside for an entry: what it occupies, or the whole file
+    /// for one being played, which is about to be downloaded.
+    private func reservedSize(of entry: StreamCacheEntry) -> Int64 {
+        let onDisk = measureDirectory(resolvedDirectoryURL(for: entry))
+        guard pinnedInfoHashes.contains(entry.infoHash.lowercased()) else { return onDisk }
+        return max(onDisk, entry.sizeBytes)
     }
 
     // MARK: - Path comparison
@@ -630,22 +735,25 @@ public final class StreamCacheManager {
         }
     }
 
-    private static func directorySize(at url: URL) -> Int64 {
-        let fileManager = FileManager.default
-        guard let enumerator = fileManager.enumerator(
+    /// Bytes the files under `url` occupy on disk. Torrent files are sparse:
+    /// a season pack's files have their full length from the start, whatever
+    /// has been downloaded.
+    public nonisolated static func allocatedSize(of url: URL) -> Int64 {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .totalFileAllocatedSizeKey]
+        guard let enumerator = FileManager.default.enumerator(
             at: url,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles]
         ) else {
             return 0
         }
         var total: Int64 = 0
         for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+            guard let values = try? fileURL.resourceValues(forKeys: keys),
                   values.isRegularFile == true else {
                 continue
             }
-            total += Int64(values.fileSize ?? 0)
+            total += Int64(values.totalFileAllocatedSize ?? 0)
         }
         return total
     }

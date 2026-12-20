@@ -25,7 +25,8 @@ final class StreamCacheManagerTests: XCTestCase {
 
     private func makeManager(
         engine: TorrentEngineProtocol,
-        cacheDirectory: URL
+        cacheDirectory: URL,
+        measureDirectory: @escaping (URL) -> Int64 = StreamCacheManager.allocatedSize(of:)
     ) async throws -> (ProfileManager, StreamCacheManager) {
         let storeDirectory = try makeDirectory("store-\(UUID().uuidString)")
         let profileManager = try await TorrentTestSupport.makeProfileManager(
@@ -34,7 +35,8 @@ final class StreamCacheManagerTests: XCTestCase {
         let cache = StreamCacheManager(
             engine: engine,
             profileManager: profileManager,
-            cacheDirectory: cacheDirectory
+            cacheDirectory: cacheDirectory,
+            measureDirectory: measureDirectory
         )
         return (profileManager, cache)
     }
@@ -163,7 +165,8 @@ final class StreamCacheManagerTests: XCTestCase {
         await engine.configure(files: [file])
         let (profileManager, cache) = try await makeManager(
             engine: engine,
-            cacheDirectory: cacheDirectory
+            cacheDirectory: cacheDirectory,
+            measureDirectory: { $0.lastPathComponent.hasPrefix("d") ? 800_000_000 : 400_000_000 }
         )
         try await profileManager.updateSettings(AppSettings(streamCacheLimitGB: 1))
 
@@ -225,6 +228,116 @@ final class StreamCacheManagerTests: XCTestCase {
         XCTAssertEqual(remainingAfterD, [hashC, hashD])
         XCTAssertFalse(FileManager.default.fileExists(atPath: preparedB.cacheDirectoryPath))
         XCTAssertEqual(cache.totalCacheBytes(), 1_200_000_000)
+    }
+
+    func testPartlyDownloadedSeasonPackCountsOnlyWhatIsOnDisk() async throws {
+        let cacheDirectory = try makeDirectory("cache-sparse")
+        let engine = FakeTorrentEngine()
+        await engine.configure(files: [
+            TorrentFile(index: 0, name: "video.mkv", length: 5_000_000_000)
+        ])
+        let (profileManager, cache) = try await makeManager(
+            engine: engine,
+            cacheDirectory: cacheDirectory
+        )
+        try await profileManager.updateSettings(AppSettings(streamCacheLimitGB: 1))
+
+        let pack = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "pack", infoHash: hexHash("a")),
+            titleID: "tmdb:1", episodeID: nil, infoHashOverride: nil
+        )
+        let packFile = URL(fileURLWithPath: pack.cacheDirectoryPath)
+            .appendingPathComponent("video.mkv")
+        XCTAssertTrue(FileManager.default.createFile(atPath: packFile.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: packFile)
+        try handle.truncate(atOffset: 5_000_000_000)
+        try handle.close()
+        await cache.stopStreamingSession(torrentID: pack.torrentID, infoHash: hexHash("a"))
+
+        XCTAssertLessThan(cache.totalCacheBytes(), 10_000_000)
+
+        await engine.configure(files: [
+            TorrentFile(index: 0, name: "video.mkv", length: 100_000_000)
+        ])
+        _ = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "next", infoHash: hexHash("b")),
+            titleID: "tmdb:2", episodeID: nil, infoHashOverride: nil
+        )
+        XCTAssertEqual(
+            Set(profileManager.streamCache.map(\.infoHash)), [hexHash("a"), hexHash("b")]
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: packFile.path))
+    }
+
+    private func makeCacheFolder(_ name: String, in cacheDirectory: URL) throws -> URL {
+        let folder = cacheDirectory.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("bytes".utf8).write(to: folder.appendingPathComponent("video.mkv"))
+        return folder
+    }
+
+    func testOrphanCleanupRemovesOnlyFoldersNothingUses() async throws {
+        let cacheDirectory = try makeDirectory("cache-orphans")
+        let engine = FakeTorrentEngine()
+        let (profileManager, cache) = try await makeManager(
+            engine: engine,
+            cacheDirectory: cacheDirectory
+        )
+        let kept = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "kept", infoHash: hexHash("a")),
+            titleID: "tmdb:1", episodeID: nil, infoHashOverride: nil
+        )
+        await cache.stopStreamingSession(torrentID: kept.torrentID, infoHash: hexHash("a"))
+
+        let orphan = try makeCacheFolder(hexHash("b"), in: cacheDirectory)
+        let pausedOrphan = try makeCacheFolder(hexHash("c"), in: cacheDirectory)
+        let running = try makeCacheFolder(hexHash("d"), in: cacheDirectory)
+        let downloadFolder = try makeCacheFolder(hexHash("e"), in: cacheDirectory)
+        let unrelated = try makeCacheFolder("notes", in: cacheDirectory)
+        let leftover = try makeCacheFolder(".trash-old", in: cacheDirectory)
+        // Without a running engine nobody knows what is in use.
+        await engine.stop()
+        await cache.cleanUpOrphanedDirectories()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path))
+
+        _ = try await engine.start()
+        let pausedTorrent = try await engine.addMagnet(
+            "magnet:?xt=urn:btih:\(hexHash("c"))",
+            outputDirectory: pausedOrphan.path, paused: true
+        )
+        _ = try await engine.addMagnet(
+            "magnet:?xt=urn:btih:\(hexHash("d"))",
+            outputDirectory: running.path, paused: false
+        )
+        try await profileManager.upsertDownload(DownloadItem(
+            id: "download", titleID: "tmdb:9", displayName: "Download",
+            infoHash: hexHash("e"), outputPath: downloadFolder.path, state: .paused
+        ))
+
+        await cache.cleanUpOrphanedDirectories()
+
+        let left = Set(try FileManager.default.contentsOfDirectory(atPath: cacheDirectory.path))
+        XCTAssertEqual(
+            left, [hexHash("a"), hexHash("d"), hexHash("e"), unrelated.lastPathComponent]
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.path))
+        let removals = await engine.removals
+        XCTAssertTrue(removals.contains { $0.torrentID == pausedTorrent.id && !$0.deleteFiles })
+    }
+
+    func testFailedMagnetLeavesNoEmptyFolder() async throws {
+        let cacheDirectory = try makeDirectory("cache-failed-add")
+        let engine = FakeTorrentEngine()
+        await engine.setAddFailure(TorrentEngineError.operationFailed("no peers"))
+        let (_, cache) = try await makeManager(engine: engine, cacheDirectory: cacheDirectory)
+        do {
+            _ = try await cache.prepareStream(
+                stream: TorrentTestSupport.torrentStream(id: "dead", infoHash: hexHash("a")),
+                titleID: "tmdb:1", episodeID: nil, infoHashOverride: nil
+            )
+            XCTFail("Adding the magnet should fail")
+        } catch {}
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cacheDirectory.path), [])
     }
 
     func testStopStreamingSessionStopsSeedingWhilePreservingCache() async throws {
@@ -461,7 +574,10 @@ final class StreamCacheManagerTests: XCTestCase {
         await engine.configure(files: [file])
         let (profileManager, cache) = try await makeManager(
             engine: engine,
-            cacheDirectory: cacheDirectory
+            cacheDirectory: cacheDirectory,
+            measureDirectory: {
+                FileManager.default.fileExists(atPath: $0.path) ? 400_000_000 : 0
+            }
         )
         try await profileManager.updateSettings(AppSettings(streamCacheLimitGB: 1))
 

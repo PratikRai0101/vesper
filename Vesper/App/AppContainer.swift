@@ -401,6 +401,9 @@ final class AppContainer {
     private func handleEngineRunningStateChange(_ running: Bool) {
         isEngineRunning = running
         updateP2PPolling()
+        if running {
+            Task { await streamCacheManager.cleanUpOrphanedDirectories() }
+        }
     }
 
     private func applyP2PTrafficPolicyFromSystem() async {
