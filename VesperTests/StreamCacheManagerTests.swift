@@ -26,7 +26,8 @@ final class StreamCacheManagerTests: XCTestCase {
     private func makeManager(
         engine: TorrentEngineProtocol,
         cacheDirectory: URL,
-        measureDirectory: @escaping (URL) -> Int64 = StreamCacheManager.allocatedSize(of:)
+        measureDirectory: @escaping (URL) -> Int64 = StreamCacheManager.allocatedSize(of:),
+        selectionRetryDelay: Duration = .seconds(3)
     ) async throws -> (ProfileManager, StreamCacheManager) {
         let storeDirectory = try makeDirectory("store-\(UUID().uuidString)")
         let profileManager = try await TorrentTestSupport.makeProfileManager(
@@ -36,7 +37,8 @@ final class StreamCacheManagerTests: XCTestCase {
             engine: engine,
             profileManager: profileManager,
             cacheDirectory: cacheDirectory,
-            measureDirectory: measureDirectory
+            measureDirectory: measureDirectory,
+            selectionRetryDelay: selectionRetryDelay
         )
         return (profileManager, cache)
     }
@@ -520,6 +522,72 @@ final class StreamCacheManagerTests: XCTestCase {
         XCTAssertEqual(prepared.fileIndex, 0)
         let calls = await engine.selectionCalls
         XCTAssertEqual(calls.count, 1, "Selection failure must not abort playback preparation")
+    }
+
+    func testFailedFileSelectionIsRetriedUntilItWorks() async throws {
+        let base = FakeTorrentEngine()
+        await base.configure(files: [
+            TorrentFile(index: 0, name: "Show.S01E01.mkv", length: 900_000_000),
+            TorrentFile(index: 1, name: "Show.S01E02.mkv", length: 800_000_000)
+        ])
+        let engine = SelectionRecordingTorrentEngine(base: base)
+        await engine.setShouldFailSelection(true)
+        let (_, cache) = try await makeManager(
+            engine: engine,
+            cacheDirectory: try makeDirectory("cache-selection-retry"),
+            selectionRetryDelay: .milliseconds(10)
+        )
+        let hash = hexHash("5")
+        let prepared = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "pack", infoHash: hash),
+            titleID: "tmdb:1", episodeID: nil, infoHashOverride: nil
+        )
+
+        try await waitForSelections(of: engine, toReach: 3)
+        await engine.setShouldFailSelection(false)
+        let failed = await engine.selectionCalls.count
+        try await waitForSelections(of: engine, toReach: failed + 1)
+        try await Task.sleep(for: .milliseconds(100))
+        let calls = await engine.selectionCalls
+        XCTAssertEqual(calls.count, failed + 1, "A successful selection ends the retries")
+        XCTAssertEqual(calls.last, .init(torrentID: prepared.torrentID, fileIndex: 0))
+    }
+
+    func testFileSelectionRetriesEndWithTheSession() async throws {
+        let base = FakeTorrentEngine()
+        await base.configure(files: [
+            TorrentFile(index: 0, name: "Show.S01E01.mkv", length: 900_000_000),
+            TorrentFile(index: 1, name: "Show.S01E02.mkv", length: 800_000_000)
+        ])
+        let engine = SelectionRecordingTorrentEngine(base: base)
+        await engine.setShouldFailSelection(true)
+        let (_, cache) = try await makeManager(
+            engine: engine,
+            cacheDirectory: try makeDirectory("cache-selection-stop"),
+            selectionRetryDelay: .milliseconds(10)
+        )
+        let hash = hexHash("5")
+        let prepared = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "pack", infoHash: hash),
+            titleID: "tmdb:1", episodeID: nil, infoHashOverride: nil
+        )
+        try await waitForSelections(of: engine, toReach: 2)
+        await cache.stopStreamingSession(torrentID: prepared.torrentID, infoHash: hash)
+        let atStop = await engine.selectionCalls.count
+        try await Task.sleep(for: .milliseconds(100))
+        let afterStop = await engine.selectionCalls.count
+        XCTAssertEqual(afterStop, atStop)
+    }
+
+    private func waitForSelections(
+        of engine: SelectionRecordingTorrentEngine,
+        toReach count: Int
+    ) async throws {
+        for _ in 0..<200 {
+            if await engine.selectionCalls.count >= count { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Expected \(count) selection calls")
     }
 
     func testStopStreamingSessionPausesAndReopenResumesWithoutReAdding() async throws {

@@ -76,6 +76,10 @@ public final class StreamCacheManager {
     @ObservationIgnored private var promotedInfoHashes: Set<String> = []
     @ObservationIgnored private let measureDirectory: (URL) -> Int64
     @ObservationIgnored private var didCleanUpOrphans = false
+    /// Retries of a file selection the engine was not ready for, by info hash.
+    @ObservationIgnored private var selectionRetries: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private let selectionRetryDelay: Duration
+    private static let selectionRetryLimit = 200
     /// Invoked when an engine health check detected a dead server and
     /// restarted the engine, so the owner can repair cross-service state.
     @ObservationIgnored var onEngineRestart: (@MainActor () async -> Void)?
@@ -86,8 +90,10 @@ public final class StreamCacheManager {
         engine: TorrentEngineProtocol,
         profileManager: ProfileManager,
         cacheDirectory: URL? = nil,
-        measureDirectory: @escaping (URL) -> Int64 = StreamCacheManager.allocatedSize(of:)
+        measureDirectory: @escaping (URL) -> Int64 = StreamCacheManager.allocatedSize(of:),
+        selectionRetryDelay: Duration = .seconds(3)
     ) {
+        self.selectionRetryDelay = selectionRetryDelay
         self.measureDirectory = measureDirectory
         self.engine = engine
         self.profileManager = profileManager
@@ -211,8 +217,14 @@ public final class StreamCacheManager {
 
         // Focus the whole swarm on the file being streamed so a season pack or
         // multi-feature torrent does not waste bandwidth on other files.
+        selectionRetries.removeValue(forKey: infoHash)?.cancel()
+        var needsSelectionRetry = false
         if status.files.count > 1 {
-            try? await engine.selectOnlyFile(torrentID: status.id, fileIndex: fileIndex)
+            do {
+                try await engine.selectOnlyFile(torrentID: status.id, fileIndex: fileIndex)
+            } catch {
+                needsSelectionRetry = true
+            }
         }
 
         let selectedFile = status.files.first(where: { $0.index == fileIndex })
@@ -256,6 +268,9 @@ public final class StreamCacheManager {
 
         pinnedInfoHashes.insert(infoHash)
         activeTorrentIDsByHash[infoHash] = status.id
+        if needsSelectionRetry {
+            retryFileSelection(torrentID: status.id, fileIndex: fileIndex, infoHash: infoHash)
+        }
         await enforceCacheLimit()
 
         return PreparedTorrentStream(
@@ -267,6 +282,30 @@ public final class StreamCacheManager {
             fileName: fileName,
             fileSizeBytes: fileSize
         )
+    }
+
+    /// Keeps trying to select the played file while the Stream is open. The
+    /// engine refuses while it checks saved data, which can take minutes for a
+    /// season pack; without a selection every episode would be downloaded.
+    private func retryFileSelection(torrentID: Int, fileIndex: Int, infoHash: String) {
+        selectionRetries[infoHash] = Task { [weak self, selectionRetryDelay] in
+            for _ in 0..<Self.selectionRetryLimit {
+                try? await Task.sleep(for: selectionRetryDelay)
+                guard !Task.isCancelled, let self,
+                      self.pinnedInfoHashes.contains(infoHash),
+                      self.activeTorrentIDsByHash[infoHash] == torrentID else { return }
+                // Selecting while the files are checked would block the engine
+                // until it times out.
+                guard let status = try? await self.engine.status(torrentID: torrentID),
+                      status.state != "initializing", !Task.isCancelled else { continue }
+                do {
+                    try await self.engine.selectOnlyFile(torrentID: torrentID, fileIndex: fileIndex)
+                    return
+                } catch {
+                    continue
+                }
+            }
+        }
     }
 
     /// Plays from an unfinished Download's own torrent when one is in the
@@ -333,6 +372,7 @@ public final class StreamCacheManager {
     /// torrent, even a running Download, so the info hash decides.
     public func stopStreamingSession(torrentID: Int, infoHash: String) async {
         let hash = Self.normalizedInfoHash(infoHash) ?? infoHash.lowercased()
+        selectionRetries.removeValue(forKey: hash)?.cancel()
         let liveID = await liveTorrentID(torrentID, infoHash: hash)
         if borrowedDownloadHashes.remove(hash) != nil {
             borrowedDownloadTorrents.remove(torrentID)
