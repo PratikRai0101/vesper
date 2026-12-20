@@ -356,6 +356,8 @@ final class AppContainer {
         isEngineRunning = true
         updateP2PPolling()
         await streamCacheManager.recoverAfterEngineRestart()
+        // Before Downloads, whose re-adds can take a while.
+        activePlayerController?.handleTorrentEngineRestarted()
         await downloadManager.recoverAfterEngineRestart()
     }
 

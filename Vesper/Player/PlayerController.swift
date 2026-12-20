@@ -236,6 +236,17 @@ public final class PlayerController {
     /// Bumped whenever a new prepare starts or the session closes/switches so
     /// an in-flight re-prepare never installs stale playback.
     @ObservationIgnored private var playbackGeneration: UInt64 = 0
+    /// True while start, switch, or Try Again is preparing a Stream.
+    @ObservationIgnored private var isPreparingForViewer = false
+    /// The viewer asked for a pause, so a reload must not start playing.
+    @ObservationIgnored private var pausedByViewer = false
+    /// The current Stream has shown video at least once since it was chosen.
+    @ObservationIgnored private var hasPlayedCurrentStream = false
+    /// Set when a paused session reloads, so the engine redraws its frame.
+    @ObservationIgnored private var redrawsPausedFrameWhenReady = false
+    /// Stream whose Skip Segments and external subtitles have been looked up.
+    @ObservationIgnored private var extrasStreamID: String?
+    @ObservationIgnored private var didResolveSkipSegments = false
     @ObservationIgnored private let deviceLanguages: [String]
     @ObservationIgnored private var subtitleSelectionResolved = false
     @ObservationIgnored private var hasEnumeratedEmbeddedTracks = false
@@ -479,48 +490,94 @@ public final class PlayerController {
         loadSavedResumePosition()
 
         duration = estimatedDuration
-        let initialStreamID = currentStream.stream.id
+        guard await prepareAndInstall(currentStream, startAt: resumeTime, generation: generation) else {
+            return
+        }
+        await loadExtras(for: currentStream)
+    }
+
+    /// Prepares `stream` on the viewer's behalf and loads it. Returns false if
+    /// preparation failed or was superseded by a close, switch, or retry.
+    private func prepareAndInstall(
+        _ target: RankedStream,
+        startAt: TimeInterval,
+        generation: UInt64
+    ) async -> Bool {
+        isPreparingForViewer = true
+        defer {
+            if generation == playbackGeneration { isPreparingForViewer = false }
+        }
         do {
-            let prepared = try await preparePlayback(for: currentStream)
-            guard !isClosed,
-                  generation == playbackGeneration,
-                  currentStream.stream.id == initialStreamID else {
-                if let torrent = prepared.torrent {
-                    await streamCacheManager.stopStreamingSession(
-                        torrentID: torrent.torrentID,
-                        infoHash: torrent.infoHash
-                    )
-                }
-                return
+            let prepared = try await preparePlayback(for: target)
+            guard isCurrent(generation, streamID: target.stream.id) else {
+                await discard(prepared)
+                return false
             }
-            installPreparedPlayback(prepared, startAt: resumeTime)
+            installPreparedPlayback(prepared, startAt: startAt)
+            return true
         } catch {
-            guard !isClosed,
-                  generation == playbackGeneration,
-                  currentStream.stream.id == initialStreamID else { return }
+            guard isCurrent(generation, streamID: target.stream.id) else { return false }
+            playbackURL = nil
+            headers = [:]
+            resetSubtitleStateForPlayback()
             presentPlaybackError(error)
             isBuffering = false
             isPlaying = false
+            bufferedTime = currentTime
+            cachedBarRanges = []
+            return false
+        }
+    }
+
+    private func isCurrent(_ generation: UInt64, streamID: String) -> Bool {
+        !isClosed && generation == playbackGeneration && currentStream.stream.id == streamID
+    }
+
+    /// Stops a torrent whose preparation finished after the session moved on.
+    /// Leaves it alone when the session now plays that same torrent.
+    private func discard(_ prepared: PreparedPlayback) async {
+        guard let torrent = prepared.torrent else { return }
+        if !isClosed, Self.infoHash(of: currentStream.stream) == torrent.infoHash.lowercased() {
             return
         }
+        await streamCacheManager.stopStreamingSession(
+            torrentID: torrent.torrentID,
+            infoHash: torrent.infoHash
+        )
+    }
+
+    private static func infoHash(of stream: Stream) -> String? {
+        guard case .torrent(let magnet, let infoHash, _, _) = stream.source else { return nil }
+        return StreamCacheManager.normalizedInfoHash(infoHash)
+            ?? StreamCacheManager.infoHash(fromMagnet: magnet)
+    }
+
+    /// Looks up Skip Segments (once per session) and external subtitles (once
+    /// per Stream). Runs after playback has been handed to the engine.
+    private func loadExtras(for ranked: RankedStream) async {
+        let streamID = ranked.stream.id
+        guard extrasStreamID != streamID else { return }
+        extrasStreamID = streamID
 
         let resolver = skipSegmentResolver
         let title = self.title
         let episode = self.episode
         let episodeLength = effectiveDuration > 0 ? effectiveDuration : nil
         let embedded = embeddedSkipCandidateSegments()
+        let needsSegments = !didResolveSkipSegments
         let addons = profileManager.addons
         let stremio = stremioClient
         let contentType = title.kind == .movie ? "movie" : "series"
         let contentID = stremioContentID()
-        let streamSubtitles = currentStream.stream.subtitles
-
-        async let resolvedSegments = resolver.resolve(
-            for: title,
-            episode: episode,
-            episodeLength: episodeLength,
-            embeddedChapters: embedded
-        )
+        let streamSubtitles = ranked.stream.subtitles
+        async let resolvedSegments: [SkipSegment]? = needsSegments
+            ? resolver.resolve(
+                for: title,
+                episode: episode,
+                episodeLength: episodeLength,
+                embeddedChapters: embedded
+            )
+            : nil
         async let externalTracks = Self.fetchExternalSubtitleTracks(
             client: stremio,
             addons: addons,
@@ -530,12 +587,15 @@ public final class PlayerController {
         )
 
         let (segments, tracks) = await (resolvedSegments, externalTracks)
-        guard !isClosed, currentStream.stream.id == initialStreamID else { return }
+        guard !isClosed, currentStream.stream.id == streamID else { return }
         externalSubtitleTracks = tracks
         if hasEnumeratedEmbeddedTracks {
             applyPendingSubtitleSelection()
         }
-        applySkipSegments(segments)
+        if let segments {
+            didResolveSkipSegments = true
+            applySkipSegments(segments)
+        }
     }
 
     public func close() async {
@@ -607,50 +667,15 @@ public final class PlayerController {
             availableStreams.append(newStream)
         }
 
-        do {
-            let prepared = try await preparePlayback(for: newStream)
-            guard !isClosed,
-                  generation == playbackGeneration,
-                  currentStream.stream.id == newStream.stream.id else {
-                if let torrent = prepared.torrent {
-                    await streamCacheManager.stopStreamingSession(
-                        torrentID: torrent.torrentID,
-                        infoHash: torrent.infoHash
-                    )
-                }
-                return
-            }
-            installPreparedPlayback(prepared, startAt: resumeAt)
-        } catch {
-            guard !isClosed,
-                  generation == playbackGeneration,
-                  currentStream.stream.id == newStream.stream.id else { return }
-            playbackURL = nil
-            headers = [:]
-            resetSubtitleStateForPlayback()
-            presentPlaybackError(error)
-            isBuffering = false
-            isPlaying = false
-            bufferedTime = currentTime
-            cachedBarRanges = []
+        pausedByViewer = false
+        hasPlayedCurrentStream = false
+        extrasStreamID = nil
+        clearPlaybackError()
+        guard await prepareAndInstall(newStream, startAt: resumeAt, generation: generation) else {
             return
         }
-
-        let addons = profileManager.addons
-        let contentType = title.kind == .movie ? "movie" : "series"
-        let contentID = stremioContentID()
-        let tracks = await Self.fetchExternalSubtitleTracks(
-            client: stremioClient,
-            addons: addons,
-            type: contentType,
-            id: contentID,
-            streamSubtitles: newStream.stream.subtitles
-        )
+        await loadExtras(for: newStream)
         guard !isClosed, currentStream.stream.id == newStream.stream.id else { return }
-        externalSubtitleTracks = tracks
-        if hasEnumeratedEmbeddedTracks {
-            applyPendingSubtitleSelection()
-        }
         updateActiveSkipSegment()
         evaluateAutoSkipIfNeeded()
     }
@@ -661,7 +686,6 @@ public final class PlayerController {
     public func retryPlayback() async {
         guard !isClosed, isStarted else { return }
         let targetStream = currentStream
-        let targetStreamID = targetStream.stream.id
         let retryPosition = max(0, max(currentTime, engine?.currentTime ?? 0))
 
         playbackGeneration &+= 1
@@ -673,6 +697,8 @@ public final class PlayerController {
         seekRecoveryAttempted = false
         seekTorrentProgressObserved = false
         lastTorrentProgressBytes = nil
+        pausedByViewer = false
+        extrasStreamID = nil
         isBuffering = true
         isPlaying = false
         bufferedTime = clampedTime(retryPosition)
@@ -686,32 +712,24 @@ public final class PlayerController {
         torrentStats = nil
         await stopActiveTorrentSession()
 
-        do {
-            let prepared = try await preparePlayback(for: targetStream)
-            guard !isClosed,
-                  generation == playbackGeneration,
-                  currentStream.stream.id == targetStreamID else {
-                if let torrent = prepared.torrent {
-                    await streamCacheManager.stopStreamingSession(
-                        torrentID: torrent.torrentID,
-                        infoHash: torrent.infoHash
-                    )
-                }
-                return
-            }
-            installPreparedPlayback(prepared, startAt: retryPosition)
-        } catch {
-            guard !isClosed,
-                  generation == playbackGeneration,
-                  currentStream.stream.id == targetStreamID else { return }
-            playbackURL = nil
-            headers = [:]
-            resetSubtitleStateForPlayback()
-            presentPlaybackError(error)
-            isBuffering = false
-            isPlaying = false
-            bufferedTime = currentTime
-            cachedBarRanges = []
+        guard await prepareAndInstall(
+            targetStream,
+            startAt: retryPosition,
+            generation: generation
+        ) else { return }
+        await loadExtras(for: targetStream)
+    }
+
+    /// The engine restarted (its local server died while the app was
+    /// suspended), so the open torrent's URL and ID are no longer valid.
+    /// Prepares it again at the same position and keeps a pause paused.
+    func handleTorrentEngineRestarted() {
+        guard isStarted, !isClosed, activeTorrent != nil,
+              recoveryTask == nil, !isPreparingForViewer else { return }
+        let wasIdle = !isPlaying && !isBuffering && errorMessage == nil
+        let staysPaused = pausedByViewer || wasIdle
+        recoveryTask = Task { [weak self] in
+            await self?.reprepareActiveTorrent(staysPaused: staysPaused)
         }
     }
 
@@ -719,12 +737,15 @@ public final class PlayerController {
 
     public func play() {
         guard !isClosed else { return }
+        pausedByViewer = false
+        redrawsPausedFrameWhenReady = false
         engine?.play()
         isPlaying = true
         didReachEnd = false
     }
 
     public func pause() async {
+        pausedByViewer = true
         engine?.pause()
         isPlaying = false
         await persistWatchProgress()
@@ -962,6 +983,10 @@ public final class PlayerController {
         normalizeBufferedTime()
         recomputeCachedBarRanges()
         updateActiveSkipSegment()
+        if redrawsPausedFrameWhenReady {
+            redrawsPausedFrameWhenReady = false
+            engine?.seek(to: currentTime)
+        }
     }
 
     public func handleEngineState(isPlaying: Bool, isBuffering: Bool? = nil) {
@@ -976,6 +1001,7 @@ public final class PlayerController {
             }
         }
         if isPlaying, isBuffering != true {
+            hasPlayedCurrentStream = true
             markPlaybackRecoveredIfNeeded()
             // Whatever path got playback running again (seek, reconnect,
             // viewer retry), the error card must clear as soon as playback is
@@ -1007,7 +1033,7 @@ public final class PlayerController {
         // callbacks (e.g. `.error` state followed by `finish(error:)`).
         guard recoveryTask == nil else { return }
 
-        if canAttemptDropRecovery {
+        if canAttemptDropRecovery, isWorthRetrying(presentation.kind) {
             scheduleDropRecovery()
             return
         }
@@ -1072,6 +1098,7 @@ public final class PlayerController {
         let didAdvance = clamped > currentTime + 0.000_001
         currentTime = clamped
         if didAdvance {
+            hasPlayedCurrentStream = true
             // Time advancing is proof playback is actually running, so clear
             // any error card even if state callbacks lag behind.
             clearPlaybackError()
@@ -1132,8 +1159,20 @@ public final class PlayerController {
             && !isClosed
             && playbackURL != nil
             && engine != nil
-            && currentTime > 0
             && recoveryAttempts < maxRecoveryAttempts
+    }
+
+    /// Some failures come back the same on every try. A torrent's local URL is
+    /// the exception: "not found" there means the engine renumbered it.
+    private func isWorthRetrying(_ kind: PlaybackErrorKind) -> Bool {
+        switch kind {
+        case .accessDenied, .notFound:
+            return activeTorrent != nil
+        case .invalidData:
+            return hasPlayedCurrentStream
+        default:
+            return true
+        }
     }
 
     private func scheduleDropRecovery() {
@@ -1150,19 +1189,71 @@ public final class PlayerController {
                 try? await Task.sleep(nanoseconds: nanoseconds)
             }
             guard !Task.isCancelled, let self else { return }
-            self.performDropRecovery()
+            await self.performDropRecovery()
         }
     }
 
-    private func performDropRecovery() {
-        recoveryTask = nil
-        guard !isClosed, isRecoveringFromDrop, playbackURL != nil else { return }
-        reloadEngine(at: currentTime)
+    private func performDropRecovery() async {
+        guard !isClosed, isRecoveringFromDrop, playbackURL != nil else {
+            recoveryTask = nil
+            return
+        }
+        if activeTorrent != nil {
+            await reprepareActiveTorrent(staysPaused: pausedByViewer)
+        } else {
+            recoveryTask = nil
+            reloadEngine(at: currentTime)
+            if pausedByViewer { holdPausedAfterReload() }
+        }
     }
 
     private func reloadPlaybackForSeekRecovery(at target: TimeInterval) {
         guard !isClosed, playbackURL != nil else { return }
-        reloadEngine(at: target)
+        guard activeTorrent != nil else {
+            reloadEngine(at: target)
+            return
+        }
+        currentTime = clampedTime(target)
+        // A recovery already under way loads at the newest position.
+        guard recoveryTask == nil, !isPreparingForViewer else { return }
+        isBuffering = true
+        isPlaying = false
+        recoveryTask = Task { [weak self] in
+            guard let self else { return }
+            await self.reprepareActiveTorrent(staysPaused: self.pausedByViewer)
+        }
+    }
+
+    /// Runs the whole torrent preparation again, because an engine restart
+    /// changes both the local server's port and the torrent's ID. The peers of
+    /// a torrent that is still running are kept. Runs inside `recoveryTask`.
+    private func reprepareActiveTorrent(staysPaused: Bool) async {
+        guard !Task.isCancelled, !isClosed else { return }
+        let target = currentStream
+        playbackGeneration &+= 1
+        let generation = playbackGeneration
+        do {
+            let prepared = try await preparePlayback(for: target)
+            guard !Task.isCancelled, isCurrent(generation, streamID: target.stream.id) else {
+                await discard(prepared)
+                return
+            }
+            recoveryTask = nil
+            activate(prepared)
+            reloadEngine(at: currentTime)
+            if staysPaused || pausedByViewer { holdPausedAfterReload() }
+        } catch {
+            guard !Task.isCancelled, isCurrent(generation, streamID: target.stream.id) else { return }
+            recoveryTask = nil
+            handlePlaybackError(error)
+        }
+    }
+
+    private func holdPausedAfterReload() {
+        redrawsPausedFrameWhenReady = true
+        isRecoveringFromDrop = false
+        isBuffering = false
+        engine?.pause()
     }
 
     /// Shared reload path for drop and seek recovery; always reselects the
@@ -1185,7 +1276,7 @@ public final class PlayerController {
     /// Clears recovery state once playback is running smoothly again, resetting
     /// the retry budget for any future drop.
     private func markPlaybackRecoveredIfNeeded() {
-        guard isRecoveringFromDrop else { return }
+        guard isRecoveringFromDrop || recoveryAttempts > 0 else { return }
         cancelRecovery()
         isRecoveringFromDrop = false
         recoveryAttempts = 0
@@ -1633,28 +1724,34 @@ public final class PlayerController {
         recoveryAttempts = 0
         seekRecoveryAttempted = false
         seekTorrentProgressObserved = false
+        currentTime = startAt
+        resumeTime = startAt
+        bufferedTime = clampedTime(startAt)
+        isBuffering = true
+        clearPlaybackError()
+        resetSubtitleStateForPlayback()
+        activate(prepared)
+        engine?.setExpectedFileSize(prepared.torrent?.fileSizeBytes ?? 0)
+        engine?.load(url: prepared.url, headers: prepared.headers, startTime: startAt)
+        if pausedByViewer { holdPausedAfterReload() }
+    }
+
+    /// Makes `prepared` the session's source without touching the engine.
+    private func activate(_ prepared: PreparedPlayback) {
         activeTorrent = prepared.torrent
         activeTorrentID = prepared.torrent?.torrentID
         activeTorrentInfoHash = prepared.torrent?.infoHash
         playbackURL = prepared.url
         headers = prepared.headers
-        currentTime = startAt
-        resumeTime = startAt
-        bufferedTime = clampedTime(startAt)
         torrentCachedRanges = []
         cachedBarRanges = []
         lastTorrentProgressBytes = nil
-        errorMessage = nil
-        isBuffering = true
-        resetSubtitleStateForPlayback()
         if let torrent = prepared.torrent {
             startTorrentStatsPolling(torrentID: torrent.torrentID)
         } else {
             stopTorrentStatsPolling()
             torrentStats = nil
         }
-        engine?.setExpectedFileSize(prepared.torrent?.fileSizeBytes ?? 0)
-        engine?.load(url: prepared.url, headers: prepared.headers, startTime: startAt)
     }
 
     private func stopActiveTorrentSession() async {

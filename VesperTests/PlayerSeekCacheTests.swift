@@ -396,6 +396,7 @@ final class PlayerSeekCacheTests: XCTestCase {
         await controller.start()
         let torrentID = try XCTUnwrap(controller.activeTorrentID)
         let hash = String(repeating: "a", count: 40)
+        let folder = await base.currentStatus(id: torrentID)?.outputFolder ?? ""
         controller.updatePlaybackTime(10, duration: 7200)
         controller.play()
 
@@ -412,6 +413,7 @@ final class PlayerSeekCacheTests: XCTestCase {
                 downloadSpeedBps: speed,
                 livePeers: 4,
                 seenPeers: 6,
+                outputFolder: folder,
                 files: [file]
             )
         }

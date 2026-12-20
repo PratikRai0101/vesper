@@ -1195,6 +1195,7 @@ final class PlayerControllerTests: XCTestCase {
 
     func testTryAgainRePreparesTorrentStreamWithFreshURL() async throws {
         let torrentEngine = FakeTorrentEngine()
+        await torrentEngine.setSuspendPausesTorrent(true)
         let file = TorrentFile(index: 0, name: "Movie.2024.1080p.mkv", length: 1_000_000_000)
         await torrentEngine.configure(files: [file], totalBytes: 1_000_000_000)
         let profileManager = try await makeProfileManager()
@@ -1250,6 +1251,159 @@ final class PlayerControllerTests: XCTestCase {
         XCTAssertTrue(resumed.contains(2))
 
         await controller.close()
+    }
+
+    // MARK: - Torrent recovery
+
+    private struct TorrentSession {
+        let controller: PlayerController
+        let cache: StreamCacheManager
+        let engine: FakeTorrentEngine
+        let profileManager: ProfileManager
+    }
+
+    private func startTorrentSession(
+        mock: MockPlayerEngine,
+        maxRecoveryAttempts: Int = 2
+    ) async throws -> TorrentSession {
+        let engine = FakeTorrentEngine()
+        await engine.setSuspendPausesTorrent(true)
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: engine, profileManager: profileManager)
+        let hash = String(repeating: "a", count: 40)
+        let controller = PlayerController(
+            title: makeTitle(runtimeMinutes: 120),
+            initialStream: ranked(TorrentTestSupport.torrentStream(id: "torrent-a", infoHash: hash)),
+            profileManager: profileManager,
+            streamCacheManager: cache,
+            backgroundKeepAlive: makeKeepAlive().0,
+            torrentEngine: engine,
+            torrentPollInterval: 0.01,
+            recoveryBackoffBase: 0.02,
+            maxRecoveryAttempts: maxRecoveryAttempts
+        )
+        controller.attachEngine(mock)
+        await controller.start()
+        return TorrentSession(
+            controller: controller, cache: cache, engine: engine, profileManager: profileManager
+        )
+    }
+
+    func testTorrentThatFailsBeforeStartingRecoversWithFreshURL() async throws {
+        let mock = MockPlayerEngine()
+        let session = try await startTorrentSession(mock: mock)
+        let controller = session.controller
+        XCTAssertEqual(controller.currentTime, 0)
+
+        await session.engine.simulateRestartPreservingTorrents()
+        controller.handlePlaybackError("Connection refused")
+        XCTAssertTrue(controller.isRecoveringFromDrop)
+        XCTAssertNil(controller.errorMessage)
+
+        let reloaded = await waitUntil { mock.loadCount == 2 }
+        XCTAssertTrue(reloaded)
+        XCTAssertEqual(controller.activeTorrentID, 2)
+        XCTAssertEqual(
+            mock.loadedURL?.absoluteString,
+            "http://127.0.0.1:45678/torrents/2/stream/0"
+        )
+        let pauses = await session.engine.pausedTorrentIDs
+        XCTAssertTrue(pauses.isEmpty, "Recovery must not drop the torrent's peers")
+
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+        XCTAssertFalse(controller.isRecoveringFromDrop)
+        await controller.close()
+    }
+
+    func testEngineRestartReloadsPlayingTorrentAtItsPosition() async throws {
+        let mock = MockPlayerEngine()
+        let session = try await startTorrentSession(mock: mock)
+        let controller = session.controller
+        controller.play()
+        controller.updatePlaybackTime(640, duration: 7200)
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+
+        await session.engine.simulateRestartPreservingTorrents()
+        controller.handleTorrentEngineRestarted()
+        // A second report of the same restart must not reload twice.
+        controller.handleTorrentEngineRestarted()
+
+        let reloaded = await waitUntil { mock.loadCount == 2 }
+        XCTAssertTrue(reloaded)
+        XCTAssertEqual(mock.loadedStartTime, 640, accuracy: 0.0001)
+        XCTAssertEqual(controller.activeTorrentID, 2)
+        XCTAssertEqual(mock.pauseCount, 0)
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(mock.loadCount, 2)
+        await controller.close()
+    }
+
+    func testEngineRestartKeepsPausedTorrentPaused() async throws {
+        let mock = MockPlayerEngine()
+        let session = try await startTorrentSession(mock: mock)
+        let controller = session.controller
+        controller.play()
+        controller.updatePlaybackTime(640, duration: 7200)
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+        await controller.pause()
+        let pausesBefore = mock.pauseCount
+
+        await session.engine.simulateRestartPreservingTorrents()
+        controller.handleTorrentEngineRestarted()
+
+        let reloaded = await waitUntil { mock.loadCount == 2 }
+        XCTAssertTrue(reloaded)
+        XCTAssertEqual(mock.pauseCount, pausesBefore + 1)
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertFalse(controller.isBuffering)
+
+        // The paused frame is drawn again once the new engine is ready.
+        controller.handleEngineReady(duration: 7200)
+        XCTAssertEqual(mock.seekCalls, [640])
+        XCTAssertEqual(mock.playCount, 1)
+        await controller.close()
+    }
+
+    func testRecoveryInterruptedByCloseOrSwitchNeverLoadsOldTorrent() async throws {
+        let mock = MockPlayerEngine()
+        let session = try await startTorrentSession(mock: mock)
+        session.controller.handlePlaybackError("Connection refused")
+        await session.controller.close()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(mock.loadCount, 1)
+        let closed = await session.engine.currentStatus(id: 1)
+        XCTAssertEqual(closed?.paused, true)
+
+        let otherMock = MockPlayerEngine()
+        let other = try await startTorrentSession(mock: otherMock)
+        other.controller.handleTorrentEngineRestarted()
+        await other.controller.switchStream(to: ranked(directStream()))
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(otherMock.loadedURL, URL(string: "https://cdn.example.com/movie.mp4"))
+        let switched = await other.engine.currentStatus(id: 1)
+        XCTAssertEqual(switched?.paused, true)
+        await other.controller.close()
+    }
+
+    func testPermanentFailuresAreNotRetriedForDirectStreams() async throws {
+        for message in ["Server returned 403 Forbidden", "HTTP error 404", "Invalid data found when processing input"] {
+            let profileManager = try await makeProfileManager()
+            let cache = try await makeCache(engine: FakeTorrentEngine(), profileManager: profileManager)
+            let mock = MockPlayerEngine()
+            let controller = makePlaybackController(
+                profileManager: profileManager,
+                cache: cache,
+                keepAlive: makeKeepAlive().0,
+                mock: mock,
+                runtimeMinutes: 120,
+                recoveryBackoffBase: 0.01
+            )
+            await controller.start()
+            controller.handlePlaybackError(message)
+            XCTAssertFalse(controller.isRecoveringFromDrop, message)
+            XCTAssertNotNil(controller.errorMessage, message)
+            await controller.close()
+        }
     }
 
     // MARK: - Helpers
