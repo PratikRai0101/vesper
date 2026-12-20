@@ -37,6 +37,8 @@ public struct TorrentPlaybackStats: Sendable, Equatable {
     public var seenPeers: Int
     /// Bytes buffered by the torrent engine as a 0...1 fraction.
     public var bufferedFraction: Double
+    /// The engine is verifying data already on disk before it downloads.
+    public var isCheckingFiles: Bool
 
     public var bufferedPercent: Int {
         Int((min(1, max(0, bufferedFraction)) * 100).rounded())
@@ -47,13 +49,15 @@ public struct TorrentPlaybackStats: Sendable, Equatable {
         uploadSpeedBps: Int64 = 0,
         livePeers: Int = 0,
         seenPeers: Int = 0,
-        bufferedFraction: Double = 0
+        bufferedFraction: Double = 0,
+        isCheckingFiles: Bool = false
     ) {
         self.downloadSpeedBps = downloadSpeedBps
         self.uploadSpeedBps = uploadSpeedBps
         self.livePeers = livePeers
         self.seenPeers = seenPeers
         self.bufferedFraction = min(1, max(0, bufferedFraction))
+        self.isCheckingFiles = isCheckingFiles
     }
 
     public init(status: TorrentStatus) {
@@ -70,7 +74,8 @@ public struct TorrentPlaybackStats: Sendable, Equatable {
             uploadSpeedBps: status.uploadSpeedBps,
             livePeers: status.livePeers,
             seenPeers: status.seenPeers,
-            bufferedFraction: fraction
+            bufferedFraction: fraction,
+            isCheckingFiles: status.state == "initializing"
         )
     }
 }
@@ -147,6 +152,8 @@ public final class PlayerController {
     @ObservationIgnored public let seekWatchdogDelay: TimeInterval
     @ObservationIgnored public let recoveryBackoffBase: TimeInterval
     @ObservationIgnored public let maxRecoveryAttempts: Int
+    /// How long a waiting torrent may go without any sign of data.
+    @ObservationIgnored public let torrentStallLimit: TimeInterval
 
     // MARK: - Observable playback state
 
@@ -181,6 +188,9 @@ public final class PlayerController {
     /// True while a silent reconnect reload is in flight after a transient
     /// playback drop, so the HUD can show "Reconnecting…".
     public private(set) var isRecoveringFromDrop: Bool = false
+    /// True while start, switch, or Try Again is preparing a Stream, before
+    /// the engine has anything to load.
+    public private(set) var isPreparingForViewer = false
 
     public private(set) var aspectMode: PlayerAspectMode = .fit
     public private(set) var playbackRate: Double = 1.0
@@ -228,6 +238,9 @@ public final class PlayerController {
     @ObservationIgnored private var seekStartedAt = Date()
     @ObservationIgnored private var seekTorrentProgressObserved = false
     @ObservationIgnored private var lastTorrentProgressBytes: Int64?
+    @ObservationIgnored private var torrentStallSeconds: TimeInterval = 0
+    @ObservationIgnored private var lastStallCheck: Date?
+    @ObservationIgnored private var lastTorrentStatus: TorrentStatus?
     @ObservationIgnored private var lastCheckpointTime: TimeInterval = 0
     @ObservationIgnored private var didReachEnd = false
     @ObservationIgnored private var pendingRelativeSeekTask: Task<Void, Never>?
@@ -236,12 +249,10 @@ public final class PlayerController {
     /// Bumped whenever a new prepare starts or the session closes/switches so
     /// an in-flight re-prepare never installs stale playback.
     @ObservationIgnored private var playbackGeneration: UInt64 = 0
-    /// True while start, switch, or Try Again is preparing a Stream.
-    @ObservationIgnored private var isPreparingForViewer = false
     /// The viewer asked for a pause, so a reload must not start playing.
     @ObservationIgnored private var pausedByViewer = false
     /// The current Stream has shown video at least once since it was chosen.
-    @ObservationIgnored private var hasPlayedCurrentStream = false
+    private var hasPlayedCurrentStream = false
     /// Set when a paused session reloads, so the engine redraws its frame.
     @ObservationIgnored private var redrawsPausedFrameWhenReady = false
     /// Stream whose Skip Segments and external subtitles have been looked up.
@@ -281,6 +292,7 @@ public final class PlayerController {
         seekWatchdogDelay: TimeInterval = 8.0,
         recoveryBackoffBase: TimeInterval = 1.0,
         maxRecoveryAttempts: Int = 2,
+        torrentStallLimit: TimeInterval = 90,
         deviceLanguages: [String] = Locale.preferredLanguages,
         initialSubtitleChoice: SubtitleChoice? = nil
     ) {
@@ -308,6 +320,7 @@ public final class PlayerController {
         self.seekWatchdogDelay = max(0.001, seekWatchdogDelay)
         self.recoveryBackoffBase = max(0, recoveryBackoffBase)
         self.maxRecoveryAttempts = max(0, maxRecoveryAttempts)
+        self.torrentStallLimit = max(0.001, torrentStallLimit)
         self.deviceLanguages = deviceLanguages
         self.manualSubtitleChoice = initialSubtitleChoice
     }
@@ -422,6 +435,29 @@ public final class PlayerController {
 
     public var isStreamingTorrent: Bool {
         currentStream.stream.isTorrent && activeTorrentID != nil
+    }
+
+    /// What a torrent Stream is waiting for before its first frame, or nil
+    /// once it has played or when the Stream isn't a torrent.
+    public var torrentWaitDescription: String? {
+        guard currentStream.stream.isTorrent, !hasPlayedCurrentStream, !isClosed else { return nil }
+        guard let stats = torrentStats, activeTorrentID != nil else {
+            return isPreparingForViewer || activeTorrentID != nil
+                ? "Finding people sharing this video…"
+                : nil
+        }
+        if stats.isCheckingFiles { return "Checking saved data…" }
+        if stats.bufferedFraction >= 1 { return "Opening the video…" }
+        if stats.downloadSpeedBps > 0 {
+            let speed = ByteCountFormatter.string(
+                fromByteCount: stats.downloadSpeedBps,
+                countStyle: .file
+            )
+            return "Downloading the first part… · \(speed)/s"
+        }
+        guard stats.livePeers > 0 else { return "Finding people sharing this video…" }
+        let people = stats.livePeers == 1 ? "1 person" : "\(stats.livePeers) people"
+        return "Connected to \(people), waiting for data…"
     }
 
     public var shouldShowNextEpisodePrompt: Bool {
@@ -602,6 +638,7 @@ public final class PlayerController {
         guard !isClosed else { return }
         isClosed = true
         playbackGeneration &+= 1
+        isPreparingForViewer = false
         cancelPendingRelativeSeek()
         cancelRecovery()
         isRecoveringFromDrop = false
@@ -1001,7 +1038,7 @@ public final class PlayerController {
             }
         }
         if isPlaying, isBuffering != true {
-            hasPlayedCurrentStream = true
+            if !hasPlayedCurrentStream { hasPlayedCurrentStream = true }
             markPlaybackRecoveredIfNeeded()
             // Whatever path got playback running again (seek, reconnect,
             // viewer retry), the error card must clear as soon as playback is
@@ -1098,7 +1135,7 @@ public final class PlayerController {
         let didAdvance = clamped > currentTime + 0.000_001
         currentTime = clamped
         if didAdvance {
-            hasPlayedCurrentStream = true
+            if !hasPlayedCurrentStream { hasPlayedCurrentStream = true }
             // Time advancing is proof playback is actually running, so clear
             // any error card even if state callbacks lag behind.
             clearPlaybackError()
@@ -1746,6 +1783,7 @@ public final class PlayerController {
         torrentCachedRanges = []
         cachedBarRanges = []
         lastTorrentProgressBytes = nil
+        lastTorrentStatus = nil
         if let torrent = prepared.torrent {
             startTorrentStatsPolling(torrentID: torrent.torrentID)
         } else {
@@ -1769,6 +1807,7 @@ public final class PlayerController {
 
     private func startTorrentStatsPolling(torrentID: Int) {
         stopTorrentStatsPolling()
+        resetTorrentStallClock()
         guard torrentEngine != nil else { return }
         let interval = torrentPollInterval
         torrentPollTask = Task { [weak self] in
@@ -1776,6 +1815,7 @@ public final class PlayerController {
                 guard let self else { return }
                 await self.refreshTorrentStats(torrentID: torrentID)
                 if Task.isCancelled { return }
+                self.checkForStalledTorrent()
                 let nanoseconds = UInt64(max(0.001, interval) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: nanoseconds)
             }
@@ -1785,6 +1825,46 @@ public final class PlayerController {
     private func stopTorrentStatsPolling() {
         torrentPollTask?.cancel()
         torrentPollTask = nil
+    }
+
+    private func resetTorrentStallClock() {
+        torrentStallSeconds = 0
+        lastStallCheck = nil
+    }
+
+    /// The local server never times a read out, so a torrent without data
+    /// would keep the viewer waiting forever. Fails the Stream once it has
+    /// waited `torrentStallLimit` with no download speed and no progress.
+    private func checkForStalledTorrent() {
+        let isWaiting = isBuffering && !pausedByViewer && errorMessage == nil
+            && recoveryTask == nil && !isPreparingForViewer
+        let needsData = lastTorrentStatus.map { !$0.finished && $0.state != "initializing" } ?? true
+        guard isWaiting, needsData else {
+            resetTorrentStallClock()
+            return
+        }
+        let now = Date()
+        defer { lastStallCheck = now }
+        guard let lastStallCheck else { return }
+        // Time spent suspended is one long gap between checks, not waiting.
+        torrentStallSeconds += min(now.timeIntervalSince(lastStallCheck), torrentPollInterval * 3)
+        guard torrentStallSeconds >= torrentStallLimit else { return }
+
+        let hasPeers = (torrentStats?.livePeers ?? 0) > 0
+        cancelPendingRelativeSeek()
+        isRecoveringFromDrop = false
+        recoveryAttempts = 0
+        playbackGeneration &+= 1
+        presentPlaybackError(PlaybackErrorPresentation(
+            kind: hasPeers ? .stalledTorrent : .noPeers,
+            technicalDetail: "No data for \(Int(torrentStallLimit)) seconds"
+        ))
+        isBuffering = false
+        isPlaying = false
+        bufferedTime = currentTime
+        stopTorrentStatsPolling()
+        engine?.stop()
+        Task { await stopActiveTorrentSession() }
     }
 
     /// Fetches the latest `TorrentStatus` for the active torrent Stream.
@@ -1798,10 +1878,12 @@ public final class PlayerController {
         do {
             let status = try await torrentEngine.status(torrentID: torrentID)
             guard activeTorrentID == torrentID, !isClosed else { return }
+            lastTorrentStatus = status
             let previousProgress = lastTorrentProgressBytes
             if let previousProgress {
                 if status.progressBytes > previousProgress {
                     seekTorrentProgressObserved = true
+                    resetTorrentStallClock()
                 }
             } else if status.progressBytes > 0 {
                 seekTorrentProgressObserved = true
@@ -1810,6 +1892,7 @@ public final class PlayerController {
             // way shows up as download speed first.
             if status.downloadSpeedBps > 0 {
                 seekTorrentProgressObserved = true
+                resetTorrentStallClock()
             }
             lastTorrentProgressBytes = status.progressBytes
             torrentStats = TorrentPlaybackStats(status: status)

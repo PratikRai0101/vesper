@@ -12,6 +12,10 @@ public enum PlaybackErrorKind: String, Equatable, Sendable {
     case serverError
     case invalidData
     case hostUnavailable
+    /// Nobody is sharing the torrent, so there is nothing to download.
+    case noPeers
+    /// People share the torrent, but no data has arrived.
+    case stalledTorrent
     case other
 
     public var plainMessage: String {
@@ -30,6 +34,10 @@ public enum PlaybackErrorKind: String, Equatable, Sendable {
             return "This link doesn't contain playable video."
         case .hostUnavailable:
             return "Can't reach the Stream's source. Check your internet connection."
+        case .noPeers:
+            return "Nobody seems to be sharing this video right now. Try again later or choose another Stream."
+        case .stalledTorrent:
+            return "The people sharing this video aren't sending any data. Try again or choose another Stream."
         case .other:
             return "Something went wrong while playing this Stream."
         }
@@ -206,6 +214,7 @@ public enum PlaybackErrorMapper {
     static func kind(forTechnicalText text: String) -> PlaybackErrorKind? {
         let lower = text.lowercased()
         guard !lower.isEmpty else { return nil }
+        if lower.contains("no peers") { return .noPeers }
         if lower.contains("connection refused") { return .connectionRefused }
         if lower.contains("timed out") || lower.contains("timeout") { return .timedOut }
         if let status = httpStatusCode(in: lower) {

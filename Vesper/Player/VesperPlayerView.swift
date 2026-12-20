@@ -674,6 +674,7 @@ public struct VesperPlayerView: View {
 
     private var showsBufferingHUD: Bool {
         controller.isRecoveringFromDrop
+            || controller.isPreparingForViewer
             || controller.pendingSeekTarget != nil
             || (controller.isBuffering && !controller.isPlaying)
     }
@@ -681,6 +682,12 @@ public struct VesperPlayerView: View {
     private var bufferingHUDText: String {
         if controller.isRecoveringFromDrop {
             return "Reconnecting…"
+        }
+        if let waiting = controller.torrentWaitDescription {
+            return waiting
+        }
+        if controller.isPreparingForViewer {
+            return "Opening the video…"
         }
         if let target = controller.pendingSeekTarget {
             return "Seeking to \(timecode(target))…"

@@ -1264,7 +1264,8 @@ final class PlayerControllerTests: XCTestCase {
 
     private func startTorrentSession(
         mock: MockPlayerEngine,
-        maxRecoveryAttempts: Int = 2
+        maxRecoveryAttempts: Int = 2,
+        torrentStallLimit: TimeInterval = 90
     ) async throws -> TorrentSession {
         let engine = FakeTorrentEngine()
         await engine.setSuspendPausesTorrent(true)
@@ -1280,7 +1281,8 @@ final class PlayerControllerTests: XCTestCase {
             torrentEngine: engine,
             torrentPollInterval: 0.01,
             recoveryBackoffBase: 0.02,
-            maxRecoveryAttempts: maxRecoveryAttempts
+            maxRecoveryAttempts: maxRecoveryAttempts,
+            torrentStallLimit: torrentStallLimit
         )
         controller.attachEngine(mock)
         await controller.start()
@@ -1383,6 +1385,100 @@ final class PlayerControllerTests: XCTestCase {
         let switched = await other.engine.currentStatus(id: 1)
         XCTAssertEqual(switched?.paused, true)
         await other.controller.close()
+    }
+
+    private func updateTorrent(
+        _ engine: FakeTorrentEngine,
+        _ change: (inout TorrentStatus) -> Void
+    ) async throws {
+        var status = try requireValue(await engine.currentStatus(id: 1))
+        change(&status)
+        await engine.setStatus(status)
+    }
+
+    func testTorrentWithNoDataFailsWithAPlainMessageAndCanBeRetried() async throws {
+        let mock = MockPlayerEngine()
+        let session = try await startTorrentSession(mock: mock, torrentStallLimit: 0.15)
+        let controller = session.controller
+
+        let failed = await waitUntil { controller.errorMessage != nil }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(controller.errorMessage, PlaybackErrorKind.noPeers.plainMessage)
+        XCTAssertFalse(controller.isBuffering)
+        XCTAssertFalse(controller.isRecoveringFromDrop)
+        let stopped = await waitUntil { controller.activeTorrentID == nil }
+        XCTAssertTrue(stopped)
+
+        await controller.retryPlayback()
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertEqual(mock.loadCount, 2)
+        await controller.close()
+    }
+
+    func testTorrentStallClockRestartsOnAnySignOfData() async throws {
+        let mock = MockPlayerEngine()
+        let session = try await startTorrentSession(mock: mock, torrentStallLimit: 0.3)
+        let controller = session.controller
+
+        // Whole pieces arriving, then only speed, then a file check.
+        for step in 1...8 {
+            try await updateTorrent(session.engine) { $0.progressBytes = Int64(step) * 1_000 }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try await updateTorrent(session.engine) { $0.downloadSpeedBps = 2_000 }
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        try await updateTorrent(session.engine) {
+            $0.downloadSpeedBps = 0
+            $0.state = "initializing"
+        }
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertNil(controller.errorMessage)
+
+        try await updateTorrent(session.engine) {
+            $0.state = "live"
+            $0.livePeers = 2
+        }
+        let failed = await waitUntil { controller.errorMessage != nil }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(controller.errorMessage, PlaybackErrorKind.stalledTorrent.plainMessage)
+        await controller.close()
+    }
+
+    func testTorrentStallClockIgnoresPausedAndPlayingStreams() async throws {
+        let mock = MockPlayerEngine()
+        let session = try await startTorrentSession(mock: mock, torrentStallLimit: 0.1)
+        let controller = session.controller
+        await controller.pause()
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertNil(controller.errorMessage)
+
+        controller.play()
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertNil(controller.errorMessage)
+        await controller.close()
+    }
+
+    func testTorrentWaitDescriptionSaysWhatIsHappening() async throws {
+        let mock = MockPlayerEngine()
+        let session = try await startTorrentSession(mock: mock)
+        let controller = session.controller
+        XCTAssertEqual(controller.torrentWaitDescription, "Finding people sharing this video…")
+
+        func expect(_ prefix: String, _ change: (inout TorrentStatus) -> Void) async throws {
+            try await updateTorrent(session.engine, change)
+            let matched = await waitUntil {
+                controller.torrentWaitDescription?.hasPrefix(prefix) == true
+            }
+            XCTAssertTrue(matched, "\(prefix) vs \(controller.torrentWaitDescription ?? "nil")")
+        }
+        try await expect("Connected to 1 person") { $0.livePeers = 1 }
+        try await expect("Downloading the first part") { $0.downloadSpeedBps = 2_000_000 }
+        try await expect("Checking saved data") { $0.state = "initializing" }
+
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+        XCTAssertNil(controller.torrentWaitDescription)
+        await controller.close()
     }
 
     func testPermanentFailuresAreNotRetriedForDirectStreams() async throws {
