@@ -54,12 +54,16 @@ public struct PlaybackErrorPresentation: Equatable, Sendable {
     public let kind: PlaybackErrorKind
     public let message: String
     public let technicalDetail: String?
+    /// FFmpeg or system error number, when there is one.
+    public let code: Int?
 
     public init(
         kind: PlaybackErrorKind,
         message: String? = nil,
-        technicalDetail: String? = nil
+        technicalDetail: String? = nil,
+        code: Int? = nil
     ) {
+        self.code = code
         self.kind = kind
         self.message = message ?? kind.plainMessage
         let trimmed = technicalDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -97,7 +101,8 @@ public enum PlaybackErrorMapper {
         }
         return PlaybackErrorPresentation(
             kind: resolvedKind,
-            technicalDetail: technicalDetail(for: error, avInfo: info)
+            technicalDetail: technicalDetail(for: error, avInfo: info),
+            code: info.map { Int($0.code) } ?? nsError.code
         )
     }
 

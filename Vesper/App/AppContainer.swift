@@ -142,6 +142,7 @@ final class AppContainer {
     let p2pGuard: P2PNetworkGuard
     let streamAggregator: StreamAggregator
     let webPageLinks: WebPageLinks
+    let playbackLog: PlaybackLog
     let skipSegmentResolver: SkipSegmentResolver
     private(set) var syncCoordinator: SyncCoordinator
 
@@ -298,6 +299,7 @@ final class AppContainer {
         self.p2pGuard = guardInstance
         self.streamAggregator = aggregator
         self.webPageLinks = WebPageLinks(directory: store.baseDirectory)
+        self.playbackLog = PlaybackLog(directory: store.baseDirectory)
         self.skipSegmentResolver = skipSegmentResolver
         self.syncCoordinator = coordinator
         self.trackerConfiguration = config
@@ -804,6 +806,7 @@ final class AppContainer {
             syncCoordinator: syncCoordinator,
             torrentEngine: torrentEngine,
             webPageLinks: webPageLinks,
+            playbackLog: playbackLog,
             initialSubtitleChoice: initialSubtitleChoice
         )
         activePlayerController = controller

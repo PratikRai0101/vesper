@@ -148,6 +148,9 @@ public final class PlayerController {
     @ObservationIgnored private let subtitleSession: URLSession
     @ObservationIgnored private let webPageLinks: WebPageLinks?
     @ObservationIgnored private let webPageCheckDelay: TimeInterval
+    @ObservationIgnored private let playbackLog: PlaybackLog?
+    @ObservationIgnored private var lastLoadAt: Date?
+    @ObservationIgnored private var lastLogWrite: Task<Void, Never>?
     @ObservationIgnored private let torrentPollInterval: TimeInterval
     @ObservationIgnored private let progressCheckpointInterval: TimeInterval
     @ObservationIgnored public let seekCoalesceInterval: TimeInterval
@@ -301,6 +304,7 @@ public final class PlayerController {
         torrentStallLimit: TimeInterval = 90,
         webPageLinks: WebPageLinks? = nil,
         webPageCheckDelay: TimeInterval = 4,
+        playbackLog: PlaybackLog? = nil,
         deviceLanguages: [String] = Locale.preferredLanguages,
         initialSubtitleChoice: SubtitleChoice? = nil
     ) {
@@ -324,6 +328,7 @@ public final class PlayerController {
         self.subtitleSession = subtitleSession
         self.webPageLinks = webPageLinks
         self.webPageCheckDelay = max(0, webPageCheckDelay)
+        self.playbackLog = playbackLog
         self.torrentPollInterval = max(0.005, torrentPollInterval)
         self.progressCheckpointInterval = max(0.1, progressCheckpointInterval)
         self.seekCoalesceInterval = max(0, seekCoalesceInterval)
@@ -550,6 +555,9 @@ public final class PlayerController {
         generation: UInt64
     ) async -> Bool {
         isPreparingForViewer = true
+        lastLoadAt = Date()
+        lastTorrentStatus = nil
+        log(.load)
         defer {
             if generation == playbackGeneration { isPreparingForViewer = false }
         }
@@ -567,6 +575,7 @@ public final class PlayerController {
             headers = [:]
             resetSubtitleStateForPlayback()
             presentPlaybackError(error)
+            log(.error, PlaybackErrorMapper.presentation(for: error))
             isBuffering = false
             isPlaying = false
             bufferedTime = currentTime
@@ -649,6 +658,7 @@ public final class PlayerController {
         isClosed = true
         playbackGeneration &+= 1
         isPreparingForViewer = false
+        log(.close)
         cancelWebPageCheck()
         cancelPendingRelativeSeek()
         cancelRecovery()
@@ -776,6 +786,7 @@ public final class PlayerController {
     func handleTorrentEngineRestarted() {
         guard isStarted, !isClosed, activeTorrent != nil,
               recoveryTask == nil, !isPreparingForViewer else { return }
+        log(.engineRestarted)
         let wasIdle = !isPlaying && !isBuffering && errorMessage == nil
         let staysPaused = pausedByViewer || wasIdle
         recoveryTask = Task { [weak self] in
@@ -1086,10 +1097,12 @@ public final class PlayerController {
         guard recoveryTask == nil else { return }
 
         if canAttemptDropRecovery, isWorthRetrying(presentation.kind) {
+            log(.reconnect, presentation)
             scheduleDropRecovery()
             return
         }
 
+        log(.error, presentation)
         cancelRecovery()
         isRecoveringFromDrop = false
         recoveryAttempts = 0
@@ -1099,9 +1112,37 @@ public final class PlayerController {
         bufferedTime = currentTime
     }
 
+    /// Adds to the local playback log, in order.
+    private func log(_ kind: PlaybackLog.Event.Kind, _ failure: PlaybackErrorPresentation? = nil) {
+        guard let playbackLog else { return }
+        let stream = currentStream.stream
+        var event = PlaybackLog.Event(
+            kind: kind,
+            source: stream.isTorrent ? "torrent" : stream.webURL == nil ? "file" : "direct",
+            host: stream.webURL?.host,
+            error: failure?.kind.rawValue,
+            errorCode: failure?.code,
+            secondsSinceLoad: lastLoadAt.map { (Date().timeIntervalSince($0) * 10).rounded() / 10 }
+        )
+        if stream.isTorrent, let status = lastTorrentStatus {
+            event.torrentState = status.state
+            event.peers = status.livePeers
+            event.downloadSpeedBps = status.downloadSpeedBps
+            event.progress = status.totalBytes > 0
+                ? Double(status.progressBytes) / Double(status.totalBytes)
+                : nil
+        }
+        let previous = lastLogWrite
+        lastLogWrite = Task {
+            await previous?.value
+            await playbackLog.record(event)
+        }
+    }
+
     private func noteVideoPlayed() {
         guard !hasPlayedCurrentStream else { return }
         hasPlayedCurrentStream = true
+        log(.playing)
         cancelWebPageCheck()
         guard let webPageLinks, let url = currentStream.stream.webURL,
               webPageLinks.contains(url) else { return }
@@ -1141,6 +1182,7 @@ public final class PlayerController {
 
     private func stopAtWebPage() {
         stoppedAtWebPage = true
+        log(.webPage)
         cancelPendingRelativeSeek()
         cancelRecovery()
         isRecoveringFromDrop = false
@@ -1397,6 +1439,10 @@ public final class PlayerController {
         isRecoveringFromDrop = false
         recoveryAttempts = 0
         clearPlaybackError()
+    }
+
+    func flushPlaybackLog() async {
+        await lastLogWrite?.value
     }
 
     /// Waits for any in-flight periodic/pause Watch Progress persistence.
@@ -1930,6 +1976,7 @@ public final class PlayerController {
         torrentStallSeconds += min(now.timeIntervalSince(lastStallCheck), torrentPollInterval * 3)
         guard torrentStallSeconds >= torrentStallLimit else { return }
 
+        log(.stalled)
         let hasPeers = (torrentStats?.livePeers ?? 0) > 0
         cancelPendingRelativeSeek()
         isRecoveringFromDrop = false
