@@ -313,31 +313,43 @@ public final class StreamCacheManager {
     /// leaving buffered bytes in the Stream Cache (subject to the size cap).
     /// The concrete engine keeps the torrent paused in its session so the next
     /// play resumes without re-hashing the cached file.
+    ///
+    /// `torrentID` may predate an engine restart and now belong to another
+    /// torrent, even a running Download, so the info hash decides.
     public func stopStreamingSession(torrentID: Int, infoHash: String) async {
-        if borrowedDownloadTorrents.remove(torrentID) != nil {
-            borrowedDownloadHashes.remove(Self.normalizedInfoHash(infoHash) ?? infoHash.lowercased())
+        let hash = Self.normalizedInfoHash(infoHash) ?? infoHash.lowercased()
+        let liveID = await liveTorrentID(torrentID, infoHash: hash)
+        if borrowedDownloadHashes.remove(hash) != nil {
+            borrowedDownloadTorrents.remove(torrentID)
+            if let liveID { borrowedDownloadTorrents.remove(liveID) }
             // Playing a paused Download resumed its torrent; a running one
             // carries on.
             let isDownloading = profileManager.downloads.contains {
-                $0.infoHash?.lowercased() == infoHash.lowercased() && $0.state == .downloading
+                $0.infoHash?.lowercased() == hash && $0.state == .downloading
             }
-            if !isDownloading {
-                try? await engine.pause(torrentID: torrentID)
+            if !isDownloading, let liveID {
+                try? await engine.pause(torrentID: liveID)
             }
             return
         }
-        let hash = Self.normalizedInfoHash(infoHash) ?? infoHash.lowercased()
-        do {
-            try await engine.endStreamingSession(torrentID: torrentID)
-        } catch {
-            // If the engine cannot retain the paused torrent, remove it so peer
-            // traffic still stops immediately.
-            try? await engine.remove(torrentID: torrentID, deleteFiles: false)
+        if let liveID {
+            do {
+                try await engine.endStreamingSession(torrentID: liveID)
+            } catch {
+                // If the engine cannot retain the paused torrent, remove it so
+                // peer traffic still stops immediately.
+                try? await engine.remove(torrentID: liveID, deleteFiles: false)
+            }
         }
-        if activeTorrentIDsByHash[hash] == torrentID {
-            activeTorrentIDsByHash.removeValue(forKey: hash)
-        }
+        activeTorrentIDsByHash.removeValue(forKey: hash)
         pinnedInfoHashes.remove(hash)
+    }
+
+    /// The ID `infoHash` has right now, or nil if the session no longer has it.
+    private func liveTorrentID(_ torrentID: Int, infoHash: String) async -> Int? {
+        guard let managed = try? await engine.list() else { return nil }
+        let matches = managed.filter { $0.infoHash.lowercased() == infoHash }
+        return matches.contains { $0.id == torrentID } ? torrentID : matches.first?.id
     }
 
     // MARK: - Engine restart recovery

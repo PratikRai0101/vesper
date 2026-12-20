@@ -778,6 +778,38 @@ final class StreamCacheManagerTests: XCTestCase {
         XCTAssertTrue(afterClose.paused)
     }
 
+    func testStoppingWithStaleIDLeavesTheTorrentNowUsingThatIDAlone() async throws {
+        let engine = FakeTorrentEngine()
+        await engine.setSuspendPausesTorrent(true)
+        let (_, cache) = try await makeManager(
+            engine: engine,
+            cacheDirectory: try makeDirectory("cache-stale-id")
+        )
+        let prepared = try await cache.prepareStream(
+            stream: TorrentTestSupport.torrentStream(id: "s", infoHash: hexHash("a")),
+            titleID: "tmdb:1"
+        )
+
+        // After a restart the Stream has a new ID and a running Download holds
+        // the old one.
+        var streamStatus = try requireValue(await engine.currentStatus(id: prepared.torrentID))
+        var downloadStatus = streamStatus
+        downloadStatus.infoHash = hexHash("b")
+        downloadStatus.outputFolder = "/downloads/b"
+        streamStatus.id = 99
+        await engine.setStatus(downloadStatus)
+        await engine.setStatus(streamStatus)
+
+        await cache.stopStreamingSession(torrentID: prepared.torrentID, infoHash: hexHash("a"))
+
+        let download = await engine.currentStatus(id: prepared.torrentID)
+        let stream = await engine.currentStatus(id: 99)
+        XCTAssertEqual(download?.paused, false)
+        XCTAssertEqual(stream?.paused, true)
+        let removals = await engine.removals
+        XCTAssertTrue(removals.isEmpty)
+    }
+
     func testRecoverAfterEngineRestartRebuildsBorrowedDownloadTorrentIDs() async throws {
         let cacheDirectory = try makeDirectory("cache-borrowed-restart")
         let downloadsDirectory = try makeDirectory("downloads-borrowed-restart")
