@@ -499,21 +499,25 @@ extension DownloadManager {
     }
 
     func pauseDirect(id: String) async throws {
-        guard let index = downloads.firstIndex(where: { $0.id == id }) else {
+        guard let existing = downloads.first(where: { $0.id == id }) else {
             throw DownloadManagerError.downloadNotFound(id)
         }
-        var item = downloads[index]
-        guard item.state != .completed, item.state != .paused else { return }
+        guard existing.state != .completed, existing.state != .paused else { return }
 
+        let wasActive = directActiveIDs.contains(id) || startingDownloadIDs.contains(id)
         directPendingProgress.removeValue(forKey: id)
         cancelDirectProgressTasks(id)
         directSpeedSamples.removeValue(forKey: id)
         directSpaceCheckedTotals.removeValue(forKey: id)
 
-        if directActiveIDs.contains(id) || startingDownloadIDs.contains(id) {
+        if wasActive {
             let outcome = await directTransport.pause(itemID: id)
             directActiveIDs.remove(id)
             directCurrentTaskIDs.removeValue(forKey: id)
+
+            guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
+            var item = downloads[index]
+            guard item.state == .downloading else { return }
             if let data = outcome.resumeData, !data.isEmpty {
                 directStore.writeResumeData(data, for: id)
                 item.downloadedBytes = max(item.downloadedBytes, outcome.downloadedBytes)
@@ -524,14 +528,23 @@ extension DownloadManager {
                 directStore.removeResumeData(for: id)
                 item.downloadedBytes = 0
             }
+            item.state = .paused
+            item.waitingReason = nil
+            item.errorMessage = nil
+            downloads[index] = item
+            liveTransferStats.removeValue(forKey: id)
+            try await persist(item)
+        } else {
+            guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
+            var item = downloads[index]
+            guard item.state != .completed, item.state != .paused else { return }
+            item.state = .paused
+            item.waitingReason = nil
+            item.errorMessage = nil
+            downloads[index] = item
+            liveTransferStats.removeValue(forKey: id)
+            try await persist(item)
         }
-
-        item.state = .paused
-        item.waitingReason = nil
-        item.errorMessage = nil
-        downloads[index] = item
-        liveTransferStats.removeValue(forKey: id)
-        try await persist(item)
         updatePolling()
         refreshKeepAlive()
     }

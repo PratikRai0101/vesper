@@ -23,6 +23,7 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
     private var nextTaskID = 0
     private var _startError: Error?
     private var _pauseHandler: ((String, DirectDownloadActiveTask?) -> DirectDownloadPauseOutcome)?
+    private var _pauseAsyncHandler: ((String, DirectDownloadActiveTask?) async -> DirectDownloadPauseOutcome)?
     private var _activeTasksHook: (@Sendable () -> Void)?
 
     var startError: Error? {
@@ -34,6 +35,11 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
     var pauseHandler: ((String, DirectDownloadActiveTask?) -> DirectDownloadPauseOutcome)? {
         get { lock.lock(); defer { lock.unlock() }; return _pauseHandler }
         set { lock.lock(); _pauseHandler = newValue; lock.unlock() }
+    }
+
+    var pauseAsyncHandler: ((String, DirectDownloadActiveTask?) async -> DirectDownloadPauseOutcome)? {
+        get { lock.lock(); defer { lock.unlock() }; return _pauseAsyncHandler }
+        set { lock.lock(); _pauseAsyncHandler = newValue; lock.unlock() }
     }
 
     /// Runs once after the next `activeTasks()` call returns its snapshot.
@@ -120,8 +126,12 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
         lock.lock()
         let task = running.removeValue(forKey: itemID)
         let handler = _pauseHandler
+        let asyncHandler = _pauseAsyncHandler
         pausedCalls.append(itemID)
         lock.unlock()
+        if let asyncHandler {
+            return await asyncHandler(itemID, task)
+        }
         return handler?(itemID, task) ?? DirectDownloadPauseOutcome(
             resumeData: nil,
             downloadedBytes: task?.downloadedBytes ?? 0,

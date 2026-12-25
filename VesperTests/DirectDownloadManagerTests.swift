@@ -1432,6 +1432,120 @@ final class DirectDownloadManagerTests: XCTestCase {
         XCTAssertEqual(destination.itemID, itemID)
     }
 
+
+    func testPauseDuringCompletionLeavesCompletedDownloadAlone() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/movie")!,
+            titleID: "tmdb:150",
+            displayName: "Movie"
+        )
+        let taskID = try XCTUnwrap(transport.startCalls.first?.taskID)
+        let payload = Data("completed-during-pause".utf8)
+        transport.pauseAsyncHandler = { itemID, _ in
+            await transport.complete(
+                itemID: itemID,
+                taskID: taskID,
+                data: payload,
+                fileName: "Movie.mkv"
+            )
+            return DirectDownloadPauseOutcome(
+                resumeData: Data("stale-resume".utf8),
+                downloadedBytes: 1,
+                totalBytes: 10
+            )
+        }
+        try await manager.pause(id: item.id)
+        let final = try XCTUnwrap(manager.downloads.first(where: { $0.id == item.id }))
+        XCTAssertEqual(final.state, .completed)
+        XCTAssertEqual(final.downloadedBytes, Int64(payload.count))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: final.outputPath)), payload)
+        let store = DirectDownloadStore(downloadsDirectory: downloadsDirectory)
+        XCTAssertNil(store.resumeData(for: item.id))
+    }
+
+    func testPauseDuringDeleteDoesNotWriteRowOrResumeData() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/movie")!,
+            titleID: "tmdb:151",
+            displayName: "Movie"
+        )
+        transport.pauseAsyncHandler = { itemID, _ in
+            try? await manager.delete(id: itemID)
+            return DirectDownloadPauseOutcome(
+                resumeData: Data("stale-resume".utf8),
+                downloadedBytes: 5,
+                totalBytes: 10
+            )
+        }
+        try await manager.pause(id: item.id)
+        XCTAssertTrue(manager.downloads.isEmpty)
+        let store = DirectDownloadStore(downloadsDirectory: downloadsDirectory)
+        XCTAssertNil(store.resumeData(for: item.id))
+    }
+
+    func testRestoreSkipsItemDeletedDuringEventWaitAndStartsRemainingOne() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let itemA = DownloadItem(
+            id: "tmdb:152:A",
+            titleID: "tmdb:152",
+            displayName: "A",
+            outputPath: downloadsDirectory.appendingPathComponent("a.mp4").path,
+            state: .downloading
+        )
+        let itemB = DownloadItem(
+            id: "tmdb:153:B",
+            titleID: "tmdb:153",
+            displayName: "B",
+            outputPath: downloadsDirectory.appendingPathComponent("b.mp4").path,
+            state: .downloading
+        )
+        try await profileManager.upsertDownload(itemA)
+        try await profileManager.upsertDownload(itemB)
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport,
+            restoreDrainDelay: 0.05
+        )
+        manager.streamResolver = { item, _ in
+            DirectDownloadSource(
+                itemID: item.id,
+                url: URL(string: "https://cdn.example.com/\(item.displayName)")!,
+                headers: [:],
+                displayName: item.displayName
+            )
+        }
+        let itemAID = itemA.id
+        transport.activeTasksHook = {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 5_000_000)
+                try? await manager.delete(id: itemAID)
+            }
+        }
+        await manager.refresh()
+        XCTAssertEqual(manager.downloads.map(\.id), [itemB.id])
+        XCTAssertEqual(manager.downloads.first?.state, .downloading)
+        XCTAssertEqual(transport.startCalls.map(\.itemID), [itemB.id])
+    }
+
     func testProgressAndPersistIntervalsDefaultToTwiceASecondAndEveryFewSeconds() async throws {
         let profileManager = try await makeProfileManager()
         let downloadsDirectory = try makeDirectory("downloads")

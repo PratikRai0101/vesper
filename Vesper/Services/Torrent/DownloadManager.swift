@@ -546,15 +546,16 @@ public final class DownloadManager {
     public func pause(id: String) async throws {
         await ensureLoaded()
         didMutateDownloads = true
-        guard let index = downloads.firstIndex(where: { $0.id == id }) else {
+        guard let existing = downloads.first(where: { $0.id == id }) else {
             throw DownloadManagerError.downloadNotFound(id)
         }
-        var item = downloads[index]
-        guard item.state != .completed else { return }
+        guard existing.state != .completed else { return }
 
-        if item.magnetURI != nil {
-            if item.state == .paused { return }
-            if item.state == .queued || item.state == .failed {
+        if existing.magnetURI != nil {
+            if existing.state == .paused { return }
+            if existing.state == .queued || existing.state == .failed {
+                guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
+                var item = downloads[index]
                 item.state = .paused
                 item.waitingReason = nil
                 downloads[index] = item
@@ -562,26 +563,30 @@ public final class DownloadManager {
                 await scheduleQueue()
                 return
             }
+            let initial = existing
             if let torrentID = torrentIDsByDownloadID[id] {
                 do {
                     try await torrentEngine.pause(torrentID: torrentID)
                 } catch {
                     throw DownloadManagerError.torrentEngineFailure(error.localizedDescription)
                 }
-            } else if let hash = StreamCacheManager.normalizedInfoHash(item.infoHash),
+            } else if let hash = StreamCacheManager.normalizedInfoHash(initial.infoHash),
                       let managed = try? await torrentEngine.list(),
-                      let existing = managed.first(where: {
+                      let found = managed.first(where: {
                           $0.infoHash.lowercased() == hash
-                              && matchesDownloadFolder($0.outputFolder, item: item, id: id)
+                              && matchesDownloadFolder($0.outputFolder, item: initial, id: id)
                       }) {
                 do {
-                    try await torrentEngine.pause(torrentID: existing.id)
+                    try await torrentEngine.pause(torrentID: found.id)
                 } catch {
                     throw DownloadManagerError.torrentEngineFailure(error.localizedDescription)
                 }
-                torrentIDsByDownloadID[id] = existing.id
-                downloadIDsByTorrentID[existing.id] = id
+                torrentIDsByDownloadID[id] = found.id
+                downloadIDsByTorrentID[found.id] = id
             }
+            guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
+            var item = downloads[index]
+            guard item.state != .completed, item.state != .paused else { return }
             item.state = .paused
             item.waitingReason = nil
             downloads[index] = item
@@ -703,12 +708,19 @@ public final class DownloadManager {
         torrentIDsByDownloadID.removeAll()
         downloadIDsByTorrentID.removeAll()
         let blockedReason = p2pBlockReason()
-        for index in downloads.indices
-        where downloads[index].state == .downloading && downloads[index].magnetURI != nil {
-            downloads[index].state = .queued
-            downloads[index].waitingReason = blockedReason
-            liveTransferStats.removeValue(forKey: downloads[index].id)
-            try? await profileManager.upsertDownload(downloads[index])
+        let downloadingIDs = downloads
+            .filter { $0.state == .downloading && $0.magnetURI != nil }
+            .map(\.id)
+        for id in downloadingIDs {
+            guard let index = downloads.firstIndex(where: { $0.id == id }),
+                  downloads[index].state == .downloading,
+                  downloads[index].magnetURI != nil else { continue }
+            var updated = downloads[index]
+            updated.state = .queued
+            updated.waitingReason = blockedReason
+            downloads[index] = updated
+            liveTransferStats.removeValue(forKey: id)
+            try? await profileManager.upsertDownload(updated)
         }
         await scheduleQueue()
         updatePolling()
@@ -771,17 +783,23 @@ public final class DownloadManager {
     }
 
     private func suspendActiveTorrentsForP2P(reason: String) async {
+        let activeIDs = downloads
+            .filter { $0.magnetURI != nil && $0.state == .downloading }
+            .map(\.id)
         var changed = false
-        for index in downloads.indices
-        where downloads[index].magnetURI != nil && downloads[index].state == .downloading {
-            let id = downloads[index].id
-            downloads[index].state = .queued
-            downloads[index].waitingReason = reason
+        for id in activeIDs {
+            guard let index = downloads.firstIndex(where: { $0.id == id }),
+                  downloads[index].magnetURI != nil,
+                  downloads[index].state == .downloading else { continue }
+            var updated = downloads[index]
+            updated.state = .queued
+            updated.waitingReason = reason
+            downloads[index] = updated
             liveTransferStats.removeValue(forKey: id)
             if let torrentID = torrentIDsByDownloadID.removeValue(forKey: id) {
                 downloadIDsByTorrentID.removeValue(forKey: torrentID)
             }
-            try? await profileManager.upsertDownload(downloads[index])
+            try? await profileManager.upsertDownload(updated)
             changed = true
         }
         if changed { await scheduleQueue() }

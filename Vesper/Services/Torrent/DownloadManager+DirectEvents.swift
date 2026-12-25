@@ -483,16 +483,17 @@ extension DownloadManager {
             }
         }
 
-        var index = 0
-        while index < downloads.count {
+        let unfinishedIDs = downloads.map(\.id)
+        for id in unfinishedIDs {
+            guard let index = downloads.firstIndex(where: { $0.id == id }) else { continue }
             let item = downloads[index]
             if item.magnetURI == nil {
                 switch item.state {
                 case .downloading, .queued:
-                    if directRetryTasks[item.id] != nil {
-                        break
+                    if directRetryTasks[id] != nil {
+                        continue
                     }
-                    if let task = activeByID[item.id] {
+                    if let task = activeByID[id] {
                         var updated = item
                         updated.state = .downloading
                         updated.waitingReason = nil
@@ -501,34 +502,34 @@ extension DownloadManager {
                         if let total = task.totalBytes {
                             updated.totalBytes = max(updated.totalBytes, total)
                         }
-                        if let source = directSources[item.id] {
+                        if let source = directSources[id] {
                             directTransport.registerDestination(
-                                destination(for: source, itemID: item.id)
+                                destination(for: source, itemID: id)
                             )
                         }
                         downloads[index] = updated
-                        directActiveIDs.insert(updated.id)
-                        directCurrentTaskIDs[updated.id] = task.taskID
-                        directSpeedSamples[updated.id] = DirectSpeedSample(
+                        directActiveIDs.insert(id)
+                        directCurrentTaskIDs[id] = task.taskID
+                        directSpeedSamples[id] = DirectSpeedSample(
                             bytes: updated.downloadedBytes,
                             time: now(),
                             speed: 0
                         )
-                        directLastPublished[updated.id] = .distantPast
-                        directLastPersisted[updated.id] = now()
+                        directLastPublished[id] = .distantPast
+                        directLastPersisted[id] = now()
                         if updated.totalBytes > 0 {
-                            directSpaceCheckedTotals[updated.id] = updated.totalBytes
+                            directSpaceCheckedTotals[id] = updated.totalBytes
                         }
-                        liveTransferStats[updated.id] = DownloadLiveStats(downloadSpeedBps: 0)
+                        liveTransferStats[id] = DownloadLiveStats(downloadSpeedBps: 0)
                         try? await profileManager.upsertDownload(updated)
                     } else {
                         var updated = item
                         updated.state = .queued
                         updated.waitingReason = nil
                         downloads[index] = updated
-                        if let source = directSources[updated.id] {
+                        if let source = directSources[id] {
                             directTransport.registerDestination(
-                                destination(for: source, itemID: updated.id)
+                                destination(for: source, itemID: id)
                             )
                         }
                         try? await profileManager.upsertDownload(updated)
@@ -543,7 +544,6 @@ extension DownloadManager {
                 downloads[index] = updated
                 try? await profileManager.upsertDownload(updated)
             }
-            index += 1
         }
         await scheduleQueue()
         updatePolling()
