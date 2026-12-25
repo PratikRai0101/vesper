@@ -145,6 +145,9 @@ struct RootNavigationView: View {
     @State private var router = AppRouter()
     @State private var showAccountMenu = false
     @State private var vpnSnapshot = P2PNetworkSnapshot()
+    /// Decided once, when local data is loaded; the steps themselves change
+    /// what that decision looks at.
+    @State private var welcomeStep: WelcomeStep??
 
     var body: some View {
         @Bindable var router = router
@@ -157,6 +160,14 @@ struct RootNavigationView: View {
                     bootstrapErrorView
                 } else if !container.profileManager.isBootstrapped {
                     loadingView
+                } else if case .some(.some(let step)) = welcomeStep {
+                    WelcomeView(step: step) {
+                        withAnimation(.easeOut(duration: 0.3)) { welcomeStep = .some(nil) }
+                    }
+                } else if welcomeStep == nil {
+                    loadingView.onAppear {
+                        welcomeStep = .some(WelcomeRules.start(for: container.profileManager))
+                    }
                 } else {
                     NavigationStack(path: $router.path) {
                         destinationView(for: router.selection)
