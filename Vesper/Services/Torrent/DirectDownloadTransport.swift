@@ -120,7 +120,8 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
 
     private let lock = NSLock()
     private let delegateQueue: OperationQueue
-    private var session: URLSession!
+    private let configuration: URLSessionConfiguration
+    private var session: URLSession?
 
     private var destinations: [String: DirectDownloadDestination] = [:]
     private var taskItemIDs: [Int: String] = [:]
@@ -176,20 +177,40 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         queue.name = "app.vesper.direct-download-delegate"
         queue.maxConcurrentOperationCount = 1
         self.delegateQueue = queue
+        self.configuration = configuration ?? Self.makeBackgroundConfiguration()
         super.init()
-        let resolved = configuration ?? Self.makeBackgroundConfiguration()
-        self.session = URLSession(configuration: resolved, delegate: self, delegateQueue: queue)
+    }
+
+    /// Creates the `URLSession` after the app has registered its bundle ID.
+    /// Creating a background session during `App.init` runs too early for
+    /// `nsurlsessiond`, which then rejects the process as having no bundle ID.
+    public func activate() {
+        lock.lock()
+        _ = sessionLocked()
+        lock.unlock()
+    }
+
+    private func sessionLocked() -> URLSession {
+        if let session { return session }
+        let created = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
+        session = created
+        return created
     }
 
     public func handleBackgroundEvents(completionHandler: @escaping () -> Void) {
         lock.lock()
         backgroundCompletionHandler = completionHandler
         backgroundEventsFinished = false
+        _ = sessionLocked()
         lock.unlock()
     }
 
     public func invalidate() {
-        session.invalidateAndCancel()
+        lock.lock()
+        let active = session
+        session = nil
+        lock.unlock()
+        active?.invalidateAndCancel()
     }
 
     // MARK: - DirectDownloadTransport
@@ -209,6 +230,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
     public func start(itemID: String, request: URLRequest, resumeData: Data?) async throws {
         lock.lock()
         let hasDestination = destinations[itemID] != nil
+        let session = sessionLocked()
         lock.unlock()
         guard hasDestination else {
             throw DirectDownloadTransportError.missingDestination
@@ -296,8 +318,12 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
     }
 
     private func currentTasks() async -> [URLSessionTask] {
-        await withCheckedContinuation { continuation in
-            session.getAllTasks { tasks in
+        lock.lock()
+        let active = session
+        lock.unlock()
+        guard let active else { return [] }
+        return await withCheckedContinuation { continuation in
+            active.getAllTasks { tasks in
                 continuation.resume(returning: tasks)
             }
         }
