@@ -98,6 +98,10 @@ struct VesperWideCardRow: View {
         } else {
             HStack(alignment: .top, spacing: layout == .landscape ? 21 : 17) {
                 cards
+                // One or two cards keep a third of the width each.
+                ForEach(0..<max(0, 3 - items.count), id: \.self) { _ in
+                    Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                }
             }
         }
     }

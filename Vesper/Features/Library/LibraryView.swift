@@ -245,7 +245,10 @@ struct LibraryView: View {
         let picks = Array(threeSession.picks.prefix(video == nil ? 3 : 2))
         if !picks.isEmpty || video != nil {
             VStack(alignment: .leading, spacing: 14) {
-                VesperSectionHeading(title: "Three you saved for later")
+                VesperSectionHeading(title: VesperThree.heading(
+                    "Three you saved for later",
+                    count: picks.count + (video == nil ? 0 : 1)
+                ))
                 VesperWideCardRow(
                     items: picks.map { LibraryThreeCopy.item($0) }
                         + [video?.wideItem(eyebrow: "From Picks")].compactMap { $0 },

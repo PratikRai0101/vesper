@@ -223,6 +223,14 @@ struct VesperLandscapeCard: View {
 
 // MARK: - Three row
 
+/// Headings such as "Three for tonight" say how many cards there really are.
+enum VesperThree {
+    static func heading(_ text: String, count: Int) -> String {
+        guard text.hasPrefix("Three"), let word = [1: "One", 2: "Two"][count] else { return text }
+        return word + text.dropFirst("Three".count)
+    }
+}
+
 struct VesperThreeItem: Identifiable, Hashable {
     let id: String
     let imageURL: URL?
@@ -273,7 +281,7 @@ struct VesperThreeRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 8) {
-                VesperSectionHeading(title: title)
+                VesperSectionHeading(title: VesperThree.heading(title, count: items.count))
                 Spacer(minLength: 8)
             }
             .overlay(alignment: .trailing) {
@@ -291,6 +299,10 @@ struct VesperThreeRow: View {
                 } else {
                     HStack(alignment: .top, spacing: gap) {
                         cards
+                        // One or two cards keep a third of the width each.
+                        ForEach(0..<max(0, 3 - items.count), id: \.self) { _ in
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                        }
                     }
                 }
             }

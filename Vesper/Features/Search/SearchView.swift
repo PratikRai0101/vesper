@@ -273,7 +273,10 @@ struct SearchView: View {
         let picks = Array(threePicks.prefix(video == nil ? 3 : 2))
         if !picks.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
-                VesperSectionHeading(title: "Three you haven’t seen")
+                VesperSectionHeading(title: VesperThree.heading(
+                    "Three you haven’t seen",
+                    count: picks.count + (video == nil ? 0 : 1)
+                ))
                 VesperWideCardRow(
                     items: picks.map { SearchCopy.wideItem($0) }
                         + [video?.wideItem(eyebrow: "Video")].compactMap { $0 },

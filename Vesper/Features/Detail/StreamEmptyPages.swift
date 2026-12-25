@@ -138,7 +138,7 @@ struct NoStreamsEmptyPage: View {
         let spacing: CGFloat = layout == .landscape ? 21 : (layout == .portrait ? 17 : 16)
 
         VStack(alignment: .leading, spacing: 14) {
-            Text("Three you can play now")
+            Text(VesperThree.heading("Three you can play now", count: suggestions.items.count))
                 .font(.system(size: 22, weight: .bold))
                 .tracking(-0.22)
                 .foregroundStyle(.white)

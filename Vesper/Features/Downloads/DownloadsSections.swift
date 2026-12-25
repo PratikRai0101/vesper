@@ -9,7 +9,7 @@ struct DownloadsReadySection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            VesperSectionHeading(title: "Three ready without internet")
+            VesperSectionHeading(title: VesperThree.heading("Three ready without internet", count: picks.count))
             VesperWideCardRow(
                 items: picks.map { pick in
                     VesperWideCardItem(
@@ -387,7 +387,7 @@ struct DownloadsEmptyState: View {
 
             if !suggestions.isEmpty {
                 VStack(alignment: .leading, spacing: 14) {
-                    VesperSectionHeading(title: "Three worth taking with you")
+                    VesperSectionHeading(title: VesperThree.heading("Three worth taking with you", count: suggestions.count))
                     VesperWideCardRow(
                         items: suggestions.map(\.cardItem),
                         layout: layout,

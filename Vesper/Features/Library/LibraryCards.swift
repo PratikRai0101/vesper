@@ -109,7 +109,7 @@ struct LibraryEmptyState: View {
 
             if !startPicks.isEmpty {
                 VStack(alignment: .leading, spacing: 14) {
-                    VesperSectionHeading(title: "Three to start with")
+                    VesperSectionHeading(title: VesperThree.heading("Three to start with", count: startPicks.count))
                     VesperWideCardRow(
                         items: startPicks,
                         layout: layout,

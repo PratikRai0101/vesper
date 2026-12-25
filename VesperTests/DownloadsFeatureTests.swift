@@ -25,6 +25,22 @@ private final class FakeDownloadsDriver: DownloadsDriving {
 
 @MainActor
 final class DownloadsFeatureTests: XCTestCase {
+    func testFreeSpaceIsKnownBeforeTheFolderExists() throws {
+        let missing = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent("Not made yet")
+        let free = try XCTUnwrap(DirectDownloadRules.availableDiskBytes(at: missing))
+        XCTAssertGreaterThan(free, 0)
+    }
+
+    func testAThreeHeadingCountsTheCardsThatAreThere() {
+        let text = "Three ready without internet"
+        XCTAssertEqual(VesperThree.heading(text, count: 1), "One ready without internet")
+        XCTAssertEqual(VesperThree.heading(text, count: 2), "Two ready without internet")
+        XCTAssertEqual(VesperThree.heading(text, count: 3), text)
+        XCTAssertEqual(VesperThree.heading("Up next", count: 1), "Up next")
+    }
+
     private let profileID = UUID(uuidString: "66666666-6666-6666-6666-666666666666")!
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
