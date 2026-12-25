@@ -185,6 +185,7 @@ final class AppContainer {
         downloadsDirectory: URL? = nil,
         cacheDirectory: URL? = nil,
         networkPathObserver: NetworkPathObserver? = nil,
+        directDownloadTransport: DirectDownloadTransport? = nil,
         p2pPollInterval: TimeInterval = 2.0
     ) {
         let store = localStore ?? LocalStore()
@@ -225,6 +226,8 @@ final class AppContainer {
             torrentEngine: engine,
             streamCacheManager: cacheManager,
             backgroundKeepAlive: keepAlive,
+            p2pGuard: guardInstance,
+            directTransport: directDownloadTransport,
             downloadsDirectory: resolvedDownloadsDirectory
         )
 
@@ -313,6 +316,9 @@ final class AppContainer {
         downloader.onEngineRestart = { [weak self] in
             await self?.recoverAfterEngineRestart()
         }
+        downloader.streamResolver = { [weak self] item, previous in
+            await self?.resolveDirectDownloadSource(for: item, previous: previous)
+        }
         ensureSettingsObservation()
     }
 
@@ -346,6 +352,7 @@ final class AppContainer {
         guard profileManager.isBootstrapped else { return }
         await applyP2PTrafficPolicyFromSystem()
         _ = await refreshTorrentEngineHealth()
+        await downloadManager.refresh()
     }
 
     /// Probes the engine's local HTTP server (only while running and allowed)
@@ -405,6 +412,7 @@ final class AppContainer {
         guard profileManager.isBootstrapped else { return }
         await applyP2PTrafficPolicyFromSystem()
         updateP2PPolling()
+        await downloadManager.refresh()
     }
 
     private func handleEngineRunningStateChange(_ running: Bool) {
@@ -568,6 +576,9 @@ final class AppContainer {
             backgroundKeepAlive.isEnabled = settings.backgroundDownloadKeepAlive
         }
         updateP2PPolling()
+        Task { @MainActor [weak self] in
+            await self?.downloadManager.refresh()
+        }
     }
 
     /// Synchronizes `BackgroundDownloadKeepAlive.isEnabled` with the device-wide
@@ -888,11 +899,10 @@ final class AppContainer {
                 throw AppContainerError.localFileAlreadyDownloaded
             }
             return try await downloadManager.enqueueDirectDownload(
-                url: url,
+                stream: stream,
                 titleID: titleID,
                 episodeID: episodeID,
-                displayName: displayName,
-                headers: stream.headers
+                displayName: displayName
             )
         }
     }
@@ -906,49 +916,9 @@ final class AppContainer {
             return false
         }
 
-        let parsedEpisode = item.episodeID.flatMap(Self.parseEpisodeID)
-        let libraryTitle = profileManager.library.first(where: { $0.title.id == item.titleID })?.title
-
-        var resolvedTitle: Title
-        if let libraryTitle {
-            resolvedTitle = libraryTitle
-        } else if let tmdbID = Self.tmdbID(from: item.titleID),
-                  !profileManager.settings.tmdbAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let details = try? await tmdbClient.titleDetails(
-                    tmdbID: tmdbID,
-                    kind: parsedEpisode == nil ? .movie : .series
-                  ) {
-            resolvedTitle = details.title
-        } else {
-            let kind: TitleKind = parsedEpisode == nil ? .movie : .series
-            resolvedTitle = Title(
-                tmdbID: Self.tmdbID(from: item.titleID) ?? 0,
-                name: Self.baseTitleName(from: item.displayName),
-                kind: kind
-            )
-        }
-
-        var resolvedEpisode: Episode?
-        if let parsedEpisode {
-            if !profileManager.settings.tmdbAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               resolvedTitle.tmdbID > 0,
-               let seasonEpisodes = try? await tmdbClient.seasonEpisodes(
-                tmdbID: resolvedTitle.tmdbID,
-                seasonNumber: parsedEpisode.season
-               ) {
-                resolvedEpisode = seasonEpisodes.first(where: {
-                    $0.seasonNumber == parsedEpisode.season && $0.episodeNumber == parsedEpisode.episode
-                })
-            }
-            if resolvedEpisode == nil {
-                resolvedEpisode = Episode(
-                    titleID: item.titleID,
-                    seasonNumber: parsedEpisode.season,
-                    episodeNumber: parsedEpisode.episode,
-                    name: Self.episodeName(from: item.displayName, fallback: "Episode \(parsedEpisode.episode)")
-                )
-            }
-        }
+        let resolved = await resolveTitleAndEpisode(for: item)
+        let resolvedTitle = resolved.title
+        let resolvedEpisode = resolved.episode
 
         let stream: Stream
         if let local = downloadManager.localStreams(

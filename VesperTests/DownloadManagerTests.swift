@@ -42,7 +42,7 @@ final class DownloadManagerTests: XCTestCase {
         streamCache: StreamCacheManager? = nil,
         keepAlive: BackgroundDownloadKeepAlive,
         downloadsDirectory: URL,
-        session: URLSession = .shared,
+        directTransport: DirectDownloadTransport? = nil,
         pollInterval: TimeInterval = 0.05
     ) async throws -> (ProfileManager, DownloadManager) {
         let storeDirectory = try makeDirectory("store-\(UUID().uuidString)")
@@ -54,9 +54,11 @@ final class DownloadManagerTests: XCTestCase {
             torrentEngine: engine,
             streamCacheManager: streamCache,
             backgroundKeepAlive: keepAlive,
-            session: session,
+            directTransport: directTransport ?? FakeDirectDownloadTransport(),
             downloadsDirectory: downloadsDirectory,
-            pollInterval: pollInterval
+            pollInterval: pollInterval,
+            directProgressInterval: 0.01,
+            directPersistInterval: 0.05
         )
         return (profileManager, manager)
     }
@@ -386,25 +388,16 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testDirectDownloadCompletesWritesFileAndSupportsOfflinePlayback() async throws {
-        MockURLProtocol.setHandler { request in
-            XCTAssertEqual(request.url.absoluteString, "https://cdn.example.com/movie.mp4")
-            XCTAssertEqual(request.header("X-Token"), "secret")
-            return MockURLProtocol.Stub(
-                statusCode: 200,
-                headers: ["Content-Type": "video/mp4", "Content-Length": "11"],
-                body: Data("video-bytes".utf8)
-            )
-        }
-
         let downloadsDirectory = try makeDirectory("downloads-direct")
         let engine = FakeTorrentEngine()
         let driver = SpySilentAudioDriver()
         let keepAlive = BackgroundDownloadKeepAlive(driver: driver, isEnabled: true)
+        let transport = FakeDirectDownloadTransport()
         let (profileManager, manager) = try await makeDownloadManager(
             engine: engine,
             keepAlive: keepAlive,
             downloadsDirectory: downloadsDirectory,
-            session: MockURLProtocol.makeSession(),
+            directTransport: transport,
             pollInterval: 1.0
         )
 
@@ -415,8 +408,18 @@ final class DownloadManagerTests: XCTestCase {
             headers: ["X-Token": "secret"]
         )
         XCTAssertEqual(item.state, .downloading)
-        XCTAssertTrue(keepAlive.isActive)
+        XCTAssertFalse(keepAlive.isActive, "Direct Downloads must not use the silent audio keep-alive")
+        let call = try XCTUnwrap(transport.startCalls.first)
+        XCTAssertEqual(call.request.url?.absoluteString, "https://cdn.example.com/movie.mp4")
+        XCTAssertEqual(call.request.value(forHTTPHeaderField: "X-Token"), "secret")
 
+        let payload = Data("video-bytes".utf8)
+        await transport.emitProgress(itemID: item.id, downloadedBytes: 5, totalBytes: 11)
+        let progressed = await waitUntil {
+            manager.downloads.first(where: { $0.id == item.id })?.downloadedBytes == 5
+        }
+        XCTAssertTrue(progressed, "Live progress should reach the Download row")
+        await transport.complete(itemID: item.id, data: payload, fileName: "movie.mp4")
         let completed = await waitUntil {
             manager.downloads.first(where: { $0.id == item.id })?.state == .completed
         }
@@ -425,9 +428,9 @@ final class DownloadManagerTests: XCTestCase {
         let finalItem = try XCTUnwrap(manager.downloads.first(where: { $0.id == item.id }))
         XCTAssertEqual(finalItem.state, .completed)
         XCTAssertNotNil(finalItem.completedAt)
-        XCTAssertEqual(finalItem.downloadedBytes, Int64(Data("video-bytes".utf8).count))
-        XCTAssertEqual(finalItem.totalBytes, Int64(Data("video-bytes".utf8).count))
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: finalItem.outputPath)), Data("video-bytes".utf8))
+        XCTAssertEqual(finalItem.downloadedBytes, Int64(payload.count))
+        XCTAssertEqual(finalItem.totalBytes, Int64(payload.count))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: finalItem.outputPath)), payload)
         XCTAssertFalse(keepAlive.isActive)
 
         let playbackURL = manager.localPlaybackURL(titleID: "tmdb:9", episodeID: nil)

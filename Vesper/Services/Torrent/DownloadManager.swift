@@ -8,6 +8,7 @@ public enum DownloadManagerError: Error, LocalizedError, Equatable, Sendable {
     case missingDirectSource(String)
     case torrentEngineFailure(String)
     case directDownloadFailed(Int)
+    case directDownloadRejected(String)
 
     public var errorDescription: String? {
         switch self {
@@ -18,11 +19,13 @@ public enum DownloadManagerError: Error, LocalizedError, Equatable, Sendable {
         case .missingMagnetOrInfoHash:
             return "The Download does not include a magnet URI."
         case .missingDirectSource(let id):
-            return "The direct Download source is unavailable: \(id)"
+            return "The Download source is missing. Tap Try again to look for the Stream again. (\(id))"
         case .torrentEngineFailure(let message):
             return "Torrent engine error: \(message)"
         case .directDownloadFailed(let status):
             return "Direct Download failed with HTTP status \(status)."
+        case .directDownloadRejected(let message):
+            return message
         }
     }
 }
@@ -47,34 +50,68 @@ public struct DownloadLiveStats: Sendable, Equatable {
     }
 }
 
+struct DirectSpeedSample {
+    var bytes: Int64
+    var time: Date
+    var speed: Int64
+}
+
+struct DirectPendingProgress {
+    var downloadedBytes: Int64
+    var totalBytes: Int64?
+    var speedBps: Int64
+}
+
 /// Manages persistent Downloads under `Application Support/Vesper/Downloads/`.
 /// Supports P2P torrent Downloads with byte-reuse from the Stream Cache and
-/// direct HTTP Downloads. Stops seeding the instant a Download completes and
-/// drives `BackgroundDownloadKeepAlive` while the queue is active.
+/// direct HTTP Downloads through a background `URLSession`. Direct Downloads
+/// never run the silent audio keep-alive; only P2P torrents do.
 @MainActor
 @Observable
 public final class DownloadManager {
     @ObservationIgnored public let downloadsDirectory: URL
-    @ObservationIgnored private let profileManager: ProfileManager
-    @ObservationIgnored private let torrentEngine: TorrentEngineProtocol
-    @ObservationIgnored private let streamCacheManager: StreamCacheManager?
-    @ObservationIgnored private let session: URLSession
-    @ObservationIgnored private let pollInterval: TimeInterval
+    @ObservationIgnored let profileManager: ProfileManager
+    @ObservationIgnored let torrentEngine: TorrentEngineProtocol
+    @ObservationIgnored let streamCacheManager: StreamCacheManager?
+    @ObservationIgnored let p2pGuard: P2PNetworkGuard?
+    @ObservationIgnored let pollInterval: TimeInterval
+    @ObservationIgnored let maxConcurrentDownloads: Int
+    @ObservationIgnored let availableDiskSpace: () -> Int64?
+    @ObservationIgnored let directProgressInterval: TimeInterval
+    @ObservationIgnored let directPersistInterval: TimeInterval
+    @ObservationIgnored let now: () -> Date
+    @ObservationIgnored let directTransport: DirectDownloadTransport
+    @ObservationIgnored let directStore: DirectDownloadStore
     public let backgroundKeepAlive: BackgroundDownloadKeepAlive
 
-    @ObservationIgnored private var torrentIDsByDownloadID: [String: Int] = [:]
-    @ObservationIgnored private var downloadIDsByTorrentID: [Int: String] = [:]
-    @ObservationIgnored private var directTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var directSources: [String: DirectSource] = [:]
-    @ObservationIgnored private var pollTask: Task<Void, Never>?
-    @ObservationIgnored private var didLoadPersistentState = false
-    @ObservationIgnored private var isRecoveringFromEngineRestart = false
+    @ObservationIgnored var torrentIDsByDownloadID: [String: Int] = [:]
+    @ObservationIgnored var downloadIDsByTorrentID: [Int: String] = [:]
+    @ObservationIgnored var pollTask: Task<Void, Never>?
+    @ObservationIgnored var didLoadPersistentState = false
+    @ObservationIgnored var didRestoreUnfinishedDownloads = false
+    @ObservationIgnored var didMutateDownloads = false
+    @ObservationIgnored var isRecoveringFromEngineRestart = false
+    @ObservationIgnored var startingDownloadIDs: Set<String> = []
+    @ObservationIgnored var directSources: [String: DirectDownloadSource] = [:]
+    @ObservationIgnored var directActiveIDs: Set<String> = []
+    @ObservationIgnored var directResolvedAttempts: Set<String> = []
+    @ObservationIgnored var directRestartedFresh: Set<String> = []
+    @ObservationIgnored var directSpaceCheckedTotals: [String: Int64] = [:]
+    @ObservationIgnored var directSpeedSamples: [String: DirectSpeedSample] = [:]
+    @ObservationIgnored var directPendingProgress: [String: DirectPendingProgress] = [:]
+    @ObservationIgnored var directLastPublished: [String: Date] = [:]
+    @ObservationIgnored var directLastPersisted: [String: Date] = [:]
+    @ObservationIgnored var directPublishTasks: [String: Task<Void, Never>] = [:]
+
+    /// Filled by `AppContainer` so an expired or missing direct source can be
+    /// looked for again with the existing Stream search.
+    @ObservationIgnored var streamResolver: (@MainActor (DownloadItem, DirectDownloadSource?) async -> DirectDownloadSource?)?
     /// Invoked when an engine health check restarted a dead engine, so the
     /// owner can repair cross-service state (stream cache, player).
     @ObservationIgnored var onEngineRestart: (@MainActor () async -> Void)?
 
-    public private(set) var downloads: [DownloadItem] = []
-    public private(set) var liveTransferStats: [String: DownloadLiveStats] = [:]
+    public internal(set) var downloads: [DownloadItem] = []
+    public internal(set) var liveTransferStats: [String: DownloadLiveStats] = [:]
 
     public var downloadSpeeds: [String: Int64] {
         liveTransferStats.mapValues(\.downloadSpeedBps)
@@ -84,11 +121,6 @@ public final class DownloadManager {
         liveTransferStats.mapValues(\.livePeers)
     }
 
-    private struct DirectSource: Sendable {
-        var url: URL?
-        var headers: [String: String]
-    }
-
     // @inline(never): see BackgroundDownloadKeepAlive.init for why.
     @inline(never)
     public init(
@@ -96,21 +128,44 @@ public final class DownloadManager {
         torrentEngine: TorrentEngineProtocol,
         streamCacheManager: StreamCacheManager? = nil,
         backgroundKeepAlive: BackgroundDownloadKeepAlive? = nil,
-        session: URLSession = .shared,
+        p2pGuard: P2PNetworkGuard? = nil,
+        directTransport: DirectDownloadTransport? = nil,
         downloadsDirectory: URL? = nil,
-        pollInterval: TimeInterval = 0.5
+        pollInterval: TimeInterval = 0.5,
+        maxConcurrentDownloads: Int = 3,
+        availableDiskSpace: (() -> Int64?)? = nil,
+        directProgressInterval: TimeInterval = 0.5,
+        directPersistInterval: TimeInterval = 3.0,
+        now: @escaping () -> Date = Date.init
     ) {
         self.profileManager = profileManager
         self.torrentEngine = torrentEngine
         self.streamCacheManager = streamCacheManager
         self.backgroundKeepAlive = backgroundKeepAlive ?? BackgroundDownloadKeepAlive()
-        self.session = session
-        self.downloadsDirectory = downloadsDirectory
+        self.p2pGuard = p2pGuard
+        let resolvedDirectory = downloadsDirectory
             ?? LocalStore.defaultBaseDirectory().appendingPathComponent("Downloads", isDirectory: true)
+        self.downloadsDirectory = resolvedDirectory
+        self.directStore = DirectDownloadStore(downloadsDirectory: resolvedDirectory)
+        self.directTransport = directTransport ?? BackgroundDirectDownloadTransport.shared
         self.pollInterval = max(0.01, pollInterval)
+        self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
+        self.availableDiskSpace = availableDiskSpace ?? {
+            DirectDownloadRules.availableDiskBytes(at: resolvedDirectory)
+        }
+        self.directProgressInterval = max(0.01, directProgressInterval)
+        self.directPersistInterval = max(0.05, directPersistInterval)
+        self.now = now
         if profileManager.isBootstrapped {
             self.downloads = profileManager.downloads
             self.didLoadPersistentState = true
+        }
+        self.directSources = self.directStore.loadSources()
+        if self.directSources.isEmpty == false {
+            self.registerDestinations(for: self.directSources)
+        }
+        self.directTransport.eventHandler = { [weak self] event in
+            await self?.handleDirectEvent(event)
         }
         refreshKeepAlive()
     }
@@ -149,12 +204,26 @@ public final class DownloadManager {
         fileName: String? = nil
     ) async throws -> DownloadItem {
         await ensureLoaded()
-        await ensureEngineHealthyForTorrentStart()
+        didMutateDownloads = true
+
+        let itemID = "\(titleID):\(episodeID ?? displayName)"
+        if let existing = downloads.first(where: { $0.id == itemID }) {
+            if existing.state == .completed || existing.state == .downloading || existing.state == .queued {
+                return existing
+            }
+            try await resume(id: itemID)
+            let latest = downloads.first(where: { $0.id == itemID }) ?? existing
+            if latest.state == .failed {
+                throw DownloadManagerError.torrentEngineFailure(
+                    latest.errorMessage ?? "Torrent engine error."
+                )
+            }
+            return latest
+        }
 
         let resolvedHash = StreamCacheManager.normalizedInfoHash(infoHash)
             ?? StreamCacheManager.infoHash(fromMagnet: magnetURI)
             ?? "unknown-\(UUID().uuidString.lowercased())"
-        let itemID = "\(titleID):\(episodeID ?? displayName)"
         let outputDirectory = downloadDirectory(forID: itemID)
         try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
 
@@ -169,187 +238,241 @@ public final class DownloadManager {
             ? "magnet:?xt=urn:btih:\(resolvedHash)"
             : magnetURI
         let resolvedMagnet = TorrentMagnet.addingDefaultTrackersIfNeeded(to: baseMagnet)
-
-        var status: TorrentStatus
-        do {
-            status = try await torrentEngine.addMagnet(
-                resolvedMagnet,
-                outputDirectory: outputDirectory.path,
-                paused: false
-            )
-            if status.paused && !status.finished {
-                // A restored torrent (or a cached stream left paused in the
-                // session) comes back as AlreadyManaged paused.
-                try await torrentEngine.resume(torrentID: status.id)
-                status = try await torrentEngine.status(torrentID: status.id)
-            }
-            guard sameDirectory(status.outputFolder, outputDirectory) else {
-                if !status.outputFolder.isEmpty {
-                    try? await torrentEngine.remove(torrentID: status.id, deleteFiles: false)
-                }
-                throw DownloadManagerError.torrentEngineFailure(
-                    "Torrent opened in unexpected folder: \(status.outputFolder)"
-                )
-            }
-        } catch {
-            let failed = DownloadItem(
-                id: itemID,
-                titleID: titleID,
-                episodeID: episodeID,
-                displayName: displayName,
-                infoHash: resolvedHash,
-                magnetURI: resolvedMagnet,
-                fileIndex: fileIndex,
-                outputPath: outputDirectory.path,
-                state: .failed,
-                errorMessage: error.localizedDescription
-            )
-            try? await persist(failed)
-            refreshKeepAlive()
-            throw DownloadManagerError.torrentEngineFailure(error.localizedDescription)
-        }
-
-        let selectedIndex = TorrentFileSelector.selectPrimaryVideoFile(
-            from: status.files,
-            preferredIndex: fileIndex,
-            preferredFileName: fileName
-        ) ?? fileIndex ?? 0
-        let selectedFile = status.files.first(where: { $0.index == selectedIndex })
-        let resolvedFileName = selectedFile?.name
-            ?? fileName
-            ?? sanitizedFileName(displayName)
-        let expectedURL = fileURL(in: outputDirectory, relativePath: resolvedFileName)
-        let totalBytes = selectedFile?.length ?? status.totalBytes
-
-        torrentIDsByDownloadID[itemID] = status.id
-        downloadIDsByTorrentID[status.id] = itemID
-
         let item = DownloadItem(
             id: itemID,
             titleID: titleID,
             episodeID: episodeID,
             displayName: displayName,
-            infoHash: status.infoHash.isEmpty ? resolvedHash : status.infoHash.lowercased(),
+            infoHash: resolvedHash,
             magnetURI: resolvedMagnet,
-            fileIndex: selectedIndex,
-            outputPath: expectedURL.path,
-            totalBytes: totalBytes,
-            downloadedBytes: status.progressBytes,
-            state: effectiveState(for: status),
-            createdAt: Date(),
-            completedAt: status.finished ? Date() : nil,
-            errorMessage: status.error
-        )
-        try await persist(item)
-
-        if status.finished {
-            await finishTorrentDownload(itemID: itemID, status: status)
-            updatePolling()
-            refreshKeepAlive()
-            return downloads.first(where: { $0.id == itemID }) ?? item
-        }
-
-        if isEffectivelyPaused(status) {
-            liveTransferStats.removeValue(forKey: itemID)
-        } else {
-            liveTransferStats[itemID] = DownloadLiveStats(
-                downloadSpeedBps: status.downloadSpeedBps,
-                uploadSpeedBps: status.uploadSpeedBps,
-                livePeers: status.livePeers,
-                seenPeers: status.seenPeers
-            )
-        }
-
-        updatePolling()
-        refreshKeepAlive()
-        return downloads.first(where: { $0.id == itemID }) ?? item
-    }
-
-    @discardableResult
-    public func enqueueDirectDownload(
-        url: URL,
-        titleID: String,
-        episodeID: String? = nil,
-        displayName: String,
-        headers: [String: String] = [:]
-    ) async throws -> DownloadItem {
-        await ensureLoaded()
-
-        let itemID = "\(titleID):\(episodeID ?? displayName)"
-        let directory = downloadDirectory(forID: itemID)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let destination = directory.appendingPathComponent(directFileName(for: url, displayName: displayName))
-
-        let item = DownloadItem(
-            id: itemID,
-            titleID: titleID,
-            episodeID: episodeID,
-            displayName: displayName,
-            infoHash: nil,
-            magnetURI: nil,
-            fileIndex: nil,
-            outputPath: destination.path,
+            fileIndex: fileIndex,
+            outputPath: outputDirectory.path,
             totalBytes: 0,
             downloadedBytes: 0,
-            state: .downloading,
-            createdAt: Date()
+            state: .queued,
+            createdAt: now()
         )
-        directSources[itemID] = DirectSource(url: url, headers: headers)
         try await persist(item)
-        startDirectDownloadTask(for: item)
+        await scheduleQueue()
+        let latest = downloads.first(where: { $0.id == itemID }) ?? item
+        if latest.state == .failed {
+            throw DownloadManagerError.torrentEngineFailure(
+                latest.errorMessage ?? "Torrent engine error."
+            )
+        }
+        return latest
+    }
+
+    // MARK: - Queue
+
+    /// Starts queued Downloads in order while at most
+    /// `maxConcurrentDownloads` are active. P2P-blocked torrents stay queued
+    /// with a reason and never touch the engine.
+    func scheduleQueue() async {
+        guard didLoadPersistentState else { return }
+        while true {
+            let activeCount = downloads.filter { $0.state == .downloading }.count
+                + startingDownloadIDs.count
+            guard activeCount < maxConcurrentDownloads else { break }
+            let queued = downloads
+                .filter { $0.state == .queued && !startingDownloadIDs.contains($0.id) }
+                .sorted { lhs, rhs in
+                    if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                    return lhs.id < rhs.id
+                }
+            var startedOne = false
+            for candidate in queued {
+                let activeNow = downloads.filter { $0.state == .downloading }.count
+                    + startingDownloadIDs.count
+                if activeNow >= maxConcurrentDownloads { break }
+                if candidate.magnetURI != nil {
+                    if let reason = p2pBlockReason() {
+                        await setWaitingReason(reason, for: candidate.id)
+                        continue
+                    }
+                }
+                startingDownloadIDs.insert(candidate.id)
+                if candidate.magnetURI != nil {
+                    await startTorrentItem(candidate)
+                } else {
+                    await startDirectItem(candidate)
+                }
+                startingDownloadIDs.remove(candidate.id)
+                startedOne = true
+                break
+            }
+            if !startedOne { break }
+        }
+        updatePolling()
         refreshKeepAlive()
-        return item
+    }
+
+    private func setWaitingReason(_ reason: String, for id: String) async {
+        guard let index = downloads.firstIndex(where: { $0.id == id }),
+              downloads[index].state == .queued,
+              downloads[index].waitingReason != reason else { return }
+        downloads[index].waitingReason = reason
+        try? await profileManager.upsertDownload(downloads[index])
+    }
+
+    func p2pBlockReason() -> String? {
+        guard let p2pGuard else { return nil }
+        switch p2pGuard.decision(settings: profileManager.settings) {
+        case .allowed:
+            return nil
+        case .blocked(.vpnRequired):
+            return "Waiting for a VPN connection. P2P is set to VPN only in Settings."
+        case .blocked(.wifiRequired):
+            return "Waiting for Wi-Fi. P2P is set to Wi-Fi only in Settings."
+        }
+    }
+
+    // MARK: - Torrent start
+
+    private func startTorrentItem(_ candidate: DownloadItem) async {
+        let id = candidate.id
+        guard let current = downloads.first(where: { $0.id == id }),
+              current.state == .queued else { return }
+        if let reason = p2pBlockReason() {
+            await setWaitingReason(reason, for: id)
+            return
+        }
+        await ensureEngineHealthyForTorrentStart()
+        guard let refreshed = downloads.first(where: { $0.id == id }) else { return }
+        if let reason = p2pBlockReason() {
+            await setWaitingReason(reason, for: id)
+            return
+        }
+        if refreshed.state == .downloading || refreshed.state == .completed { return }
+        var item = refreshed
+        guard let magnet = item.magnetURI, !magnet.isEmpty else {
+            await markTorrentDownloadFailed(
+                itemID: id,
+                error: DownloadManagerError.missingMagnetOrInfoHash
+            )
+            return
+        }
+        let directory = downloadDirectory(forID: id)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            var status: TorrentStatus?
+
+            if let torrentID = torrentIDsByDownloadID[id] {
+                do {
+                    try await torrentEngine.resume(torrentID: torrentID)
+                    status = try await torrentEngine.status(torrentID: torrentID)
+                } catch {
+                    torrentIDsByDownloadID.removeValue(forKey: id)
+                    downloadIDsByTorrentID.removeValue(forKey: torrentID)
+                }
+            }
+
+            if status == nil,
+               let hash = StreamCacheManager.normalizedInfoHash(item.infoHash),
+               let managed = try? await torrentEngine.list(),
+               let existing = managed.first(where: {
+                   $0.infoHash.lowercased() == hash
+                       && matchesDownloadFolder($0.outputFolder, item: item, id: id)
+               }) {
+                var matched = existing
+                if matched.paused && !matched.finished {
+                    try await torrentEngine.resume(torrentID: matched.id)
+                    matched = try await torrentEngine.status(torrentID: matched.id)
+                }
+                torrentIDsByDownloadID[id] = matched.id
+                downloadIDsByTorrentID[matched.id] = id
+                status = matched
+            }
+
+            if status == nil {
+                let resolvedMagnet = TorrentMagnet.addingDefaultTrackersIfNeeded(to: magnet)
+                var added = try await torrentEngine.addMagnet(
+                    resolvedMagnet,
+                    outputDirectory: directory.path,
+                    paused: false
+                )
+                if added.paused && !added.finished {
+                    try await torrentEngine.resume(torrentID: added.id)
+                    added = try await torrentEngine.status(torrentID: added.id)
+                }
+                guard sameDirectory(added.outputFolder, directory) else {
+                    if !added.outputFolder.isEmpty {
+                        try? await torrentEngine.remove(torrentID: added.id, deleteFiles: false)
+                    }
+                    throw DownloadManagerError.torrentEngineFailure(
+                        "Torrent opened in unexpected folder: \(added.outputFolder)"
+                    )
+                }
+                torrentIDsByDownloadID[id] = added.id
+                downloadIDsByTorrentID[added.id] = id
+                status = added
+            }
+
+            guard let resolved = status else {
+                throw DownloadManagerError.torrentEngineFailure("The torrent engine returned no status.")
+            }
+            if resolved.infoHash.isEmpty == false,
+               item.infoHash == nil || item.infoHash?.hasPrefix("unknown-") == true {
+                item.infoHash = resolved.infoHash.lowercased()
+            }
+            let preferredName: String? = {
+                let stored = item.outputPath
+                guard !stored.isEmpty, stored != directory.path else { return nil }
+                return URL(fileURLWithPath: stored).lastPathComponent
+            }()
+            if let selectedIndex = TorrentFileSelector.selectPrimaryVideoFile(
+                from: resolved.files,
+                preferredIndex: item.fileIndex,
+                preferredFileName: preferredName
+            ) ?? item.fileIndex {
+                item.fileIndex = selectedIndex
+            }
+            if let file = resolved.files.first(where: { $0.index == item.fileIndex ?? -1 }) {
+                item.outputPath = fileURL(in: directory, relativePath: file.name).path
+                item.totalBytes = max(item.totalBytes, file.length)
+            } else if resolved.totalBytes > 0 {
+                item.totalBytes = max(item.totalBytes, resolved.totalBytes)
+            }
+
+            item.errorMessage = nil
+            item.waitingReason = nil
+            if resolved.finished {
+                if let index = downloads.firstIndex(where: { $0.id == id }) {
+                    downloads[index] = item
+                }
+                await finishTorrentDownload(itemID: id, status: resolved)
+                return
+            }
+            item.state = effectiveState(for: resolved)
+            item.downloadedBytes = resolved.progressBytes
+            if let index = downloads.firstIndex(where: { $0.id == id }) {
+                downloads[index] = item
+            }
+            if item.state == .downloading {
+                liveTransferStats[id] = DownloadLiveStats(
+                    downloadSpeedBps: resolved.downloadSpeedBps,
+                    uploadSpeedBps: resolved.uploadSpeedBps,
+                    livePeers: resolved.livePeers,
+                    seenPeers: resolved.seenPeers
+                )
+            } else {
+                liveTransferStats.removeValue(forKey: id)
+            }
+            try? await profileManager.upsertDownload(item)
+            updatePolling()
+        } catch {
+            await markTorrentDownloadFailed(
+                itemID: id,
+                error: DownloadManagerError.torrentEngineFailure(error.localizedDescription)
+            )
+        }
     }
 
     // MARK: - Controls
 
     public func pause(id: String) async throws {
         await ensureLoaded()
-        guard let index = downloads.firstIndex(where: { $0.id == id }) else {
-            throw DownloadManagerError.downloadNotFound(id)
-        }
-        var item = downloads[index]
-        guard item.state != .completed else { return }
-
-        if let torrentID = torrentIDsByDownloadID[id] {
-            do {
-                try await torrentEngine.pause(torrentID: torrentID)
-            } catch {
-                throw DownloadManagerError.torrentEngineFailure(error.localizedDescription)
-            }
-        } else if item.magnetURI != nil,
-                  let hash = StreamCacheManager.normalizedInfoHash(item.infoHash),
-                  let managed = try? await torrentEngine.list(),
-                  let existing = managed.first(where: {
-                      $0.infoHash.lowercased() == hash
-                          && matchesDownloadFolder(
-                              $0.outputFolder,
-                              item: item,
-                              id: id
-                          )
-                  }) {
-            do {
-                try await torrentEngine.pause(torrentID: existing.id)
-            } catch {
-                throw DownloadManagerError.torrentEngineFailure(error.localizedDescription)
-            }
-            torrentIDsByDownloadID[id] = existing.id
-            downloadIDsByTorrentID[existing.id] = id
-        } else {
-            directTasks[id]?.cancel()
-            directTasks.removeValue(forKey: id)
-        }
-        item.state = .paused
-        downloads[index] = item
-        try await persist(item)
-        liveTransferStats.removeValue(forKey: id)
-        updatePolling()
-        refreshKeepAlive()
-    }
-
-    public func resume(id: String) async throws {
-        await ensureLoaded()
-        await ensureEngineHealthyForTorrentStart()
+        didMutateDownloads = true
         guard let index = downloads.firstIndex(where: { $0.id == id }) else {
             throw DownloadManagerError.downloadNotFound(id)
         }
@@ -357,105 +480,110 @@ public final class DownloadManager {
         guard item.state != .completed else { return }
 
         if item.magnetURI != nil {
+            if item.state == .paused { return }
+            if item.state == .queued || item.state == .failed {
+                item.state = .paused
+                item.waitingReason = nil
+                downloads[index] = item
+                try await persist(item)
+                await scheduleQueue()
+                return
+            }
             if let torrentID = torrentIDsByDownloadID[id] {
                 do {
-                    try await torrentEngine.resume(torrentID: torrentID)
+                    try await torrentEngine.pause(torrentID: torrentID)
                 } catch {
                     throw DownloadManagerError.torrentEngineFailure(error.localizedDescription)
                 }
-                item.state = .downloading
-            } else {
-                let directory = downloadDirectory(forID: id)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                guard let magnet = item.magnetURI, !magnet.isEmpty else {
-                    throw DownloadManagerError.missingMagnetOrInfoHash
-                }
+            } else if let hash = StreamCacheManager.normalizedInfoHash(item.infoHash),
+                      let managed = try? await torrentEngine.list(),
+                      let existing = managed.first(where: {
+                          $0.infoHash.lowercased() == hash
+                              && matchesDownloadFolder($0.outputFolder, item: item, id: id)
+                      }) {
                 do {
-                    let resolvedMagnet = TorrentMagnet.addingDefaultTrackersIfNeeded(to: magnet)
-                    var status = try await torrentEngine.addMagnet(
-                        resolvedMagnet,
-                        outputDirectory: directory.path,
-                        paused: false
-                    )
-                    if status.paused && !status.finished {
-                        try await torrentEngine.resume(torrentID: status.id)
-                        status = try await torrentEngine.status(torrentID: status.id)
-                    }
-                    guard sameDirectory(status.outputFolder, directory) else {
-                        if !status.outputFolder.isEmpty {
-                            try? await torrentEngine.remove(torrentID: status.id, deleteFiles: false)
-                        }
-                        throw DownloadManagerError.torrentEngineFailure(
-                            "Torrent opened in unexpected folder: \(status.outputFolder)"
-                        )
-                    }
-                    torrentIDsByDownloadID[id] = status.id
-                    downloadIDsByTorrentID[status.id] = id
-                    let preferredName = item.outputPath.isEmpty
-                        ? nil
-                        : URL(fileURLWithPath: item.outputPath).lastPathComponent
-                    if let selectedIndex = TorrentFileSelector.selectPrimaryVideoFile(
-                        from: status.files,
-                        preferredIndex: item.fileIndex,
-                        preferredFileName: preferredName
-                    ) {
-                        item.fileIndex = selectedIndex
-                    }
-                    if let file = status.files.first(where: { $0.index == item.fileIndex ?? -1 }) {
-                        item.outputPath = fileURL(in: directory, relativePath: file.name).path
-                        item.totalBytes = max(item.totalBytes, file.length)
-                    }
-                    item.downloadedBytes = status.progressBytes
-                    item.state = effectiveState(for: status)
-                    liveTransferStats[id] = DownloadLiveStats(
-                        downloadSpeedBps: status.downloadSpeedBps,
-                        uploadSpeedBps: status.uploadSpeedBps,
-                        livePeers: status.livePeers,
-                        seenPeers: status.seenPeers
-                    )
+                    try await torrentEngine.pause(torrentID: existing.id)
                 } catch {
                     throw DownloadManagerError.torrentEngineFailure(error.localizedDescription)
                 }
+                torrentIDsByDownloadID[id] = existing.id
+                downloadIDsByTorrentID[existing.id] = id
             }
+            item.state = .paused
+            item.waitingReason = nil
+            downloads[index] = item
+            liveTransferStats.removeValue(forKey: id)
+            try await persist(item)
+            await scheduleQueue()
+            updatePolling()
+            refreshKeepAlive()
         } else {
-            guard directSources[id]?.url != nil else {
-                throw DownloadManagerError.missingDirectSource(id)
-            }
-            item.state = .downloading
-            startDirectDownloadTask(for: item)
+            try await pauseDirect(id: id)
+            await scheduleQueue()
         }
+    }
 
-        downloads[index] = item
-        try await persist(item)
-        updatePolling()
-        refreshKeepAlive()
+    public func resume(id: String) async throws {
+        await ensureLoaded()
+        didMutateDownloads = true
+        guard let index = downloads.firstIndex(where: { $0.id == id }) else {
+            throw DownloadManagerError.downloadNotFound(id)
+        }
+        var item = downloads[index]
+        guard item.state != .completed else { return }
+
+        if item.magnetURI != nil {
+            if let reason = p2pBlockReason() {
+                item.state = .queued
+                item.waitingReason = reason
+                item.errorMessage = nil
+                downloads[index] = item
+                try await persist(item)
+                await scheduleQueue()
+                updatePolling()
+                refreshKeepAlive()
+                return
+            }
+            item.state = .queued
+            item.errorMessage = nil
+            item.waitingReason = nil
+            item.completedAt = nil
+            downloads[index] = item
+            try await persist(item)
+            await scheduleQueue()
+            updatePolling()
+            refreshKeepAlive()
+        } else {
+            try await resumeDirect(id: id)
+            await scheduleQueue()
+        }
     }
 
     public func delete(id: String) async throws {
         await ensureLoaded()
+        didMutateDownloads = true
         guard let item = downloads.first(where: { $0.id == id }) else {
             throw DownloadManagerError.downloadNotFound(id)
         }
 
-        directTasks[id]?.cancel()
-        directTasks.removeValue(forKey: id)
-        directSources.removeValue(forKey: id)
-
-        let directory = downloadDirectory(forID: id)
-        if let torrentID = torrentIDsByDownloadID[id] {
-            try? await torrentEngine.remove(torrentID: torrentID, deleteFiles: true)
-            torrentIDsByDownloadID.removeValue(forKey: id)
-            downloadIDsByTorrentID.removeValue(forKey: torrentID)
-        } else if item.magnetURI != nil,
-                  let hash = StreamCacheManager.normalizedInfoHash(item.infoHash),
-                  let managed = try? await torrentEngine.list() {
-            for existing in managed where
-                existing.infoHash.lowercased() == hash
-                && matchesDownloadFolder(existing.outputFolder, item: item, id: id) {
-                try? await torrentEngine.remove(torrentID: existing.id, deleteFiles: true)
+        if item.magnetURI != nil {
+            if let torrentID = torrentIDsByDownloadID[id] {
+                try? await torrentEngine.remove(torrentID: torrentID, deleteFiles: true)
+                torrentIDsByDownloadID.removeValue(forKey: id)
+                downloadIDsByTorrentID.removeValue(forKey: torrentID)
+            } else if let hash = StreamCacheManager.normalizedInfoHash(item.infoHash),
+                      let managed = try? await torrentEngine.list() {
+                for existing in managed where
+                    existing.infoHash.lowercased() == hash
+                    && matchesDownloadFolder(existing.outputFolder, item: item, id: id) {
+                    try? await torrentEngine.remove(torrentID: existing.id, deleteFiles: true)
+                }
             }
+        } else {
+            await cancelDirectDownload(id: id)
         }
 
+        let directory = downloadDirectory(forID: id)
         let fileManager = FileManager.default
         if fileManager.fileExists(atPath: directory.path) {
             try? fileManager.removeItem(at: directory)
@@ -467,6 +595,7 @@ public final class DownloadManager {
         liveTransferStats.removeValue(forKey: id)
         downloads.removeAll { $0.id == id }
         try await profileManager.removeDownload(id: id)
+        await scheduleQueue()
         updatePolling()
         refreshKeepAlive()
     }
@@ -493,75 +622,58 @@ public final class DownloadManager {
         isRecoveringFromEngineRestart = true
         defer { isRecoveringFromEngineRestart = false }
         await ensureLoaded()
-
-        guard let managed = try? await torrentEngine.list() else {
-            updatePolling()
-            refreshKeepAlive()
-            return
-        }
         torrentIDsByDownloadID.removeAll()
         downloadIDsByTorrentID.removeAll()
-        let downloadingItems = downloads.filter {
-            $0.state == .downloading && $0.magnetURI != nil
+        let blockedReason = p2pBlockReason()
+        for index in downloads.indices
+        where downloads[index].state == .downloading && downloads[index].magnetURI != nil {
+            downloads[index].state = .queued
+            downloads[index].waitingReason = blockedReason
+            liveTransferStats.removeValue(forKey: downloads[index].id)
+            try? await profileManager.upsertDownload(downloads[index])
         }
-        for item in downloadingItems {
-            guard let hash = StreamCacheManager.normalizedInfoHash(item.infoHash) else {
-                continue
-            }
-            guard let match = managed.first(where: {
-                $0.infoHash.lowercased() == hash
-                    && matchesDownloadFolder($0.outputFolder, item: item, id: item.id)
-            }) else {
-                // The restored session no longer lists the torrent; let the
-                // normal resume path re-add it from the stored magnet.
-                do {
-                    try await resume(id: item.id)
-                } catch {
-                    await markTorrentDownloadFailed(itemID: item.id, error: error)
-                }
-                continue
-            }
-
-            var status = match
-            if status.paused && !status.finished {
-                do {
-                    try await torrentEngine.resume(torrentID: status.id)
-                    status = try await torrentEngine.status(torrentID: status.id)
-                } catch {
-                    await markTorrentDownloadFailed(itemID: item.id, error: error)
-                    continue
-                }
-            }
-            torrentIDsByDownloadID[item.id] = status.id
-            downloadIDsByTorrentID[status.id] = item.id
-            await apply(status: status, toItemID: item.id)
-        }
+        await scheduleQueue()
         updatePolling()
         refreshKeepAlive()
     }
 
-    private func markTorrentDownloadFailed(itemID id: String, error: Error) async {
+    func markTorrentDownloadFailed(itemID id: String, error: Error) async {
         guard let index = downloads.firstIndex(where: { $0.id == id }),
-              downloads[index].state == .downloading else {
+              downloads[index].state != .completed else {
             return
         }
         var updated = downloads[index]
         updated.state = .failed
         updated.errorMessage = error.localizedDescription
+        updated.waitingReason = nil
         downloads[index] = updated
         liveTransferStats.removeValue(forKey: id)
         if let torrentID = torrentIDsByDownloadID.removeValue(forKey: id) {
             downloadIDsByTorrentID.removeValue(forKey: torrentID)
         }
-        try? await persist(updated)
+        try? await profileManager.upsertDownload(updated)
     }
 
     // MARK: - Polling and status application
 
-    /// Manually polls all active torrent Downloads. The periodic polling loop
-    /// calls this automatically while torrent transfers are active.
+    /// Restores unfinished Downloads after launch, syncs active direct
+    /// transfers, and polls active torrents. Safe to call repeatedly.
     public func refresh() async {
         await ensureLoaded()
+        if !didRestoreUnfinishedDownloads {
+            if didMutateDownloads {
+                didRestoreUnfinishedDownloads = true
+            } else {
+                await restoreUnfinishedOnLaunch()
+            }
+        }
+        await syncActiveDirectProgress()
+        if let reason = p2pBlockReason() {
+            await suspendActiveTorrentsForP2P(reason: reason)
+            updatePolling()
+            refreshKeepAlive()
+            return
+        }
         let activeItems = downloads.filter {
             $0.state == .downloading && torrentIDsByDownloadID[$0.id] != nil
         }
@@ -571,15 +683,30 @@ public final class DownloadManager {
                 let status = try await torrentEngine.status(torrentID: torrentID)
                 await apply(status: status, toItemID: item.id)
             } catch {
-                // A failed lookup usually means the engine restarted and the
-                // old torrent ID is stale. Rebuild from the live session
-                // instead of failing Downloads on a dead ID.
                 await recoverAfterEngineRestart()
                 return
             }
         }
+        await scheduleQueue()
         updatePolling()
         refreshKeepAlive()
+    }
+
+    private func suspendActiveTorrentsForP2P(reason: String) async {
+        var changed = false
+        for index in downloads.indices
+        where downloads[index].magnetURI != nil && downloads[index].state == .downloading {
+            let id = downloads[index].id
+            downloads[index].state = .queued
+            downloads[index].waitingReason = reason
+            liveTransferStats.removeValue(forKey: id)
+            if let torrentID = torrentIDsByDownloadID.removeValue(forKey: id) {
+                downloadIDsByTorrentID.removeValue(forKey: torrentID)
+            }
+            try? await profileManager.upsertDownload(downloads[index])
+            changed = true
+        }
+        if changed { await scheduleQueue() }
     }
 
     private func apply(status: TorrentStatus, toItemID id: String) async {
@@ -589,6 +716,7 @@ public final class DownloadManager {
         if let error = status.error, !status.finished {
             item.state = .failed
             item.errorMessage = error
+            item.waitingReason = nil
             downloads[index] = item
             liveTransferStats.removeValue(forKey: id)
             if let torrentID = torrentIDsByDownloadID.removeValue(forKey: id) {
@@ -627,6 +755,7 @@ public final class DownloadManager {
         item.downloadedBytes = status.progressBytes
         item.state = isEffectivelyPaused(status) ? .paused : .downloading
         item.errorMessage = nil
+        item.waitingReason = nil
         downloads[index] = item
         liveTransferStats[id] = DownloadLiveStats(
             downloadSpeedBps: status.downloadSpeedBps,
@@ -664,8 +793,9 @@ public final class DownloadManager {
             ? item.totalBytes
             : max(item.downloadedBytes, status.progressBytes)
         item.state = .completed
-        item.completedAt = Date()
+        item.completedAt = now()
         item.errorMessage = nil
+        item.waitingReason = nil
         // Stop seeding immediately: remove from librqbit without deleting the
         // completed files on disk, then persist to ProfileManager before
         // publishing `.completed` so a completed item is already durable and no
@@ -681,10 +811,11 @@ public final class DownloadManager {
         }
         liveTransferStats.removeValue(forKey: id)
         updatePolling()
+        await scheduleQueue()
         refreshKeepAlive()
     }
 
-    private func updatePolling() {
+    func updatePolling() {
         if needsTorrentPolling() {
             guard pollTask == nil else { return }
             pollTask = Task { [weak self] in
@@ -708,96 +839,6 @@ public final class DownloadManager {
     private func needsTorrentPolling() -> Bool {
         downloads.contains { item in
             item.state == .downloading && torrentIDsByDownloadID[item.id] != nil
-        }
-    }
-
-    // MARK: - Direct HTTP downloads
-
-    private func startDirectDownloadTask(for item: DownloadItem) {
-        directTasks[item.id]?.cancel()
-        guard let source = directSources[item.id], let url = source.url else { return }
-        let itemID = item.id
-        let destination = URL(fileURLWithPath: item.outputPath)
-        let session = self.session
-        let headers = source.headers
-        directTasks[itemID] = Task { [weak self] in
-            await self?.performDirectDownload(
-                itemID: itemID,
-                url: url,
-                headers: headers,
-                destination: destination,
-                session: session
-            )
-        }
-    }
-
-    private func performDirectDownload(
-        itemID: String,
-        url: URL,
-        headers: [String: String],
-        destination: URL,
-        session: URLSession
-    ) async {
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 60
-        for (key, value) in headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
-
-        do {
-            let (temporaryURL, response) = try await session.download(for: request)
-            if Task.isCancelled { return }
-            guard let http = response as? HTTPURLResponse else {
-                throw DownloadManagerError.directDownloadFailed(-1)
-            }
-            guard (200...299).contains(http.statusCode) else {
-                throw DownloadManagerError.directDownloadFailed(http.statusCode)
-            }
-            let fileManager = FileManager.default
-            try fileManager.createDirectory(
-                at: destination.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            if fileManager.fileExists(atPath: destination.path) {
-                try fileManager.removeItem(at: destination)
-            }
-            try fileManager.moveItem(at: temporaryURL, to: destination)
-
-            guard let index = downloads.firstIndex(where: { $0.id == itemID }) else { return }
-            var item = downloads[index]
-            guard item.state == .downloading else { return }
-            let attributes = try? fileManager.attributesOfItem(atPath: destination.path)
-            let fileSize = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
-            if fileSize > 0 {
-                item.totalBytes = fileSize
-            } else if http.expectedContentLength > 0 {
-                item.totalBytes = http.expectedContentLength
-            }
-            item.downloadedBytes = item.totalBytes
-            item.state = .completed
-            item.completedAt = Date()
-            item.errorMessage = nil
-            try? await persist(item)
-            if let latestIndex = downloads.firstIndex(where: { $0.id == itemID }) {
-                downloads[latestIndex] = item
-            }
-            directTasks.removeValue(forKey: itemID)
-            refreshKeepAlive()
-        } catch {
-            if Task.isCancelled || error is CancellationError {
-                return
-            }
-            guard let index = downloads.firstIndex(where: { $0.id == itemID }) else { return }
-            var item = downloads[index]
-            if item.state == .downloading {
-                item.state = .failed
-                item.errorMessage = error.localizedDescription
-                downloads[index] = item
-                try? await persist(item)
-            }
-            directTasks.removeValue(forKey: itemID)
-            refreshKeepAlive()
         }
     }
 
@@ -894,7 +935,7 @@ public final class DownloadManager {
 
     // MARK: - Status and path helpers
 
-    private func isEffectivelyPaused(_ status: TorrentStatus) -> Bool {
+    func isEffectivelyPaused(_ status: TorrentStatus) -> Bool {
         status.paused && status.state != "initializing"
     }
 
@@ -917,7 +958,7 @@ public final class DownloadManager {
         return Self.normalizedPath(path) == Self.normalizedPath(directory.path)
     }
 
-    private func matchesDownloadFolder(
+    func matchesDownloadFolder(
         _ path: String,
         item: DownloadItem,
         id: String
@@ -932,7 +973,7 @@ public final class DownloadManager {
 
     // MARK: - Persistence and paths
 
-    private func ensureLoaded() async {
+    func ensureLoaded() async {
         if !profileManager.isBootstrapped {
             try? await profileManager.bootstrap()
         }
@@ -942,7 +983,7 @@ public final class DownloadManager {
         }
     }
 
-    private func persist(_ item: DownloadItem) async throws {
+    func persist(_ item: DownloadItem) async throws {
         if let index = downloads.firstIndex(where: { $0.id == item.id }) {
             downloads[index] = item
         } else {
@@ -951,9 +992,13 @@ public final class DownloadManager {
         try await profileManager.upsertDownload(item)
     }
 
-    private func refreshKeepAlive() {
-        let hasActive = downloads.contains { $0.state == .queued || $0.state == .downloading }
-        backgroundKeepAlive.hasActiveDownloads = hasActive
+    func refreshKeepAlive() {
+        let hasActiveTorrent = downloads.contains { item in
+            guard item.magnetURI != nil else { return false }
+            if item.state == .downloading { return true }
+            return item.state == .queued && item.waitingReason == nil
+        }
+        backgroundKeepAlive.hasActiveDownloads = hasActiveTorrent
     }
 
     private func promoteCachedBytes(from cacheDirectory: URL, into outputDirectory: URL) throws {
@@ -976,11 +1021,11 @@ public final class DownloadManager {
         }
     }
 
-    private func downloadDirectory(forID id: String) -> URL {
+    func downloadDirectory(forID id: String) -> URL {
         downloadsDirectory.appendingPathComponent(sanitizedFileName(id), isDirectory: true)
     }
 
-    private func fileURL(in directory: URL, relativePath: String) -> URL {
+    func fileURL(in directory: URL, relativePath: String) -> URL {
         let trimmed = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let components = trimmed.split(separator: "/").map(String.init)
         var url = directory
@@ -993,14 +1038,7 @@ public final class DownloadManager {
         return url
     }
 
-    private func directFileName(for url: URL, displayName: String) -> String {
-        let fromURL = url.lastPathComponent
-        let raw = fromURL.isEmpty ? displayName : fromURL
-        let sanitized = sanitizedFileName(raw)
-        return sanitized.isEmpty ? "download" : sanitized
-    }
-
-    private func sanitizedFileName(_ raw: String) -> String {
+    func sanitizedFileName(_ raw: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._"))
         var result = ""
         for scalar in raw.unicodeScalars {

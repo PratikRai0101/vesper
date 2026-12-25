@@ -231,6 +231,20 @@ public final class ProfileManager {
         )
     }
 
+    /// Device-wide Downloads are shared across Profiles, so finding a Stream
+    /// again checks the active Profile first and then any other Profile.
+    public func rememberedStreamAnyProfile(for title: Title, episode: Episode?) -> RememberedStream? {
+        if let active = rememberedStream(for: title, episode: episode) {
+            return active
+        }
+        for state in profileStates.values {
+            if let remembered = state.rememberedStream(titleID: title.id, episodeID: episode?.id) {
+                return remembered
+            }
+        }
+        return nil
+    }
+
     @discardableResult
     public func recordWatchProgress(
         target: WatchTarget,

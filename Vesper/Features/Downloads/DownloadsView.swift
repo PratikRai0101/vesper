@@ -182,9 +182,11 @@ struct DownloadsView: View {
                         Text(VesperFormat.speed(stats.downloadSpeedBps))
                             .font(VesperFont.caption.monospacedDigit())
                             .foregroundStyle(VesperTheme.accent)
-                        Text("\(stats.livePeers) peers")
-                            .font(VesperFont.caption)
-                            .foregroundStyle(VesperTheme.textTertiary)
+                        if stats.livePeers > 0 {
+                            Text("\(stats.livePeers) peers")
+                                .font(VesperFont.caption)
+                                .foregroundStyle(VesperTheme.textTertiary)
+                        }
                     }
                 }
             }
@@ -201,6 +203,11 @@ struct DownloadsView: View {
                 Text(error)
                     .font(VesperFont.caption)
                     .foregroundStyle(VesperTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if item.state == .queued, let reason = item.waitingReason {
+                Text(reason)
+                    .font(VesperFont.caption)
+                    .foregroundStyle(VesperTheme.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
 

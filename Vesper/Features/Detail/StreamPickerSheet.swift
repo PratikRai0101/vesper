@@ -626,7 +626,15 @@ struct StreamPickerSheet: View {
                     episode: context.episode
                 )
                 downloadStates[stream.id] = .downloaded
-                feedbackMessage = "Added to Downloads: \(item.displayName)"
+                if item.state == .completed {
+                    feedbackMessage = "Already in Downloads: \(item.displayName)"
+                } else if item.state == .queued, let reason = item.waitingReason {
+                    feedbackMessage = "Download queued: \(item.displayName) — \(reason)"
+                } else if item.state == .queued {
+                    feedbackMessage = "Download queued: \(item.displayName)"
+                } else {
+                    feedbackMessage = "Download started: \(item.displayName)"
+                }
             } catch {
                 downloadStates[stream.id] = nil
                 downloadError = error.localizedDescription

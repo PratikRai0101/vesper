@@ -3,6 +3,7 @@ import SwiftUI
 @main
 @MainActor
 struct VesperApp: App {
+    @UIApplicationDelegateAdaptor(VesperAppDelegate.self) private var appDelegate
     @State private var container: AppContainer
     @Environment(\.scenePhase) private var scenePhase
 

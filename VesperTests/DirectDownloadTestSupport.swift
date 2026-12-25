@@ -1,0 +1,199 @@
+import Foundation
+import XCTest
+@testable import Vesper
+
+/// Deterministic transport double. Tests drive progress, completion, failure,
+/// pause/resume and "still running after restart" states by hand.
+final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sendable {
+    struct StartCall {
+        var itemID: String
+        var request: URLRequest
+        var resumeData: Data?
+    }
+
+    private let lock = NSLock()
+    private var handler: DirectDownloadEventHandler?
+    private var destinations: [String: DirectDownloadDestination] = [:]
+    private var running: [String: DirectDownloadActiveTask] = [:]
+    private var startCallsStorage: [StartCall] = []
+    private var pausedCalls: [String] = []
+    private var cancelledCalls: [String] = []
+    private var activeTasksCalls = 0
+    private var _startError: Error?
+    private var _pauseHandler: ((String, DirectDownloadActiveTask?) -> DirectDownloadPauseOutcome)?
+
+    var startError: Error? {
+        get { lock.lock(); defer { lock.unlock() }; return _startError }
+        set { lock.lock(); _startError = newValue; lock.unlock() }
+    }
+
+    /// Called when `pause(itemID:)` runs. Default returns no resume data.
+    var pauseHandler: ((String, DirectDownloadActiveTask?) -> DirectDownloadPauseOutcome)? {
+        get { lock.lock(); defer { lock.unlock() }; return _pauseHandler }
+        set { lock.lock(); _pauseHandler = newValue; lock.unlock() }
+    }
+
+    var eventHandler: DirectDownloadEventHandler? {
+        get { lock.lock(); defer { lock.unlock() }; return handler }
+        set { lock.lock(); handler = newValue; lock.unlock() }
+    }
+
+    var startCalls: [StartCall] {
+        lock.lock(); defer { lock.unlock() }
+        return startCallsStorage
+    }
+
+    var pausedItemIDs: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return pausedCalls
+    }
+
+    var cancelledItemIDs: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return cancelledCalls
+    }
+
+    func destination(for itemID: String) -> DirectDownloadDestination? {
+        lock.lock(); defer { lock.unlock() }
+        return destinations[itemID]
+    }
+
+    var currentActiveTasks: [DirectDownloadActiveTask] {
+        lock.lock(); defer { lock.unlock() }
+        return Array(running.values).sorted { $0.itemID < $1.itemID }
+    }
+
+    var activeTasksQueryCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return activeTasksCalls
+    }
+
+    func registerDestination(_ destination: DirectDownloadDestination) {
+        lock.lock()
+        destinations[destination.itemID] = destination
+        lock.unlock()
+    }
+
+    func unregisterDestination(itemID: String) {
+        lock.lock()
+        destinations.removeValue(forKey: itemID)
+        lock.unlock()
+    }
+
+    func start(itemID: String, request: URLRequest, resumeData: Data?) async throws {
+        lock.lock()
+        let error = _startError
+        let hasDestination = destinations[itemID] != nil
+        if error == nil && hasDestination {
+            startCallsStorage.append(StartCall(itemID: itemID, request: request, resumeData: resumeData))
+            running[itemID] = DirectDownloadActiveTask(
+                itemID: itemID,
+                downloadedBytes: 0,
+                totalBytes: nil
+            )
+        }
+        lock.unlock()
+        if let error { throw error }
+        guard hasDestination else { throw DirectDownloadTransportError.missingDestination }
+    }
+
+    func pause(itemID: String) async -> DirectDownloadPauseOutcome {
+        lock.lock()
+        let task = running.removeValue(forKey: itemID)
+        let handler = _pauseHandler
+        pausedCalls.append(itemID)
+        lock.unlock()
+        return handler?(itemID, task) ?? DirectDownloadPauseOutcome(
+            resumeData: nil,
+            downloadedBytes: task?.downloadedBytes ?? 0,
+            totalBytes: task?.totalBytes
+        )
+    }
+
+    func cancel(itemID: String) async {
+        lock.lock()
+        running.removeValue(forKey: itemID)
+        cancelledCalls.append(itemID)
+        lock.unlock()
+    }
+
+    func activeTasks() async -> [DirectDownloadActiveTask] {
+        lock.lock()
+        activeTasksCalls += 1
+        let tasks = Array(running.values)
+        lock.unlock()
+        return tasks
+    }
+
+    func invalidate() {}
+
+    // MARK: - Test controls
+
+    func simulateRunningTask(
+        itemID: String,
+        downloadedBytes: Int64,
+        totalBytes: Int64? = nil
+    ) {
+        lock.lock()
+        running[itemID] = DirectDownloadActiveTask(
+            itemID: itemID,
+            downloadedBytes: downloadedBytes,
+            totalBytes: totalBytes
+        )
+        lock.unlock()
+    }
+
+    func emitProgress(
+        itemID: String,
+        downloadedBytes: Int64,
+        totalBytes: Int64?,
+        timestamp: Date = Date()
+    ) async {
+        lock.lock()
+        if var task = running[itemID] {
+            task.downloadedBytes = downloadedBytes
+            task.totalBytes = totalBytes
+            running[itemID] = task
+        }
+        let currentHandler = handler
+        lock.unlock()
+        await currentHandler?(.progress(
+            itemID: itemID,
+            downloadedBytes: downloadedBytes,
+            totalBytes: totalBytes,
+            timestamp: timestamp
+        ))
+    }
+
+    func complete(itemID: String, data: Data, fileName: String? = nil) async {
+        lock.lock()
+        let destination = destinations[itemID]
+        let currentHandler = handler
+        running.removeValue(forKey: itemID)
+        lock.unlock()
+        guard let destination, let currentHandler else { return }
+        let url = destination.directory.appendingPathComponent(fileName ?? "file.mp4")
+        try? FileManager.default.createDirectory(
+            at: destination.directory,
+            withIntermediateDirectories: true
+        )
+        try? data.write(to: url)
+        await currentHandler(.finished(
+            itemID: itemID,
+            fileURL: url,
+            totalBytes: Int64(data.count)
+        ))
+    }
+
+    func fail(
+        itemID: String,
+        reason: DirectDownloadFailureReason,
+        wasResume: Bool = false
+    ) async {
+        lock.lock()
+        running.removeValue(forKey: itemID)
+        let currentHandler = handler
+        lock.unlock()
+        await currentHandler?(.failed(itemID: itemID, reason: reason, wasResume: wasResume))
+    }
+}

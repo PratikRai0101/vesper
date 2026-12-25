@@ -64,6 +64,8 @@ public struct DownloadItem: Codable, Sendable, Identifiable, Hashable {
     public var createdAt: Date
     public var completedAt: Date?
     public var errorMessage: String?
+    /// Why a queued Download is waiting, such as P2P safety rules.
+    public var waitingReason: String?
 
     public var progressFraction: Double {
         guard totalBytes > 0 else { return state == .completed ? 1 : 0 }
@@ -84,7 +86,8 @@ public struct DownloadItem: Codable, Sendable, Identifiable, Hashable {
         state: DownloadState = .queued,
         createdAt: Date = Date(),
         completedAt: Date? = nil,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        waitingReason: String? = nil
     ) {
         self.id = id ?? "\(titleID):\(episodeID ?? displayName)"
         self.titleID = titleID
@@ -100,5 +103,6 @@ public struct DownloadItem: Codable, Sendable, Identifiable, Hashable {
         self.createdAt = createdAt
         self.completedAt = completedAt
         self.errorMessage = errorMessage
+        self.waitingReason = waitingReason
     }
 }

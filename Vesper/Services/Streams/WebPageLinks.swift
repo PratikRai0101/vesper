@@ -96,7 +96,7 @@ final class WebPageLinks {
     }
 
     /// Some servers label playlists as HTML, so the text itself decides.
-    static func looksLikeHTML(_ data: Data) -> Bool {
+    nonisolated static func looksLikeHTML(_ data: Data) -> Bool {
         let text = String(decoding: data, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines.union(.init(charactersIn: "\u{FEFF}")))
             .lowercased()
