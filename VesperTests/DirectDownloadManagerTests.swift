@@ -1546,6 +1546,100 @@ final class DirectDownloadManagerTests: XCTestCase {
         XCTAssertEqual(transport.startCalls.map(\.itemID), [itemB.id])
     }
 
+
+    func testExpiredLinkSearchDoesNotBlockProgressOfOtherDownloads() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        let itemA = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/a")!,
+            titleID: "tmdb:160",
+            displayName: "A"
+        )
+        let itemB = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/b")!,
+            titleID: "tmdb:161",
+            displayName: "B"
+        )
+        var resolverStarted = false
+        var releaseResolver: CheckedContinuation<DirectDownloadSource?, Never>?
+        manager.streamResolver = { item, _ in
+            resolverStarted = true
+            return await withCheckedContinuation { continuation in
+                releaseResolver = continuation
+            }
+        }
+        await transport.fail(itemID: itemA.id, reason: .wire(.expiredLink(403)))
+        let started = await waitUntil { resolverStarted }
+        XCTAssertTrue(started)
+
+        await transport.emitProgress(itemID: itemB.id, downloadedBytes: 250, totalBytes: 1_000)
+        let progressed = await waitUntil { manager.downloads.first(where: { $0.id == itemB.id })?.downloadedBytes == 250 }
+        XCTAssertTrue(progressed, "Other Downloads must keep making progress during a Stream search")
+        XCTAssertEqual(transport.startCalls.filter { $0.itemID == itemA.id }.count, 1)
+
+        let replacement = DirectDownloadSource(
+            itemID: itemA.id,
+            url: URL(string: "https://cdn.example.com/a-new")!,
+            headers: [:],
+            displayName: "A"
+        )
+        releaseResolver?.resume(returning: replacement)
+        releaseResolver = nil
+        let restarted = await waitUntil { transport.startCalls.filter { $0.itemID == itemA.id }.count == 2 }
+        XCTAssertTrue(restarted)
+        XCTAssertEqual(
+            transport.startCalls.last(where: { $0.itemID == itemA.id })?.request.url?.absoluteString,
+            "https://cdn.example.com/a-new"
+        )
+    }
+
+    func testExpiredLinkSearchDoesNotStartIfPausedMeanwhile() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/a")!,
+            titleID: "tmdb:162",
+            displayName: "A"
+        )
+        var resolverStarted = false
+        var releaseResolver: CheckedContinuation<DirectDownloadSource?, Never>?
+        manager.streamResolver = { item, _ in
+            resolverStarted = true
+            return await withCheckedContinuation { continuation in
+                releaseResolver = continuation
+            }
+        }
+        await transport.fail(itemID: item.id, reason: .wire(.expiredLink(403)))
+        let started = await waitUntil { resolverStarted }
+        XCTAssertTrue(started)
+        try await manager.pause(id: item.id)
+        XCTAssertEqual(manager.downloads.first(where: { $0.id == item.id })?.state, .paused)
+
+        let replacement = DirectDownloadSource(
+            itemID: item.id,
+            url: URL(string: "https://cdn.example.com/a-new")!,
+            headers: [:],
+            displayName: "A"
+        )
+        releaseResolver?.resume(returning: replacement)
+        releaseResolver = nil
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(transport.startCalls.filter { $0.itemID == item.id }.count, 1)
+        XCTAssertEqual(manager.downloads.first(where: { $0.id == item.id })?.state, .paused)
+    }
+
     func testProgressAndPersistIntervalsDefaultToTwiceASecondAndEveryFewSeconds() async throws {
         let profileManager = try await makeProfileManager()
         let downloadsDirectory = try makeDirectory("downloads")

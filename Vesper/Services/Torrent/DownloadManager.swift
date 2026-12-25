@@ -111,6 +111,8 @@ public final class DownloadManager {
     @ObservationIgnored var directRetryTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var directRetryAttempts: [String: Int] = [:]
     @ObservationIgnored var directRetryBaselineBytes: [String: Int64] = [:]
+    @ObservationIgnored var directResolutionTokens: [String: UUID] = [:]
+    @ObservationIgnored var directResolutionTasks: [String: Task<Void, Never>] = [:]
 
     /// Filled by `AppContainer` so an expired or missing direct source can be
     /// looked for again with the existing Stream search.

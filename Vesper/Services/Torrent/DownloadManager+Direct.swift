@@ -140,7 +140,7 @@ extension DownloadManager {
         }
     }
 
-    private static func isSameDirectStream(
+    static func isSameDirectStream(
         _ source: DirectDownloadSource?,
         providerID: String?,
         streamTitle: String?,
@@ -327,6 +327,7 @@ extension DownloadManager {
         directResolvedAttempts.remove(itemID)
         directRestartedFresh.remove(itemID)
         resetDirectRetryState(for: itemID)
+        cancelDirectResolution(for: itemID)
         if cancelTransport {
             await directTransport.cancel(itemID: itemID)
             directTransport.unregisterDestination(itemID: itemID)
@@ -338,6 +339,12 @@ extension DownloadManager {
         directRetryTasks.removeValue(forKey: itemID)
         directRetryAttempts.removeValue(forKey: itemID)
         directRetryBaselineBytes.removeValue(forKey: itemID)
+    }
+
+    func cancelDirectResolution(for itemID: String) {
+        directResolutionTasks[itemID]?.cancel()
+        directResolutionTasks.removeValue(forKey: itemID)
+        directResolutionTokens.removeValue(forKey: itemID)
     }
 
     func removeTorrentForReplacement(item: DownloadItem) async {
@@ -503,6 +510,7 @@ extension DownloadManager {
             throw DownloadManagerError.downloadNotFound(id)
         }
         guard existing.state != .completed, existing.state != .paused else { return }
+        cancelDirectResolution(for: id)
 
         let wasActive = directActiveIDs.contains(id) || startingDownloadIDs.contains(id)
         directPendingProgress.removeValue(forKey: id)
@@ -562,6 +570,7 @@ extension DownloadManager {
         directPendingProgress.removeValue(forKey: id)
         cancelDirectProgressTasks(id)
         resetDirectRetryState(for: id)
+        cancelDirectResolution(for: id)
         directRetryBaselineBytes[id] = item.downloadedBytes
         item.state = .queued
         item.errorMessage = nil
@@ -585,5 +594,6 @@ extension DownloadManager {
         directResolvedAttempts.remove(id)
         directRestartedFresh.remove(id)
         resetDirectRetryState(for: id)
+        cancelDirectResolution(for: id)
     }
 }

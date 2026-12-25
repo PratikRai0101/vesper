@@ -227,6 +227,7 @@ extension DownloadManager {
         directResolvedAttempts.remove(itemID)
         directRestartedFresh.remove(itemID)
         resetDirectRetryState(for: itemID)
+        cancelDirectResolution(for: itemID)
         directTransport.unregisterDestination(itemID: itemID)
         removeDirectSource(for: itemID)
 
@@ -284,22 +285,22 @@ extension DownloadManager {
         }
 
         if reason.isExpiredLink {
-            directStore.removeResumeData(for: itemID)
             let currentSource = directSources[itemID] ?? storedDirectSource(for: itemID)
-            if !directResolvedAttempts.contains(itemID), let resolver = streamResolver {
+            if !directResolvedAttempts.contains(itemID), streamResolver != nil {
                 directResolvedAttempts.insert(itemID)
-                if let resolved = await resolver(downloads[index], currentSource) {
-                    storeDirectSource(resolved, for: itemID)
-                    directTransport.unregisterDestination(itemID: itemID)
-                    await launchDirectTask(
+                cancelDirectResolution(for: itemID)
+                let token = UUID()
+                directResolutionTokens[itemID] = token
+                let snapshot = downloads[index]
+                directResolutionTasks[itemID] = Task { [weak self] in
+                    await self?.resolveExpiredDirectLink(
                         itemID: itemID,
-                        source: resolved,
-                        resumeData: nil,
-                        resetDownloadedBytes: true
+                        token: token,
+                        item: snapshot,
+                        previousSource: currentSource
                     )
-                    await scheduleQueue()
-                    return
                 }
+                return
             }
             await failDirectItem(
                 id: itemID,
@@ -384,6 +385,77 @@ extension DownloadManager {
         )
     }
 
+    private func resolveExpiredDirectLink(
+        itemID: String,
+        token: UUID,
+        item: DownloadItem,
+        previousSource: DirectDownloadSource?
+    ) async {
+        defer {
+            if directResolutionTokens[itemID] == token {
+                directResolutionTokens.removeValue(forKey: itemID)
+                directResolutionTasks.removeValue(forKey: itemID)
+            }
+        }
+        guard let resolver = streamResolver else {
+            await failExpiredDirectLink(itemID: itemID)
+            return
+        }
+        let resolved = await resolver(item, previousSource)
+        guard !Task.isCancelled,
+              directResolutionTokens[itemID] == token,
+              let index = downloads.firstIndex(where: { $0.id == itemID }) else { return }
+        let current = downloads[index]
+        guard current.state == .downloading else { return }
+
+        guard let resolved else {
+            await failDirectItem(
+                id: itemID,
+                message: "The download link has expired and no working Stream was found. Tap Try again to look for it again.",
+                removeSource: true
+            )
+            await scheduleQueue()
+            return
+        }
+
+        let sameStream = DownloadManager.isSameDirectStream(
+            previousSource,
+            providerID: resolved.providerID,
+            streamTitle: resolved.streamTitle,
+            quality: resolved.quality,
+            url: resolved.url
+        )
+        storeDirectSource(resolved, for: itemID)
+        directTransport.unregisterDestination(itemID: itemID)
+        if sameStream {
+            let resumeData = directStore.resumeData(for: itemID)
+            await launchDirectTask(
+                itemID: itemID,
+                source: resolved,
+                resumeData: resumeData,
+                resetDownloadedBytes: resumeData == nil
+            )
+        } else {
+            directStore.removeResumeData(for: itemID)
+            await launchDirectTask(
+                itemID: itemID,
+                source: resolved,
+                resumeData: nil,
+                resetDownloadedBytes: true
+            )
+        }
+        await scheduleQueue()
+    }
+
+    private func failExpiredDirectLink(itemID: String) async {
+        await failDirectItem(
+            id: itemID,
+            message: "The download link has expired and no working Stream was found. Tap Try again to look for it again.",
+            removeSource: true
+        )
+        await scheduleQueue()
+    }
+
     private func restartDirectFresh(id: String) async {
         if directSources[id] == nil,
            let stored = storedDirectSource(for: id) {
@@ -415,6 +487,7 @@ extension DownloadManager {
         liveTransferStats.removeValue(forKey: id)
         directTransport.unregisterDestination(itemID: id)
         resetDirectRetryState(for: id)
+        cancelDirectResolution(for: id)
         if removeSource {
             removeDirectSource(for: id)
         }
@@ -490,7 +563,7 @@ extension DownloadManager {
             if item.magnetURI == nil {
                 switch item.state {
                 case .downloading, .queued:
-                    if directRetryTasks[id] != nil {
+                    if directRetryTasks[id] != nil || directResolutionTokens[id] != nil {
                         continue
                     }
                     if let task = activeByID[id] {
