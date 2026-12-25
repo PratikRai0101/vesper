@@ -91,9 +91,11 @@ struct LibraryView: View {
         summaries.contains { $0.status != .watched } || videos.contains { $0.status != .watched }
     }
 
-    private var hasActiveFilters: Bool {
-        kindFilter != .all
-            || statusFilter != .all
+    private var hasActiveFilters: Bool { kindFilter != .all || hasSheetFilters }
+
+    /// What the portrait "Filter" button stands for; the kind has its own chips.
+    private var hasSheetFilters: Bool {
+        statusFilter != .all
             || genreFilter != nil
             || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -187,7 +189,7 @@ struct LibraryView: View {
         if layout == .compact {
             LibraryPortraitBar(
                 kindFilter: $kindFilter,
-                hasActiveFilters: hasActiveFilters,
+                hasActiveFilters: hasSheetFilters,
                 canSurprise: canSurprise,
                 onOpenFilters: { showsFilterSheet = true },
                 onSurprise: { surpriseMe() }
@@ -224,7 +226,7 @@ struct LibraryView: View {
         } else {
             LibraryPortraitBar(
                 kindFilter: $kindFilter,
-                hasActiveFilters: hasActiveFilters,
+                hasActiveFilters: hasSheetFilters,
                 canSurprise: canSurprise,
                 onOpenFilters: { showsFilterSheet = true },
                 onSurprise: { surpriseMe() }
