@@ -159,12 +159,6 @@ struct RootNavigationView: View {
                                 switch route {
                                 case .title(let title):
                                     TitleDetailView(title: title)
-                                        .overlay(alignment: .topLeading) {
-                                            VesperBackButton { router.goBack() }
-                                                .padding(.top, 26)
-                                                .padding(.leading, 32)
-                                                .accessibilityIdentifier("TitleBackButton")
-                                        }
                                         .hidesNavigationBarKeepingSwipeBack()
                                 case .more(let source):
                                     MoreListView(source: source)

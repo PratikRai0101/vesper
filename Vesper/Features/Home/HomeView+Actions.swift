@@ -85,13 +85,15 @@ extension HomeView {
                     )
                 }
             case .openPicker(let message):
-                pickerContext = StreamPickerContext(
-                    title: resolved,
-                    episode: target.episode,
-                    nextEpisode: target.nextEpisode,
-                    purpose: .play,
-                    initialMessage: message,
-                    fromBeginning: fromBeginning
+                openPicker(
+                    StreamPickerContext(
+                        title: resolved,
+                        episode: target.episode,
+                        nextEpisode: target.nextEpisode,
+                        purpose: .play,
+                        initialMessage: message,
+                        fromBeginning: fromBeginning
+                    )
                 )
             }
         }
@@ -114,11 +116,13 @@ extension HomeView {
                 router.push(resolved)
                 return
             }
-            pickerContext = StreamPickerContext(
-                title: resolved,
-                episode: target.episode,
-                nextEpisode: target.nextEpisode,
-                purpose: .play
+            openPicker(
+                StreamPickerContext(
+                    title: resolved,
+                    episode: target.episode,
+                    nextEpisode: target.nextEpisode,
+                    purpose: .play
+                )
             )
         }
     }
@@ -129,17 +133,38 @@ extension HomeView {
         startingID = nil
     }
 
-    func launchPendingPickerPlayback() {
-        guard let pending = pendingPickerPlayback else { return }
-        pendingPickerPlayback = nil
+    func openPicker(_ context: StreamPickerContext) {
+        pickerLoader?.cancel()
+        let loader = TitleStreamsLoader(
+            container: container,
+            title: context.title,
+            episode: context.episode
+        )
+        pickerLoader = loader
+        pickerContext = context
+        loader.startIfNeeded()
+    }
+
+    func closePicker() {
+        pickerLoader?.cancel()
+        pickerLoader = nil
+        pickerContext = nil
+    }
+
+    func startFromOverlay(
+        context: StreamPickerContext,
+        stream: RankedStream,
+        available: [RankedStream]
+    ) {
+        closePicker()
         Task {
             await container.startPlayback(
-                title: pending.title,
-                episode: pending.episode,
-                nextEpisode: pending.nextEpisode,
-                initialStream: pending.stream,
-                availableStreams: pending.availableStreams,
-                fromBeginning: pending.fromBeginning
+                title: context.title,
+                episode: context.episode,
+                nextEpisode: context.nextEpisode,
+                initialStream: stream,
+                availableStreams: available,
+                fromBeginning: context.fromBeginning
             )
         }
     }

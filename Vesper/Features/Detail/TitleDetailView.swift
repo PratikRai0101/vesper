@@ -1,25 +1,44 @@
 import SwiftUI
 
+private struct TrailerPresentation: Identifiable {
+    let id = UUID()
+    let key: String
+    let title: String
+}
+
+/// Film and series page: full-bleed hero, Play/Resume with the Stream used
+/// last or the best one, Stream line with Change, full "More like this",
+/// "More from …", who made it / good to know (film), and the season chip with
+/// Episode cards and long-press actions (series).
 struct TitleDetailView: View {
     let title: Title
 
     @Environment(AppContainer.self) private var container
     @Environment(AppRouter.self) private var router
-    @Environment(\.openURL) private var openURL
 
     @State private var loader: TitleDetailLoader?
+    @State private var streamsLoader: TitleStreamsLoader?
     @State private var selectedSeason: Int?
     @State private var episodes: [Episode] = []
     @State private var isLoadingEpisodes = false
     @State private var episodesError: String?
     @State private var episodeLoadGeneration = 0
     @State private var appliedDetailsVersion = 0
+
     @State private var pickerContext: StreamPickerContext?
-    @State private var pendingPickerPlayback: PendingPlayback?
+    @State private var pickerLoader: TitleStreamsLoader?
+    @State private var pickerOwnsLoader = false
+
     @State private var noticeMessage: String?
     @State private var isAggregating = false
-    @State private var streamStartTask: Task<Void, Never>?
+    @State private var playTask: Task<Void, Never>?
     @State private var libraryBusy = false
+    @State private var feedbackBusy = false
+    @State private var trailerItem: TrailerPresentation?
+
+    @State private var moreLikeResults: [Title] = []
+    @State private var isLoadingMoreLike = true
+    @State private var moreFromItems: [Title] = []
 
     // MARK: - Loader state
 
@@ -42,6 +61,11 @@ struct TitleDetailView: View {
 
     private var isInLibrary: Bool {
         container.profileManager.library.contains { $0.title.id == currentTitle.id }
+    }
+
+    private var currentFeedback: RecommendationFeedbackKind? {
+        container.profileManager.recommendationState
+            .feedback(for: TitleIdentity(title: currentTitle))?.kind
     }
 
     private var titleWatchProgress: [WatchProgress] {
@@ -84,677 +108,374 @@ struct TitleDetailView: View {
         return episodes.first
     }
 
-    /// The furthest completed Episode, ignoring specials.
-    private func lastCompletedEpisode(titleID: String) -> (season: Int, episode: Int)? {
-        container.profileManager.watchProgress
-            .compactMap { item -> (season: Int, episode: Int)? in
-                guard item.target.titleID == titleID, item.isCompleted,
-                      case .episode(_, let season, let episode) = item.target,
-                      season > 0 else { return nil }
-                return (season, episode)
-            }
-            .max { $0 < $1 }
-    }
-
-    /// The season holding the Episode after the last completed one.
-    private func nextUpSeason(titleID: String, seasons: [SeasonSummary]) -> Int? {
-        guard let last = lastCompletedEpisode(titleID: titleID) else { return nil }
-        let isSeasonFinished = seasons
-            .first { $0.seasonNumber == last.season }?
-            .episodeCount
-            .map { $0 > 0 && last.episode >= $0 } ?? false
-        if isSeasonFinished, seasons.contains(where: { $0.seasonNumber == last.season + 1 }) {
-            return last.season + 1
-        }
-        return last.season
+    /// The Episode the main Play button starts; nil for movies.
+    private var mainEpisode: Episode? {
+        currentTitle.kind == .movie ? nil : (primaryEpisode ?? episodes.first)
     }
 
     private var primaryButtonTitle: String {
-        if currentTitle.kind == .movie {
-            return movieProgress != nil ? "Resume" : "Play"
-        }
-        guard let episode = primaryEpisode else { return "Play" }
-        let label = "S\(episode.seasonNumber) · E\(episode.episodeNumber)"
-        if let progress = episodeProgress(for: episode),
-           !progress.isCompleted,
-           progress.positionSeconds > 0 {
-            return "Resume \(label)"
-        }
-        return "Play \(label)"
+        TitleDetailCopy.primaryButtonTitle(
+            title: currentTitle,
+            episode: mainEpisode,
+            movieHasProgress: movieProgress != nil,
+            episodeProgress: mainEpisode.flatMap { episodeProgress(for: $0) }
+        )
     }
 
     private var trailerKey: String? {
-        let key = details?.trailerYouTubeKey ?? title.trailerYouTubeKey
-        guard let key, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let raw = details?.trailerYouTubeKey ?? title.trailerYouTubeKey
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        return key
+        return raw
+    }
+
+    private var moreFromTarget: MoreFromTarget? {
+        TitleDetailCopy.moreFromTarget(title: currentTitle, details: details)
+    }
+
+    private var playbackSummary: TitlePlaybackSummary {
+        let ep = mainEpisode
+        let relevant: TitleStreamsLoader? = streamsLoader.flatMap { loader in
+            loader.title.id == currentTitle.id && loader.episode?.id == ep?.id ? loader : nil
+        }
+        return TitlePlaybackPlanner.summary(
+            ranked: relevant?.ranked ?? [],
+            remembered: container.profileManager.rememberedStream(for: currentTitle, episode: ep),
+            episodeID: ep?.id,
+            isFinished: relevant?.isFinished ?? false,
+            pendingSources: relevant?.pendingSourceCount ?? 0
+        )
+    }
+
+    private var streamsTaskKey: String {
+        let current = currentTitle
+        let ep: Episode? = current.kind == .series ? mainEpisode : nil
+        return [
+            current.id,
+            current.kind.rawValue,
+            current.externalIDs.imdbID ?? "",
+            ep?.id ?? "-"
+        ].joined(separator: "|")
+    }
+
+    private var moreLikeTaskKey: String {
+        let current = currentTitle
+        let identity = TitleIdentity(title: current)
+        let profile = container.profileManager
+        let feedback = profile.recommendationState
+            .feedback(for: identity)?.kind.rawValue ?? "none"
+        return [
+            identity.key,
+            profile.activeProfileID?.uuidString ?? "none",
+            feedback
+        ].joined(separator: "|")
     }
 
     // MARK: - Body
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                header
-                    .frame(height: 500)
-                    .clipped()
+        GeometryReader { proxy in
+            let layout = VesperLayoutClass(width: proxy.size.width)
+            let margin = layout.horizontalMargin
+            let backdropHeight = self.backdropHeight(layout: layout)
 
-                VStack(alignment: .leading, spacing: 24) {
-                    if let noticeMessage {
-                        VesperMessageBanner(
-                            tone: .warning,
-                            message: noticeMessage,
-                            actionTitle: "Dismiss",
-                            action: { self.noticeMessage = nil }
+            ZStack(alignment: .topLeading) {
+                VesperTheme.canvas.ignoresSafeArea()
+
+                ScrollView {
+                    ZStack(alignment: .topLeading) {
+                        TitleDetailBackdropView(
+                            title: currentTitle,
+                            layout: layout,
+                            width: proxy.size.width,
+                            height: backdropHeight
                         )
-                    }
 
-                    if usingCinemetaFallback && !tmdbKeyEmpty {
-                        VesperMessageBanner(
-                            tone: .warning,
-                            message: "TMDB unreachable — showing Cinemeta catalog",
-                            actionTitle: "Retry",
-                            action: { Task { await loader?.reload() } }
-                        )
-                    }
-
-                    if let detailsError {
-                        VStack(alignment: .leading, spacing: 10) {
-                            VesperMessageBanner(
-                                tone: .error,
-                                message: detailsError,
-                                actionTitle: "Retry",
-                                action: { Task { await loader?.reload() } }
+                        VStack(alignment: .leading, spacing: 0) {
+                            TitleDetailHeroView(
+                                title: currentTitle,
+                                details: details,
+                                layout: layout,
+                                facts: TitleDetailCopy.factsLine(
+                                    title: currentTitle,
+                                    details: details,
+                                    summary: playbackSummary,
+                                    episodeCount: episodes.count
+                                ),
+                                primaryTitle: primaryButtonTitle,
+                                isAggregating: isAggregating,
+                                trailerAvailable: trailerKey != nil,
+                                isInLibrary: isInLibrary,
+                                libraryBusy: libraryBusy,
+                                feedback: currentFeedback,
+                                statusText: playbackSummary.statusText,
+                                onPlay: playPrimary,
+                                onTrailer: openTrailer,
+                                onLibrary: toggleLibrary,
+                                onLove: { toggleFeedback(.liked) },
+                                onNotForMe: { toggleFeedback(.disliked) },
+                                onDownload: openDownloadPicker,
+                                onChange: openChangeStream
                             )
-                            if tmdbKeyEmpty && !usingCinemetaFallback {
-                                Button {
-                                    router.open(.settings)
-                                } label: {
-                                    Label("Add TMDB API Key in Settings", systemImage: "key.horizontal")
-                                }
-                                .buttonStyle(VesperSecondaryButtonStyle(tint: VesperTheme.accent))
-                            }
+
+                            statusMessages(layout: layout, margin: margin)
+                            sections(layout: layout)
+                            Color.clear.frame(height: 56)
                         }
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
                     }
-
-                    if isLoadingDetails {
-                        HStack(spacing: 10) {
-                            ProgressView().tint(VesperTheme.accent)
-                            Text("Loading Title details…")
-                                .font(VesperFont.callout)
-                                .foregroundStyle(VesperTheme.textSecondary)
-                        }
-                    }
-
-                    if let cast = details?.cast, !cast.isEmpty {
-                        castSection(cast)
-                    }
-
-                    if currentTitle.kind == .series || !(details?.seasons.isEmpty ?? true) {
-                        seasonsSection
-                    }
-
-                    TitleDetailMoreLikeThisSection(title: currentTitle)
                 }
-                .padding(.horizontal, 28)
-                .padding(.top, 18)
-                .padding(.bottom, 48)
+                .scrollIndicators(.hidden)
+                .background(VesperTheme.canvas)
+
+                VesperRoundIconButton(
+                    systemImage: "chevron.left",
+                    accessibilityLabel: "Back",
+                    size: VesperLayout.backButtonSize,
+                    fill: .glass,
+                    iconSize: 19,
+                    iconWeight: .semibold,
+                    action: { router.goBack() }
+                )
+                .padding(.top, 26)
+                .padding(.leading, 32)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .overlay {
+                if let context = pickerContext, let loader = pickerLoader {
+                    StreamPickerOverlay(
+                        context: context,
+                        loader: loader,
+                        onClose: { closePicker(cancelOwned: true) },
+                        onPlay: { stream, available in
+                            startFromPicker(
+                                context: context,
+                                loader: loader,
+                                stream: stream,
+                                available: available
+                            )
+                        },
+                        onOpenSources: {
+                            closePicker(cancelOwned: true)
+                            router.open(.sources)
+                        },
+                        onOpenTitle: { target in
+                            closePicker(cancelOwned: true)
+                            router.push(target)
+                        },
+                        onOpenSettings: {
+                            closePicker(cancelOwned: true)
+                            router.open(.settings)
+                        }
+                    )
+                    .transition(.opacity)
+                    .zIndex(20)
+                }
             }
         }
-        .scrollIndicators(.hidden)
         .background(VesperTheme.canvas.ignoresSafeArea())
-        .navigationTitle(currentTitle.name)
-        .navigationBarTitleDisplayMode(.inline)
+        .fullScreenCover(item: $trailerItem) { item in
+            YouTubeTrailerSheet(videoKey: item.key, title: item.title)
+        }
         .task(id: title.id) {
-            // Returning from the player or a pushed Title re-runs this task;
-            // keep the loaded details instead of starting over.
-            if let loader, loader.title.id == title.id, loader.title.kind == title.kind {
-                await loader.loadIfNeeded()
-                return
-            }
-            loader?.cancel()
-            appliedDetailsVersion = 0
-            let newLoader = container.makeTitleDetailLoader(for: title)
-            loader = newLoader
-            await newLoader.loadIfNeeded()
+            await loadInitialDetails()
         }
         .task(id: loader?.detailsVersion) {
-            guard let version = loader?.detailsVersion, version > 0,
-                  version != appliedDetailsVersion,
-                  let loaded = loader?.details else { return }
-            await applyLoadedDetails(loaded)
-            if !Task.isCancelled {
-                appliedDetailsVersion = version
-            }
+            await applyVersionIfNeeded()
         }
-        .onDisappear(perform: cancelStreamStart)
-        .sheet(item: $pickerContext, onDismiss: launchPendingPickerPlayback) { context in
-            StreamPickerSheet(context: context) { stream, available in
-                pendingPickerPlayback = PendingPlayback(
-                    title: context.title,
-                    episode: context.episode,
-                    nextEpisode: context.nextEpisode,
-                    stream: stream,
-                    availableStreams: available
-                )
-                pickerContext = nil
-            }
+        .task(id: streamsTaskKey) {
+            syncStreamsLoader()
+        }
+        .task(id: moreLikeTaskKey) {
+            await loadMoreLike()
+        }
+        .task(id: moreFromTarget) {
+            await loadMoreFrom(moreFromTarget)
+        }
+        .onDisappear {
+            cancelPlayTask()
         }
     }
 
-    // MARK: - Header
+    private func backdropHeight(layout: VesperLayoutClass) -> CGFloat {
+        switch (layout, currentTitle.kind) {
+        case (.landscape, .movie): return 760
+        case (.landscape, .series): return 672
+        case (.portrait, _): return 800
+        case (.compact, _): return 540
+        }
+    }
 
-    private var header: some View {
-        ZStack(alignment: .bottomLeading) {
-            GeometryReader { proxy in
-                Group {
-                    if let url = TMDBImageURL.backdrop(currentTitle.backdropPath, size: "w1280")
-                        ?? TMDBImageURL.poster(currentTitle.posterPath, size: "w780") {
-                        AsyncImage(
-                            url: url,
-                            transaction: Transaction(animation: .easeInOut(duration: 0.25))
-                        ) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image.resizable().scaledToFill()
-                            default:
-                                fallbackBackdrop
-                            }
+    // MARK: - Messages
+
+    @ViewBuilder
+    private func statusMessages(layout: VesperLayoutClass, margin: CGFloat) -> some View {
+        let showsFallback = usingCinemetaFallback && !tmdbKeyEmpty
+        let showsLoading = isLoadingDetails && details == nil
+        if noticeMessage != nil || showsFallback || detailsError != nil || showsLoading {
+            VStack(alignment: .leading, spacing: 10) {
+                if let noticeMessage {
+                    VesperMessageBanner(
+                        tone: .warning,
+                        message: noticeMessage,
+                        actionTitle: "Dismiss",
+                        action: { self.noticeMessage = nil }
+                    )
+                }
+                if showsFallback {
+                    VesperMessageBanner(
+                        tone: .warning,
+                        message: "TMDB unreachable — showing Cinemeta catalog",
+                        actionTitle: "Retry",
+                        action: { Task { await loader?.reload() } }
+                    )
+                }
+                if let detailsError {
+                    VesperMessageBanner(
+                        tone: .error,
+                        message: detailsError,
+                        actionTitle: "Retry",
+                        action: { Task { await loader?.reload() } }
+                    )
+                    if tmdbKeyEmpty && !usingCinemetaFallback {
+                        Button {
+                            router.open(.settings)
+                        } label: {
+                            Label("Add TMDB API Key in Settings", systemImage: "key.horizontal")
                         }
-                    } else {
-                        fallbackBackdrop
+                        .buttonStyle(VesperGlassPillButtonStyle())
                     }
                 }
-                .frame(width: proxy.size.width, height: proxy.size.height)
-                .clipped()
-            }
-
-            LinearGradient(
-                stops: [
-                    .init(color: .black.opacity(0.5), location: 0.0),
-                    .init(color: .clear, location: 0.3),
-                    .init(color: .black.opacity(0.4), location: 0.6),
-                    .init(color: .black.opacity(0.92), location: 0.88),
-                    .init(color: .black, location: 1.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .allowsHitTesting(false)
-
-            LinearGradient(
-                colors: [.black.opacity(0.75), .clear],
-                startPoint: .leading,
-                endPoint: .center
-            )
-            .allowsHitTesting(false)
-
-            VStack(alignment: .leading, spacing: 12) {
-                logoOrHeadline
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 7) {
-                        VesperBadge(
-                            text: currentTitle.kind == .movie ? "Movie" : "Series",
-                            tint: VesperTheme.accent
-                        )
-                        if let year = VesperFormat.year(from: currentTitle.releaseDate) {
-                            VesperBadge(text: year)
-                        }
-                        if let rating = currentTitle.rating, rating > 0 {
-                            VesperBadge(
-                                text: String(format: "%.1f", rating),
-                                systemImage: "star.fill",
-                                tint: VesperTheme.warning
-                            )
-                        }
-                        if currentTitle.kind == .movie,
-                           let runtime = VesperFormat.runtime(minutes: currentTitle.runtimeMinutes) {
-                            VesperBadge(text: runtime)
-                        }
-                        if currentTitle.kind == .series,
-                           let seasons = currentTitle.numberOfSeasons,
-                           seasons > 0 {
-                            VesperBadge(text: seasons == 1 ? "1 Season" : "\(seasons) Seasons")
-                        }
-                        ForEach(currentTitle.genres.prefix(3), id: \.self) { genre in
-                            VesperBadge(text: genre)
-                        }
-                    }
-                }
-
-                if !currentTitle.overview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(currentTitle.overview)
-                        .font(VesperFont.body)
-                        .foregroundStyle(Color.white.opacity(0.78))
-                        .lineLimit(3)
-                        .frame(maxWidth: 680, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                ScrollView(.horizontal, showsIndicators: false) {
+                if showsLoading {
                     HStack(spacing: 10) {
-                        Button {
-                            playPrimary()
-                        } label: {
-                            HStack(spacing: 7) {
-                                if isAggregating {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .tint(VesperTheme.accentForeground)
-                                } else {
-                                    Image(systemName: "play.fill")
-                                }
-                                Text(isAggregating ? "Finding Stream…" : primaryButtonTitle)
-                            }
-                        }
-                        .buttonStyle(VesperPrimaryButtonStyle())
-                        .disabled(isAggregating)
-
-                        if offersOtherStreams(episode: mainEpisode) {
-                            Button {
-                                chooseStream(episode: mainEpisode)
-                            } label: {
-                                Label("Change Stream", systemImage: "list.bullet")
-                            }
-                            .buttonStyle(VesperSecondaryButtonStyle())
-                        }
-
-                        Button {
-                            toggleLibrary()
-                        } label: {
-                            HStack(spacing: 6) {
-                                if libraryBusy {
-                                    ProgressView().controlSize(.small).tint(VesperTheme.accent)
-                                } else {
-                                    Image(systemName: isInLibrary ? "checkmark" : "plus")
-                                }
-                                Text(isInLibrary ? "In Library" : "Add to Library")
-                            }
-                        }
-                        .buttonStyle(
-                            VesperSecondaryButtonStyle(
-                                tint: isInLibrary ? VesperTheme.accent : VesperTheme.textPrimary
-                            )
-                        )
-                        .disabled(libraryBusy)
-
-                        TitleDetailFeedbackButtons(title: currentTitle)
-
-                        Button {
-                            openDownloadPicker()
-                        } label: {
-                            Label("Download", systemImage: "arrow.down.circle")
-                        }
-                        .buttonStyle(VesperSecondaryButtonStyle())
-
-                        if trailerKey != nil {
-                            Button {
-                                openTrailer()
-                            } label: {
-                                Label("Trailer", systemImage: "play.rectangle")
-                            }
-                            .buttonStyle(VesperSecondaryButtonStyle())
-                        }
+                        ProgressView().controlSize(.small).tint(.white)
+                        Text("Loading Title details…")
+                            .font(.system(size: 15))
+                            .foregroundStyle(.white.opacity(0.72))
                     }
                 }
             }
-            .padding(.horizontal, 28)
-            .padding(.bottom, 24)
-            .frame(maxWidth: 860, alignment: .leading)
+            .padding(.horizontal, margin)
+            .padding(.bottom, 20)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var fallbackBackdrop: some View {
-        ZStack {
-            LinearGradient(
-                colors: [VesperTheme.surfaceElevated, VesperTheme.surface, .black],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            Image(systemName: currentTitle.kind == .movie ? "film" : "tv")
-                .font(.system(size: 56, weight: .thin))
-                .foregroundStyle(VesperTheme.textTertiary.opacity(0.55))
-        }
-    }
+    // MARK: - Sections
 
     @ViewBuilder
-    private var logoOrHeadline: some View {
-        if let logoPath = details?.logoPath ?? currentTitle.logoPath,
-           let logoURL = TMDBImageURL.logo(logoPath, size: "w500") {
-            AsyncImage(url: logoURL) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().scaledToFit()
-                default:
-                    headline
-                }
-            }
-            .frame(maxWidth: 300, maxHeight: 84, alignment: .leading)
-        } else {
-            headline
-        }
-    }
-
-    private var headline: some View {
-        Text(currentTitle.name)
-            .font(VesperFont.hero(46))
-            .foregroundStyle(.white)
-            .lineLimit(2)
-            .minimumScaleFactor(0.55)
-            .shadow(color: .black.opacity(0.5), radius: 12, x: 0, y: 4)
-    }
-
-    // MARK: - Cast
-
-    private func castSection(_ cast: [CastMember]) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Cast")
-                .font(VesperFont.section)
-                .foregroundStyle(VesperTheme.textPrimary)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(cast.prefix(16)) { member in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Color.clear
-                                .frame(width: 92, height: 112)
-                                .overlay {
-                                    ZStack {
-                                        VesperTheme.surfaceElevated
-                                        if let url = TMDBImageURL.profile(member.profilePath, size: "w185") {
-                                            AsyncImage(url: url) { phase in
-                                                switch phase {
-                                                case .success(let image):
-                                                    image.resizable().scaledToFill()
-                                                default:
-                                                    Image(systemName: "person.fill")
-                                                        .font(.system(size: 24, weight: .medium))
-                                                        .foregroundStyle(VesperTheme.textTertiary)
-                                                }
-                                            }
-                                        } else {
-                                            Image(systemName: "person.fill")
-                                                .font(.system(size: 24, weight: .medium))
-                                                .foregroundStyle(VesperTheme.textTertiary)
-                                        }
-                                    }
-                                }
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(VesperTheme.border, lineWidth: 1)
-                                )
-
-                            Text(member.name)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(VesperTheme.textPrimary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                            if let character = member.character, !character.isEmpty {
-                                Text(character)
-                                    .font(.system(size: 11, weight: .regular))
-                                    .foregroundStyle(VesperTheme.textTertiary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .frame(width: 96, alignment: .leading)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-        }
-    }
-
-    // MARK: - Seasons & Episodes
-
-    private var seasonsSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Seasons & Episodes")
-                .font(VesperFont.section)
-                .foregroundStyle(VesperTheme.textPrimary)
-
-            if currentTitle.kind == .series, isLoadingDetails, details == nil {
-                HStack(spacing: 10) {
-                    ProgressView().tint(VesperTheme.accent)
-                    Text("Loading Seasons…")
-                        .font(VesperFont.callout)
-                        .foregroundStyle(VesperTheme.textSecondary)
-                }
-            } else if let seasons = details?.seasons, !seasons.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(seasons) { season in
-                            VesperFilterChip(
-                                title: season.name,
-                                count: season.episodeCount,
-                                isSelected: selectedSeason == season.seasonNumber
-                            ) {
-                                selectSeason(season.seasonNumber)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-
+    private func sections(layout: VesperLayoutClass) -> some View {
+        VStack(alignment: .leading, spacing: layout == .landscape ? 40 : (layout == .portrait ? 36 : 32)) {
             if currentTitle.kind == .series {
-                episodeContent
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var episodeContent: some View {
-        if isLoadingEpisodes {
-            HStack(spacing: 10) {
-                ProgressView().tint(VesperTheme.accent)
-                Text("Loading Episodes…")
-                    .font(VesperFont.callout)
-                    .foregroundStyle(VesperTheme.textSecondary)
-            }
-            .padding(.vertical, 12)
-        } else if let episodesError {
-            VesperMessageBanner(
-                tone: .error,
-                message: episodesError,
-                actionTitle: "Retry",
-                action: {
-                    if let season = selectedSeason {
-                        Task { await loadEpisodes(season: season, tmdbID: currentTitle.tmdbID) }
-                    }
-                }
-            )
-        } else if episodes.isEmpty {
-            if usingCinemetaFallback && details != nil {
-                Text("No Episodes are available for this season.")
-                    .font(VesperFont.callout)
-                    .foregroundStyle(VesperTheme.textSecondary)
-                    .padding(.vertical, 8)
-            } else if detailsError == nil && !tmdbKeyEmpty && details != nil {
-                Text("No Episodes are available for this season.")
-                    .font(VesperFont.callout)
-                    .foregroundStyle(VesperTheme.textSecondary)
-                    .padding(.vertical, 8)
-            } else if detailsError != nil || tmdbKeyEmpty {
-                Button {
-                    router.open(.settings)
-                } label: {
-                    Label("Add TMDB API Key in Settings to load Episodes", systemImage: "key.horizontal")
-                }
-                .buttonStyle(VesperSecondaryButtonStyle(tint: VesperTheme.accent))
-            }
-        } else {
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 310), spacing: 20, alignment: .top)],
-                alignment: .leading,
-                spacing: 20
-            ) {
-                ForEach(episodes) { episode in
-                    episodeCard(episode)
-                }
-            }
-        }
-    }
-
-    private func episodeCard(_ episode: Episode) -> some View {
-        let progress = episodeProgress(for: episode)
-        return VStack(alignment: .leading, spacing: 10) {
-            Button {
-                beginPlay(episode: episode)
-            } label: {
-                episodeStill(episode)
-                    .overlay {
-                        ZStack {
-                            Circle()
-                                .fill(Color.black.opacity(0.55))
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white)
-                                .offset(x: 1)
+                SeriesEpisodesSection(
+                    title: currentTitle,
+                    details: details,
+                    episodes: episodes,
+                    selectedSeason: selectedSeason,
+                    isLoadingEpisodes: isLoadingEpisodes,
+                    episodesError: episodesError,
+                    emptyMessage: seriesEmptyMessage,
+                    showsSettingsButton: seriesShowsSettingsButton,
+                    watchProgress: container.profileManager.watchProgress,
+                    layout: layout,
+                    onSelectSeason: selectSeason,
+                    onPlayEpisode: { beginPlay(episode: $0) },
+                    onDownloadEpisode: { openDownloadPicker(episode: $0) },
+                    onChooseStream: { openStreamPage(episode: $0, purpose: .play) },
+                    onMarkWatched: { markEpisodeWatched($0) },
+                    onMarkUnwatched: { markEpisodeUnwatched($0) },
+                    onRetry: {
+                        if let season = selectedSeason {
+                            Task { await loadEpisodes(season: season, tmdbID: currentTitle.tmdbID) }
                         }
-                        .frame(width: 44, height: 44)
-                    }
-                    .overlay(alignment: .bottomLeading) {
-                        if let progress, !progress.isCompleted, progress.positionSeconds > 0 {
-                            Text("Resume \(VesperFormat.timecode(progress.positionSeconds))")
-                                .font(VesperFont.micro.monospacedDigit())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
-                                .background(Color.black.opacity(0.72), in: Capsule())
-                                .padding(8)
-                        }
-                    }
-            }
-            .buttonStyle(.plain)
-
-            if let progress, progress.progressFraction > 0 {
-                VesperProgressBar(
-                    value: progress.progressFraction,
-                    tint: progress.isCompleted ? VesperTheme.success : VesperTheme.accent,
-                    height: 3
+                    },
+                    onOpenSettings: { router.open(.settings) }
                 )
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("S\(episode.seasonNumber) · E\(episode.episodeNumber)")
-                    .font(VesperFont.micro)
-                    .foregroundStyle(VesperTheme.accent)
-                if let runtime = VesperFormat.runtime(minutes: episode.runtimeMinutes) {
-                    Text(runtime)
-                        .font(VesperFont.caption)
-                        .foregroundStyle(VesperTheme.textTertiary)
-                }
-                if let rating = episode.rating, rating > 0 {
-                    HStack(spacing: 3) {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 8, weight: .bold))
-                        Text(String(format: "%.1f", rating))
-                            .font(VesperFont.caption.monospacedDigit())
-                    }
-                    .foregroundStyle(VesperTheme.warning)
-                }
-                Spacer(minLength: 4)
-                if let progress, progress.isCompleted {
-                    Label("Watched", systemImage: "checkmark.circle.fill")
-                        .font(VesperFont.micro)
-                        .foregroundStyle(VesperTheme.success)
-                }
-            }
-
-            Text(episode.name)
-                .font(VesperFont.headline)
-                .foregroundStyle(VesperTheme.textPrimary)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-
-            if !episode.overview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(episode.overview)
-                    .font(VesperFont.caption)
-                    .foregroundStyle(VesperTheme.textSecondary)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    beginPlay(episode: episode)
-                } label: {
-                    Label("Play", systemImage: "play.fill")
-                }
-                .buttonStyle(VesperSecondaryButtonStyle(tint: VesperTheme.accent))
-                .disabled(isAggregating)
-
-                if offersOtherStreams(episode: episode) {
-                    Button {
-                        chooseStream(episode: episode)
-                    } label: {
-                        Image(systemName: "list.bullet")
-                    }
-                    .buttonStyle(VesperSecondaryButtonStyle())
-                    .accessibilityLabel("Change Stream")
-                }
-
-                Button {
-                    openDownloadPicker(episode: episode)
-                } label: {
-                    Label("Download", systemImage: "arrow.down.circle")
-                }
-                .buttonStyle(VesperSecondaryButtonStyle())
-
-                Spacer(minLength: 0)
-            }
-            .padding(.top, 2)
-        }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                .fill(VesperTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                .strokeBorder(VesperTheme.border, lineWidth: 1)
-        )
-    }
-
-    private func episodeStill(_ episode: Episode) -> some View {
-        Color.clear
-            .aspectRatio(VesperTheme.backdropAspectRatio, contentMode: .fit)
-            .overlay {
-                ZStack {
-                    VesperTheme.surfaceElevated
-                    if let url = TMDBImageURL.still(episode.stillPath, size: "w780") {
-                        AsyncImage(
-                            url: url,
-                            transaction: Transaction(animation: .easeInOut(duration: 0.2))
-                        ) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image.resizable().scaledToFill()
-                            default:
-                                Image(systemName: "photo")
-                                    .font(.system(size: 22, weight: .medium))
-                                    .foregroundStyle(VesperTheme.textTertiary)
-                            }
-                        }
-                    } else {
-                        Image(systemName: "photo")
-                            .font(.system(size: 22, weight: .medium))
-                            .foregroundStyle(VesperTheme.textTertiary)
-                    }
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(VesperTheme.border, lineWidth: 1)
+            TitleMoreLikeShelfView(
+                items: moreLikeResults,
+                isLoading: isLoadingMoreLike,
+                layout: layout,
+                onOpenTitle: { router.push($0) },
+                onOpenAll: { router.openMore(.moreLike(currentTitle)) }
             )
+
+            if let target = moreFromTarget {
+                TitleMoreFromShelfView(
+                    name: target.name,
+                    items: moreFromItems,
+                    layout: layout,
+                    onOpenTitle: { router.push($0) },
+                    onOpenAll: { router.openMore(target.source) }
+                )
+            }
+
+            if currentTitle.kind == .movie {
+                let who = TitleDetailCopy.whoMadeItRows(details: details)
+                let good = TitleDetailCopy.goodToKnowRows(
+                    title: currentTitle,
+                    details: details,
+                    ranked: streamsLoader?.ranked ?? []
+                )
+                if !who.isEmpty || !good.isEmpty {
+                    TitleFactsColumnsView(
+                        whoRows: who,
+                        goodRows: good,
+                        layout: layout
+                    )
+                }
+            }
+        }
     }
 
-    // MARK: - Loading
+    private var seriesEmptyMessage: String? {
+        if usingCinemetaFallback && details != nil {
+            return "No Episodes are available for this season."
+        }
+        if detailsError == nil && !tmdbKeyEmpty && details != nil {
+            return "No Episodes are available for this season."
+        }
+        return nil
+    }
+
+    private var seriesShowsSettingsButton: Bool {
+        detailsError != nil || tmdbKeyEmpty
+    }
+
+    // MARK: - Details loading
+
+    private func loadInitialDetails() async {
+        if let loader, loader.title.id == title.id, loader.title.kind == title.kind {
+            await loader.loadIfNeeded()
+            return
+        }
+        loader?.cancel()
+        if let existing = streamsLoader, existing.title.id != title.id {
+            existing.cancel()
+            streamsLoader = nil
+        }
+        appliedDetailsVersion = 0
+        selectedSeason = nil
+        episodes = []
+        episodesError = nil
+        moreLikeResults = []
+        isLoadingMoreLike = true
+        moreFromItems = []
+        let newLoader = container.makeTitleDetailLoader(for: title)
+        loader = newLoader
+        await newLoader.loadIfNeeded()
+    }
+
+    private func applyVersionIfNeeded() async {
+        guard let version = loader?.detailsVersion, version > 0,
+              version != appliedDetailsVersion,
+              let loaded = loader?.details else { return }
+        await applyLoadedDetails(loaded)
+        if !Task.isCancelled {
+            appliedDetailsVersion = version
+        }
+    }
 
     private func applyLoadedDetails(_ loaded: TitleDetails) async {
         guard loaded.title.kind == .series else { return }
@@ -858,6 +579,29 @@ struct TitleDetailView: View {
         }
     }
 
+    private func lastCompletedEpisode(titleID: String) -> (season: Int, episode: Int)? {
+        container.profileManager.watchProgress
+            .compactMap { item -> (season: Int, episode: Int)? in
+                guard item.target.titleID == titleID, item.isCompleted,
+                      case .episode(_, let season, let episode) = item.target,
+                      season > 0 else { return nil }
+                return (season, episode)
+            }
+            .max { $0 < $1 }
+    }
+
+    private func nextUpSeason(titleID: String, seasons: [SeasonSummary]) -> Int? {
+        guard let last = lastCompletedEpisode(titleID: titleID) else { return nil }
+        let isSeasonFinished = seasons
+            .first { $0.seasonNumber == last.season }?
+            .episodeCount
+            .map { $0 > 0 && last.episode >= $0 } ?? false
+        if isSeasonFinished, seasons.contains(where: { $0.seasonNumber == last.season + 1 }) {
+            return last.season + 1
+        }
+        return last.season
+    }
+
     private func episodeProgress(for episode: Episode) -> WatchProgress? {
         let target = WatchTarget.episode(
             titleID: currentTitle.id,
@@ -874,6 +618,61 @@ struct TitleDetailView: View {
             return nil
         }
         return episodes[index + 1]
+    }
+
+    // MARK: - Stream loader
+
+    private func syncStreamsLoader() {
+        let current = currentTitle
+        let episode: Episode? = current.kind == .series ? mainEpisode : nil
+        if current.kind == .series && episode == nil { return }
+        if let existing = streamsLoader,
+           existing.title.id == current.id,
+           existing.title.externalIDs.imdbID == current.externalIDs.imdbID,
+           existing.episode?.id == episode?.id {
+            existing.startIfNeeded()
+            return
+        }
+        streamsLoader?.cancel()
+        let created = TitleStreamsLoader(container: container, title: current, episode: episode)
+        streamsLoader = created
+        created.startIfNeeded()
+    }
+
+    private func loaderForPicker(title: Title, episode: Episode?) -> TitleStreamsLoader {
+        if let existing = streamsLoader,
+           existing.title.id == title.id,
+           existing.title.externalIDs.imdbID == title.externalIDs.imdbID,
+           existing.episode?.id == episode?.id {
+            existing.startIfNeeded()
+            return existing
+        }
+        let created = TitleStreamsLoader(container: container, title: title, episode: episode)
+        created.startIfNeeded()
+        return created
+    }
+
+    private func streamsLoaderForPlay(title: Title, episode: Episode?) -> TitleStreamsLoader {
+        let isPageEpisode = title.kind == .movie
+            ? episode == nil
+            : episode?.id == mainEpisode?.id
+        if isPageEpisode {
+            if let existing = streamsLoader,
+               existing.title.id == title.id,
+               existing.title.externalIDs.imdbID == title.externalIDs.imdbID,
+               existing.episode?.id == episode?.id {
+                existing.startIfNeeded()
+                return existing
+            }
+            streamsLoader?.cancel()
+            let created = TitleStreamsLoader(container: container, title: title, episode: episode)
+            streamsLoader = created
+            created.startIfNeeded()
+            return created
+        }
+        let created = TitleStreamsLoader(container: container, title: title, episode: episode)
+        created.startIfNeeded()
+        return created
     }
 
     // MARK: - Playback & actions
@@ -900,99 +699,209 @@ struct TitleDetailView: View {
         beginPlay(episode: mainEpisode)
     }
 
-    /// The Episode the main Play button starts; nil for movies.
-    private var mainEpisode: Episode? {
-        currentTitle.kind == .movie ? nil : primaryEpisode ?? episodes.first
+    private func beginPlay(episode: Episode?) {
+        noticeMessage = nil
+        cancelPlayTask()
+        let targetTitle = currentTitle
+        let targetEpisode = episode
+        let following = nextEpisode(after: episode)
+        let loader = streamsLoaderForPlay(title: targetTitle, episode: targetEpisode)
+        isAggregating = true
+
+        playTask = Task { @MainActor in
+            let remembered = container.profileManager.rememberedStream(
+                for: targetTitle,
+                episode: targetEpisode
+            )
+            // The Stream used last that is already known starts at once.
+            if let remembered, remembered.episodeID == targetEpisode?.id,
+               let torrent = remembered.torrent,
+               let saved = container.rankStreams([torrent]).first,
+               saved.isAllowed, !saved.opensWebPage {
+                isAggregating = false
+                let combined = Self.deduplicatedRanked(loader.ranked + [saved])
+                launchPlayback(
+                    title: targetTitle,
+                    episode: targetEpisode,
+                    nextEpisode: following,
+                    stream: saved,
+                    available: combined,
+                    lateLoader: loader
+                )
+                return
+            }
+
+            await loader.waitUntilPlayableOrFinished()
+            guard !Task.isCancelled else { return }
+            let summary = TitlePlaybackPlanner.summary(
+                ranked: loader.ranked,
+                remembered: remembered,
+                episodeID: targetEpisode?.id,
+                isFinished: loader.isFinished,
+                pendingSources: loader.pendingSourceCount
+            )
+            isAggregating = false
+            if summary.canPlay, let stream = summary.stream {
+                launchPlayback(
+                    title: targetTitle,
+                    episode: targetEpisode,
+                    nextEpisode: following,
+                    stream: stream,
+                    available: loader.ranked,
+                    lateLoader: loader
+                )
+            } else {
+                openStreamPage(
+                    episode: targetEpisode,
+                    purpose: .play,
+                    resumesOnVPN: TitlePlaybackPlanner.vpnRequired(loader.ranked),
+                    loaderOverride: loader
+                )
+            }
+        }
+    }
+
+    private func launchPlayback(
+        title: Title,
+        episode: Episode?,
+        nextEpisode: Episode?,
+        stream: RankedStream,
+        available: [RankedStream],
+        lateLoader: TitleStreamsLoader?
+    ) {
+        let loader = lateLoader
+        Task { @MainActor in
+            await container.startPlayback(
+                title: title,
+                episode: episode,
+                nextEpisode: nextEpisode,
+                initialStream: stream,
+                availableStreams: available
+            )
+            if let loader, !loader.isFinished, let controller = container.activePlayerController {
+                offerLateStreams(from: loader, to: controller)
+            }
+        }
+    }
+
+    /// Late sources still arriving are offered to the player's Stream list.
+    private func offerLateStreams(from loader: TitleStreamsLoader, to controller: PlayerController) {
+        Task { @MainActor in
+            var lastSignature = ""
+            while !Task.isCancelled, !controller.isClosed, !loader.isFinished {
+                let signature = loader.ranked.map(\.stream.id).joined(separator: ",")
+                if !loader.ranked.isEmpty, signature != lastSignature {
+                    lastSignature = signature
+                    controller.offerStreams(loader.ranked)
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            if !controller.isClosed, !loader.ranked.isEmpty {
+                controller.offerStreams(loader.ranked)
+            }
+        }
+    }
+
+    private func cancelPlayTask() {
+        playTask?.cancel()
+        playTask = nil
+        isAggregating = false
+    }
+
+    private func openChangeStream() {
+        if currentTitle.kind == .series, mainEpisode == nil {
+            playPrimary()
+            return
+        }
+        openStreamPage(episode: mainEpisode, purpose: .play)
     }
 
     private func openDownloadPicker() {
         if currentTitle.kind == .series {
-            guard !episodes.isEmpty else {
+            guard let episode = mainEpisode else {
                 playPrimary()
                 return
             }
-            openDownloadPicker(episode: primaryEpisode ?? episodes.first)
+            openStreamPage(episode: episode, purpose: .download)
         } else {
-            openDownloadPicker(episode: nil)
+            openStreamPage(episode: nil, purpose: .download)
         }
     }
 
-    private func openDownloadPicker(episode: Episode?) {
-        pickerContext = StreamPickerContext(
-            title: currentTitle,
+    private func openDownloadPicker(episode: Episode) {
+        openStreamPage(episode: episode, purpose: .download)
+    }
+
+    private func openStreamPage(
+        episode: Episode?,
+        purpose: StreamPickerPurpose,
+        resumesOnVPN: Bool = false,
+        loaderOverride: TitleStreamsLoader? = nil
+    ) {
+        cancelPlayTask()
+        let targetTitle = currentTitle
+        let targetLoader = loaderOverride ?? loaderForPicker(title: targetTitle, episode: episode)
+        let context = StreamPickerContext(
+            title: targetTitle,
             episode: episode,
             nextEpisode: nextEpisode(after: episode),
-            purpose: .download
+            purpose: purpose,
+            resumesPlaybackOnVPN: resumesOnVPN
         )
+        pickerOwnsLoader = !(targetLoader === streamsLoader)
+        pickerLoader = targetLoader
+        pickerContext = context
     }
 
-    private func beginPlay(episode: Episode?) {
-        noticeMessage = nil
-        guard container.startsWithoutPicker(title: currentTitle, episode: episode) else {
-            chooseStream(episode: episode)
-            return
+    private func closePicker(cancelOwned: Bool) {
+        if cancelOwned, pickerOwnsLoader {
+            pickerLoader?.cancel()
         }
-        guard !isAggregating else { return }
-        isAggregating = true
-        let targetTitle = currentTitle
-        let following = nextEpisode(after: episode)
-        streamStartTask = Task {
-            let start = await container.prepareStreamStart(title: targetTitle, episode: episode)
-            guard !Task.isCancelled else { return }
-            isAggregating = false
-            switch start.outcome {
-            case .autoPlay(let stream, let available):
-                // Its own task, so leaving this screen can't interrupt it.
-                Task {
-                    await container.startPlayback(
-                        title: targetTitle,
-                        episode: episode,
-                        nextEpisode: following,
-                        initialStream: stream,
-                        availableStreams: available,
-                        search: start.search
-                    )
-                }
-            case .openPicker(let message):
-                chooseStream(episode: episode, message: message)
+        pickerContext = nil
+        pickerLoader = nil
+        pickerOwnsLoader = false
+    }
+
+    private func startFromPicker(
+        context: StreamPickerContext,
+        loader: TitleStreamsLoader,
+        stream: RankedStream,
+        available: [RankedStream]
+    ) {
+        let lateLoader = loader.isFinished ? nil : loader
+        closePicker(cancelOwned: false)
+        Task { @MainActor in
+            await container.startPlayback(
+                title: context.title,
+                episode: context.episode,
+                nextEpisode: context.nextEpisode,
+                initialStream: stream,
+                availableStreams: available,
+                fromBeginning: context.fromBeginning
+            )
+            if let lateLoader, !lateLoader.isFinished,
+               let controller = container.activePlayerController {
+                offerLateStreams(from: lateLoader, to: controller)
             }
         }
     }
 
-    private func cancelStreamStart() {
-        streamStartTask?.cancel()
-        streamStartTask = nil
-        isAggregating = false
-    }
-
-    private func chooseStream(episode: Episode?, message: String? = nil) {
-        cancelStreamStart()
-        pickerContext = StreamPickerContext(
-            title: currentTitle,
-            episode: episode,
-            nextEpisode: nextEpisode(after: episode),
-            purpose: .play,
-            initialMessage: message
-        )
-    }
-
-    /// Play starts right away once a Stream is known, so choosing another one
-    /// needs its own button.
-    private func offersOtherStreams(episode: Episode?) -> Bool {
-        (currentTitle.kind == .movie || episode != nil)
-            && container.startsWithoutPicker(title: currentTitle, episode: episode)
+    private func openTrailer() {
+        guard let key = trailerKey else { return }
+        trailerItem = TrailerPresentation(key: key, title: currentTitle.name)
     }
 
     private func toggleLibrary() {
         guard !libraryBusy else { return }
         let currentlyInLibrary = isInLibrary
+        let targetTitle = currentTitle
         libraryBusy = true
         Task {
             do {
                 if currentlyInLibrary {
-                    try await container.profileManager.removeFromLibrary(titleID: currentTitle.id)
+                    try await container.profileManager.removeFromLibrary(titleID: targetTitle.id)
                 } else {
-                    try await container.profileManager.addToLibrary(currentTitle)
+                    _ = try await container.profileManager.addToLibrary(targetTitle)
                 }
             } catch {
                 noticeMessage = error.localizedDescription
@@ -1001,25 +910,79 @@ struct TitleDetailView: View {
         }
     }
 
-    private func openTrailer() {
-        guard let key = trailerKey,
-              let url = URL(string: "https://www.youtube.com/watch?v=\(key)") else {
-            return
+    private func toggleFeedback(_ kind: RecommendationFeedbackKind) {
+        guard !feedbackBusy else { return }
+        feedbackBusy = true
+        let targetTitle = currentTitle
+        let identity = TitleIdentity(title: targetTitle)
+        let currentlySelected = currentFeedback == kind
+        Task {
+            if currentlySelected {
+                try? await container.profileManager.clearRecommendationFeedback(for: identity)
+            } else {
+                _ = try? await container.profileManager.setRecommendationFeedback(kind, for: targetTitle)
+            }
+            feedbackBusy = false
         }
-        openURL(url)
     }
 
-    private func launchPendingPickerPlayback() {
-        guard let pending = pendingPickerPlayback else { return }
-        pendingPickerPlayback = nil
+    private func markEpisodeWatched(_ episode: Episode) {
+        let targetTitle = currentTitle
         Task {
-            await container.startPlayback(
-                title: pending.title,
-                episode: pending.episode,
-                nextEpisode: pending.nextEpisode,
-                initialStream: pending.stream,
-                availableStreams: pending.availableStreams
+            try? await EpisodeWatchActions.markWatched(
+                episode: episode,
+                title: targetTitle,
+                in: container.profileManager
             )
+        }
+    }
+
+    private func markEpisodeUnwatched(_ episode: Episode) {
+        let targetTitle = currentTitle
+        Task {
+            try? await EpisodeWatchActions.markUnwatched(
+                episode: episode,
+                title: targetTitle,
+                in: container.profileManager
+            )
+        }
+    }
+
+    // MARK: - More lists
+
+    private func loadMoreLike() async {
+        guard let profileID = container.profileManager.activeProfileID else {
+            moreLikeResults = []
+            isLoadingMoreLike = false
+            return
+        }
+        let seed = currentTitle
+        let state = container.profileManager.activeProfileState
+        isLoadingMoreLike = true
+        let ranked = await container.recommendationService.moreLikeThis(
+            for: seed,
+            profileID: profileID,
+            profileState: state,
+            now: Date()
+        )
+        guard !Task.isCancelled else { return }
+        moreLikeResults = ranked.map(\.title)
+        isLoadingMoreLike = false
+    }
+
+    private func loadMoreFrom(_ target: MoreFromTarget?) async {
+        moreFromItems = []
+        guard let target else { return }
+        let listLoader = container.makeMoreListLoader(for: target.source)
+        await listLoader.loadFirstIfNeeded()
+        guard !Task.isCancelled else { return }
+        moreFromItems = listLoader.items.filter { $0.id != currentTitle.id }
+    }
+
+    private static func deduplicatedRanked(_ ranked: [RankedStream]) -> [RankedStream] {
+        var seen = Set<String>()
+        return ranked.filter {
+            seen.insert(StreamRanker.deduplicationKey(for: $0.stream)).inserted
         }
     }
 }

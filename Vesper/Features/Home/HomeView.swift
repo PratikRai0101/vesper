@@ -21,7 +21,7 @@ struct HomeView: View {
     @State var startingID: String?
     @State var startTask: Task<Void, Never>?
     @State var pickerContext: StreamPickerContext?
-    @State var pendingPickerPlayback: PendingPlayback?
+    @State var pickerLoader: TitleStreamsLoader?
 
     @State var isConnected = true
     @State var homeFeedLoadedOnce = false
@@ -212,6 +212,35 @@ struct HomeView: View {
                     .transition(.opacity)
                     .zIndex(5)
                 }
+
+                if let context = pickerContext, let loader = pickerLoader {
+                    StreamPickerOverlay(
+                        context: context,
+                        loader: loader,
+                        onClose: { closePicker() },
+                        onPlay: { stream, available in
+                            startFromOverlay(
+                                context: context,
+                                stream: stream,
+                                available: available
+                            )
+                        },
+                        onOpenSources: {
+                            closePicker()
+                            router.open(.sources)
+                        },
+                        onOpenTitle: { title in
+                            closePicker()
+                            router.push(title)
+                        },
+                        onOpenSettings: {
+                            closePicker()
+                            router.open(.settings)
+                        }
+                    )
+                    .transition(.opacity)
+                    .zIndex(6)
+                }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: holdEntry?.id)
@@ -257,19 +286,6 @@ struct HomeView: View {
         .onDisappear {
             cancelStart()
             if holdEntry != nil { closeHoldMenu() }
-        }
-        .sheet(item: $pickerContext, onDismiss: launchPendingPickerPlayback) { context in
-            StreamPickerSheet(context: context) { stream, available in
-                pendingPickerPlayback = PendingPlayback(
-                    title: context.title,
-                    episode: context.episode,
-                    nextEpisode: context.nextEpisode,
-                    stream: stream,
-                    availableStreams: available,
-                    fromBeginning: context.fromBeginning
-                )
-                pickerContext = nil
-            }
         }
         .alert(
             "Stremio Catalog Title",

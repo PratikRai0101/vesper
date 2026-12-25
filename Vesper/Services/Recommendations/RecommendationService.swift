@@ -317,7 +317,7 @@ public struct RecommendationService: Sendable {
             excludeLibrary: false,
             daySeed: StableRandom.dailySeed(profileID: profileID, date: now),
             now: now,
-            limit: 12,
+            limit: 30,
             config: config
         )
         return ranked.map { candidate in
