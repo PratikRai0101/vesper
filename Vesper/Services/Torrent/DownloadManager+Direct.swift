@@ -290,6 +290,10 @@ extension DownloadManager {
     }
 
     func storeDirectSource(_ source: DirectDownloadSource, for itemID: String) {
+        if directSourcesUnreadable, case .loaded(let stored) = directStore.loadSources() {
+            // The file was locked earlier and can be read now: keep its entries.
+            directSources.merge(stored) { current, _ in current }
+        }
         directSources[itemID] = source
         directSourcesUnreadable = false
         directStore.saveSources(directSources)
