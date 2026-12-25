@@ -215,6 +215,7 @@ struct SourceWays: View {
                     button(way) { tall(way) }.frame(minWidth: 230, idealWidth: 230, maxWidth: .infinity)
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
             VStack(spacing: 14) {
                 ForEach(ways) { way in
                     button(way) { wide(way) }
@@ -229,12 +230,11 @@ struct SourceWays: View {
             label()
                 .background(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(Color.white.opacity(0.08)))
                 .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(way.id). \(way.text)")
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(way.id). \(way.text)")
         .accessibilityHint(way.action)
-        .accessibilityAddTraits(.isButton)
     }
 
     private func tall(_ way: Way) -> some View {
@@ -246,7 +246,7 @@ struct SourceWays: View {
             action(way)
         }
         .padding(26)
-        .frame(maxWidth: .infinity, minHeight: 290, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: 290, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private func wide(_ way: Way) -> some View {
@@ -403,16 +403,16 @@ struct PasteLinksCard: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
+                .accessibilityLabel("Links, one on each line")
                 .padding(20)
                 .frame(maxWidth: .infinity, minHeight: 128, alignment: .topLeading)
                 .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(VesperTheme.fieldFill))
                 .overlay(alignment: .bottomTrailing) {
                     if text.isEmpty {
-                        VesperRowButton(title: "Paste") { text = UIPasteboard.general.string ?? "" }
+                        VesperPasteButton { text = $0 }
                             .padding(12)
                     }
                 }
-                .accessibilityLabel("Links, one on each line")
 
                 VStack(spacing: 0) {
                     ForEach(Array(previews.enumerated()), id: \.element.id) { index, preview in

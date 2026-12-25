@@ -175,7 +175,7 @@ final class NavigationStateTests: XCTestCase {
         XCTAssertFalse(model.profiles[1].isActive)
         XCTAssertEqual(
             model.profiles[1].subtitle,
-            "Last here on \(AccountMenuModel.weekdayName(for: monday))"
+            "Last here \(AccountMenuModel.lastHere(monday, now: .now, calendar: .current))"
         )
         XCTAssertEqual(model.sourcesOnCount, 3)
         XCTAssertEqual(model.sourcesValue, "3 on")
@@ -194,7 +194,7 @@ final class NavigationStateTests: XCTestCase {
         )
         XCTAssertEqual(model.profiles.count, 1)
         XCTAssertFalse(model.profiles[0].isActive)
-        XCTAssertEqual(model.profiles[0].subtitle, "Last here on \(AccountMenuModel.weekdayName(for: Date(timeIntervalSince1970: 0)))")
+        XCTAssertEqual(model.profiles[0].subtitle, "Last here \(AccountMenuModel.lastHere(Date(timeIntervalSince1970: 0), now: .now, calendar: .current))")
         XCTAssertEqual(model.sourcesOnCount, 0)
         XCTAssertEqual(model.sourcesValue, "0 on")
         XCTAssertFalse(model.vpnIsOn)
@@ -203,11 +203,19 @@ final class NavigationStateTests: XCTestCase {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         let sunday = calendar.date(from: DateComponents(year: 2026, month: 1, day: 4, hour: 12))!
-        XCTAssertEqual(AccountMenuModel.weekdayName(for: sunday, calendar: calendar), "Sunday")
+        let day: TimeInterval = 86_400
+        func words(_ days: Double) -> String {
+            AccountMenuModel.lastHere(sunday, now: sunday.addingTimeInterval(days * day), calendar: calendar)
+        }
+        XCTAssertEqual(words(0), "today")
+        XCTAssertEqual(words(1), "yesterday")
+        XCTAssertEqual(words(3), "on Sunday")
+        XCTAssertFalse(words(8).contains("Sunday"))
+        XCTAssertTrue(words(8).hasPrefix("on "))
         XCTAssertEqual(AccountMenuModel.profileSubtitle(for: profile, isActive: true), "Watching now")
         XCTAssertEqual(
-            AccountMenuModel.profileSubtitle(for: profile, isActive: false),
-            "Last here on \(AccountMenuModel.weekdayName(for: profile.updatedAt))"
+            AccountMenuModel.profileSubtitle(for: profile, isActive: false, now: profile.updatedAt),
+            "Last here today"
         )
     }
 }

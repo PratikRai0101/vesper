@@ -46,18 +46,38 @@ struct AccountMenuModel: Equatable {
         addons.filter(\.isEnabled).count + plugins.filter(\.isEnabled).count
     }
 
-    static func profileSubtitle(for profile: Profile, isActive: Bool) -> String {
+    static func profileSubtitle(
+        for profile: Profile,
+        isActive: Bool,
+        now: Date = .now,
+        calendar: Calendar = .current
+    ) -> String {
         if isActive { return "Watching now" }
-        return "Last here on \(weekdayName(for: profile.updatedAt))"
+        return "Last here \(lastHere(profile.updatedAt, now: now, calendar: calendar))"
     }
 
-    static func weekdayName(for date: Date, calendar: Calendar = .current) -> String {
-        let names = [
-            "Sunday", "Monday", "Tuesday", "Wednesday",
-            "Thursday", "Friday", "Saturday"
-        ]
-        let index = calendar.component(.weekday, from: date) - 1
-        return names.indices.contains(index) ? names[index] : "Sunday"
+    /// "today", "yesterday", "on Friday" within the past week, then "on 3 Dec".
+    static func lastHere(_ date: Date, now: Date, calendar: Calendar) -> String {
+        let days = calendar.dateComponents(
+            [.day],
+            from: calendar.startOfDay(for: date),
+            to: calendar.startOfDay(for: now)
+        ).day ?? 0
+        if days <= 0 { return "today" }
+        if days == 1 { return "yesterday" }
+        if days < 7 {
+            let index = calendar.component(.weekday, from: date) - 1
+            let names = [
+                "Sunday", "Monday", "Tuesday", "Wednesday",
+                "Thursday", "Friday", "Saturday"
+            ]
+            return "on \(names.indices.contains(index) ? names[index] : "Sunday")"
+        }
+        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        let parts = calendar.dateComponents([.day, .month, .year], from: date)
+        let month = months[min(max((parts.month ?? 1) - 1, 0), 11)]
+        let year = parts.year == calendar.component(.year, from: now) ? "" : " \(parts.year ?? 0)"
+        return "on \(parts.day ?? 1) \(month)\(year)"
     }
 }
 

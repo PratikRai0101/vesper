@@ -70,6 +70,26 @@ struct VesperRowButton: View {
     }
 }
 
+/// Apple's own Paste button in Vesper's colours: iPadOS doesn't ask for
+/// permission each time, because the tap itself is the permission.
+struct VesperPasteButton: View {
+    var shape: ButtonBorderShape = .capsule
+    let onPaste: (String) -> Void
+
+    var body: some View {
+        PasteButton(payloadType: String.self) { texts in
+            guard let text = texts.first else { return }
+            Task { @MainActor in onPaste(text) }
+        }
+        .labelStyle(.titleOnly)
+        .buttonBorderShape(shape)
+        .controlSize(.large)
+        .font(.system(size: 16, weight: .semibold))
+        .tint(Color(white: 0.30))
+        .fixedSize()
+    }
+}
+
 /// White button across the whole card, the one thing to do next.
 struct VesperWideButton: View {
     let title: String

@@ -322,7 +322,9 @@ struct TMDBKeyField: View {
                 state
                 if offersPaste {
                     if key.isEmpty {
-                        smallButton("Paste") { key = UIPasteboard.general.string ?? "" }
+                        VesperPasteButton(shape: .roundedRectangle(radius: 14)) {
+                            key = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
                             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(VesperTheme.secondaryFill))
                     }
                 } else if !key.isEmpty {
