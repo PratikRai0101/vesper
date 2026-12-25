@@ -312,6 +312,68 @@ final class TitleDetailRebuildTests: XCTestCase {
 
     // MARK: - Live Stream loader
 
+    func testTitleStreamsLoaderReportsSourcesStillAnswering() async throws {
+        let store = LocalStore(baseDirectory: try makeDirectory("live-streams-store"))
+        let fast = Addon(
+            id: "addon.fast",
+            name: "Fast Source",
+            manifestURL: URL(string: "https://fast.example.com/manifest.json")!,
+            resources: ["stream"],
+            types: ["movie"],
+            isEnabled: true
+        )
+        let slow = Addon(
+            id: "addon.slow",
+            name: "Slow Source",
+            manifestURL: URL(string: "https://slow.example.com/manifest.json")!,
+            resources: ["stream"],
+            types: ["movie"],
+            isEnabled: true
+        )
+        MockURLProtocol.setHandler { request in
+            let body = """
+            {"streams":[{"name":"Direct","title":"1080p","url":"https://cdn.example.com/\(request.url.host ?? "x").mp4"}]}
+            """
+            if (request.url.host ?? "").contains("slow") {
+                return MockURLProtocol.Stub.json(body, delay: 1.2)
+            }
+            return MockURLProtocol.Stub.json(body)
+        }
+        let container = AppContainer(
+            localStore: store,
+            torrentEngine: FakeTorrentEngine(),
+            backgroundKeepAlive: BackgroundDownloadKeepAlive(driver: SpySilentAudioDriver(), isEnabled: false),
+            p2pGuard: P2PNetworkGuard(snapshotProvider: {
+                P2PNetworkSnapshot(isConnected: true, isWiFi: true, isVPNActive: true)
+            }),
+            stremioClient: StremioAddonClient(session: MockURLProtocol.makeSession(), perAddonTimeout: 3),
+            downloadsDirectory: try makeDirectory("live-streams-downloads"),
+            cacheDirectory: try makeDirectory("live-streams-cache")
+        )
+        await container.bootstrap()
+        try await container.profileManager.upsertAddon(fast)
+        try await container.profileManager.upsertAddon(slow)
+        let title = Title(tmdbID: 5, externalIDs: ExternalIDs(imdbID: "tt0000005"), name: "Live")
+        let loader = TitleStreamsLoader(container: container, title: title, episode: nil)
+        loader.startIfNeeded()
+        let deadline = Date().addingTimeInterval(3)
+        while loader.ranked.isEmpty && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(loader.ranked.count, 1)
+        XCTAssertFalse(loader.isFinished)
+        XCTAssertEqual(loader.pendingSourceCount, 1)
+        XCTAssertEqual(StreamEmptyCopy.pendingLabel(loader.pendingSourceCount), "Still checking 1 source")
+
+        while !loader.isFinished && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(loader.isFinished)
+        XCTAssertEqual(loader.pendingSourceCount, 0)
+        XCTAssertEqual(loader.ranked.count, 2)
+        XCTAssertEqual(Set(loader.statuses.map(\.name)), ["Fast Source", "Slow Source"])
+    }
+
     func testTitleStreamsLoaderShowsLiveSourcesThenFinishes() async throws {
         let directory = try makeDirectory("streams-loader")
         let addon = Addon(

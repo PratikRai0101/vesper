@@ -64,11 +64,10 @@ enum StreamRowText {
             return nil
         }
         let lowered = raw.lowercased()
-        if lowered == "hdr10" || lowered == "hdr" { return "HDR" }
         if lowered.contains("dolby") || lowered == "dv" || lowered.contains("vision") {
             return "Dolby Vision"
         }
-        return raw
+        return "HDR"
     }
 
     static func topQualityLabel(_ stream: Stream) -> String {
