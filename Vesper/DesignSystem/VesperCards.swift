@@ -80,8 +80,16 @@ struct VesperPosterCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ZStack(alignment: .bottom) {
-                VesperArtworkView(url: imageURL, cornerRadius: VesperRadius.poster)
-                    .aspectRatio(VesperTheme.posterAspectRatio, contentMode: .fit)
+                if let width {
+                    VesperArtworkView(url: imageURL, cornerRadius: VesperRadius.poster)
+                        .frame(
+                            width: width,
+                            height: width / VesperTheme.posterAspectRatio
+                        )
+                } else {
+                    VesperArtworkView(url: imageURL, cornerRadius: VesperRadius.poster)
+                        .aspectRatio(VesperTheme.posterAspectRatio, contentMode: .fit)
+                }
 
                 if let progress {
                     VesperProgressBar(value: progress, height: VesperLayout.progressHeight)
@@ -151,12 +159,13 @@ struct VesperLandscapeCard: View {
     var titleWeight: Font.Weight = .semibold
     var isSelected: Bool = false
     var cornerRadius: CGFloat = VesperRadius.card
+    var artworkAspectRatio: CGFloat = VesperTheme.backdropAspectRatio
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .bottom) {
                 VesperArtworkView(url: imageURL, cornerRadius: cornerRadius, placeholderIcon: "photo")
-                    .aspectRatio(VesperTheme.backdropAspectRatio, contentMode: .fit)
+                    .aspectRatio(artworkAspectRatio, contentMode: .fit)
                 if let progress {
                     VesperProgressBar(value: progress, height: VesperLayout.progressHeight)
                         .padding(.horizontal, 12)
@@ -303,7 +312,10 @@ struct VesperThreeRow: View {
                     width: nil,
                     titleSize: 17,
                     titleWeight: .bold,
-                    isSelected: item.isSelected
+                    isSelected: item.isSelected,
+                    artworkAspectRatio: layout == .landscape
+                        ? 352.0 / 152.0
+                        : VesperTheme.backdropAspectRatio
                 )
                 .overlay(alignment: .topLeading) {
                     if let label = item.accessibilityLabel {

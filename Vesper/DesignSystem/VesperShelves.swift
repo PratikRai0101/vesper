@@ -22,6 +22,7 @@ struct VesperShelf<Content: View>: View {
                 }
                 .padding(.vertical, 2)
             }
+            .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

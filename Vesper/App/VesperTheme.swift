@@ -258,12 +258,21 @@ enum VesperFormat {
 /// two-tier cache and fades in over 0.18s while the dark placeholder stays visible.
 struct VesperCachedImage<Placeholder: View>: View {
     let url: URL?
+    var contentMode: ContentMode = .fill
+    var alignment: Alignment = .center
     private let placeholder: Placeholder
     @State private var loadedImage: UIImage?
     @State private var loadedURL: URL?
 
-    init(url: URL?, @ViewBuilder placeholder: () -> Placeholder) {
+    init(
+        url: URL?,
+        contentMode: ContentMode = .fill,
+        alignment: Alignment = .center,
+        @ViewBuilder placeholder: () -> Placeholder
+    ) {
         self.url = url
+        self.contentMode = contentMode
+        self.alignment = alignment
         self.placeholder = placeholder()
         if let url, let cached = VesperImageCache.shared.cachedImage(for: url) {
             _loadedImage = State(initialValue: cached)
@@ -291,7 +300,8 @@ struct VesperCachedImage<Placeholder: View>: View {
                     if let image = currentImage {
                         Image(uiImage: image)
                             .resizable()
-                            .scaledToFill()
+                            .aspectRatio(contentMode: contentMode)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
                             .transition(.opacity)
                     } else {
                         placeholder
