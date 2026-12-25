@@ -7,7 +7,10 @@ enum AppRoute: Hashable {
     case title(Title)
     case more(MoreListSource)
     case sources
-    case settings
+    case settings(SettingsSection)
+    case profiles
+    /// `nil` starts a new Profile.
+    case editProfile(UUID?)
 }
 
 enum AppDestination: String, CaseIterable, Identifiable, Hashable {
@@ -88,13 +91,17 @@ final class AppRouter {
         case .sources:
             path.append(.sources)
         case .settings:
-            path.append(.settings)
+            path.append(.settings(.watching))
         case .picks:
             guard AppDestination.showsPicksInBar else { return }
             selectTab(.picks)
         default:
             selectTab(destination)
         }
+    }
+
+    func openSettings(_ section: SettingsSection) {
+        path.append(.settings(section))
     }
 
     func push(_ title: Title) {
@@ -136,7 +143,6 @@ final class AppRouter {
 struct RootNavigationView: View {
     @Environment(AppContainer.self) private var container
     @State private var router = AppRouter()
-    @State private var showProfileSwitcher = false
     @State private var showAccountMenu = false
     @State private var vpnSnapshot = P2PNetworkSnapshot()
 
@@ -165,10 +171,16 @@ struct RootNavigationView: View {
                                         .hidesNavigationBarKeepingSwipeBack()
                                 case .sources:
                                     SourcesView()
-                                        .toolbar(.visible, for: .navigationBar)
-                                case .settings:
-                                    SettingsView()
-                                        .toolbar(.visible, for: .navigationBar)
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .settings(let section):
+                                    SettingsView(section: section)
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .profiles:
+                                    ProfilesView()
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .editProfile(let id):
+                                    ProfileEditView(profileID: id)
+                                        .hidesNavigationBarKeepingSwipeBack()
                                 }
                             }
                     }
@@ -178,7 +190,8 @@ struct RootNavigationView: View {
                             RootHeaderView(
                                 layout: layout,
                                 isMenuOpen: showAccountMenu,
-                                activeProfile: container.profileManager.activeProfile,
+                                activeName: container.profileManager.activeProfile?.name ?? "",
+                                picture: container.profileManager.activeProfile.map(container.profileManager.picture(for:)),
                                 onProfile: {
                                     withAnimation(.easeOut(duration: 0.16)) {
                                         showAccountMenu.toggle()
@@ -214,9 +227,6 @@ struct RootNavigationView: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .presentsPlayer(router: router)
-        .sheet(isPresented: $showProfileSwitcher) {
-            ProfileSwitcherSheet()
-        }
         .onChange(of: showAccountMenu) { _, isOpen in
             if isOpen {
                 vpnSnapshot = container.p2pGuard.currentSnapshot()
@@ -270,7 +280,7 @@ struct RootNavigationView: View {
             onClose: { closeAccountMenu() },
             onShowProfiles: {
                 closeAccountMenu()
-                showProfileSwitcher = true
+                router.path.append(.profiles)
             },
             onOpenSources: {
                 closeAccountMenu()
@@ -279,6 +289,10 @@ struct RootNavigationView: View {
             onOpenSettings: {
                 closeAccountMenu()
                 router.open(.settings)
+            },
+            onOpenVPN: {
+                closeAccountMenu()
+                router.openSettings(.torrents)
             }
         )
     }
@@ -299,7 +313,7 @@ struct RootNavigationView: View {
         case .sources:
             SourcesView()
         case .settings:
-            SettingsView()
+            SettingsView(section: .watching)
         case .picks:
             // Picks is hidden behind AppDestination.showsPicksInBar until its
             // page lands in a later task.
@@ -349,7 +363,8 @@ struct RootNavigationView: View {
 private struct RootHeaderView: View {
     let layout: VesperLayoutClass
     let isMenuOpen: Bool
-    let activeProfile: Profile?
+    let activeName: String
+    let picture: ProfilePicture?
     let onProfile: () -> Void
 
     var body: some View {
@@ -358,7 +373,7 @@ private struct RootHeaderView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.top, VesperLayout.topBarTop)
             Button(action: onProfile) {
-                VesperProfileAvatar(profile: activeProfile, size: 44)
+                VesperProfileAvatar(picture: picture, size: 44)
                     .overlay(
                         Circle().strokeBorder(
                             Color.white.opacity(isMenuOpen ? 1 : 0.85),
@@ -371,7 +386,7 @@ private struct RootHeaderView: View {
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
             .accessibilityLabel("Profile, sources and settings")
-            .accessibilityValue(activeProfile?.name ?? "")
+            .accessibilityValue(activeName)
             .accessibilityIdentifier("AccountMenuButton")
             .padding(.top, 26)
             .padding(.trailing, layout == .compact ? 16 : 32)

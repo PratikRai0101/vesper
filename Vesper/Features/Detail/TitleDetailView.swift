@@ -266,7 +266,7 @@ struct TitleDetailView: View {
                         },
                         onOpenSettings: {
                             closePicker(cancelOwned: true)
-                            router.open(.settings)
+                            router.openSettings(.filmInformation)
                         }
                     )
                     .transition(.opacity)
@@ -340,7 +340,7 @@ struct TitleDetailView: View {
                     )
                     if tmdbKeyEmpty && !usingCinemetaFallback {
                         Button {
-                            router.open(.settings)
+                            router.openSettings(.filmInformation)
                         } label: {
                             Label("Add TMDB API Key in Settings", systemImage: "key.horizontal")
                         }
@@ -389,7 +389,7 @@ struct TitleDetailView: View {
                             Task { await loadEpisodes(season: season, tmdbID: currentTitle.tmdbID) }
                         }
                     },
-                    onOpenSettings: { router.open(.settings) }
+                    onOpenSettings: { router.openSettings(.filmInformation) }
                 )
             }
 

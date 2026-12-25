@@ -120,7 +120,8 @@ public final class ProfileManager {
     @discardableResult
     public func createProfile(
         name: String,
-        avatarSymbol: String = "person.crop.circle"
+        avatarSymbol: String = "person.crop.circle",
+        picture: ProfilePicture? = nil
     ) async throws -> Profile {
         try await ensureBootstrapped()
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -132,6 +133,7 @@ public final class ProfileManager {
         let profile = Profile(
             name: trimmed,
             avatarSymbol: avatarSymbol,
+            picture: picture,
             createdAt: now,
             updatedAt: now
         )
@@ -144,6 +146,11 @@ public final class ProfileManager {
         profiles = newProfiles
         profileStates[profile.id] = ProfileState()
         return profile
+    }
+
+    /// The face to show for a Profile, also when it never chose one.
+    public func picture(for profile: Profile) -> ProfilePicture {
+        ProfilePicture.shown(for: profile, among: profiles)
     }
 
     public func updateProfile(_ profile: Profile) async throws {

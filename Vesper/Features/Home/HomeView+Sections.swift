@@ -120,7 +120,7 @@ extension HomeView {
                     ? "Check your connection and pull to refresh, or install a Stremio Catalog Addon in Sources."
                     : "Add your free TMDB API key in Settings to unlock discovery & metadata, or pull to refresh to try Cinemeta.",
                 actionTitle: hasTMDBKey ? nil : "Open Settings",
-                action: hasTMDBKey ? nil : { router.open(.settings) }
+                action: hasTMDBKey ? nil : { router.openSettings(.filmInformation) }
             )
         }
     }

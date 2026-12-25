@@ -8,7 +8,7 @@ struct AccountMenuModel: Equatable {
     struct ProfileItem: Identifiable, Equatable {
         let id: UUID
         let name: String
-        let avatarSymbol: String
+        let picture: ProfilePicture
         let subtitle: String
         let isActive: Bool
     }
@@ -32,7 +32,7 @@ struct AccountMenuModel: Equatable {
             return ProfileItem(
                 id: profile.id,
                 name: profile.name,
-                avatarSymbol: profile.avatarSymbol,
+                picture: ProfilePicture.shown(for: profile, among: profiles),
                 subtitle: Self.profileSubtitle(for: profile, isActive: isActive),
                 isActive: isActive
             )
@@ -61,35 +61,6 @@ struct AccountMenuModel: Equatable {
     }
 }
 
-// MARK: - Avatar
-
-struct VesperProfileAvatar: View {
-    let avatarSymbol: String?
-    var size: CGFloat = 44
-
-    init(profile: Profile?, size: CGFloat = 44) {
-        self.avatarSymbol = profile?.avatarSymbol
-        self.size = size
-    }
-
-    init(symbol: String?, size: CGFloat = 44) {
-        self.avatarSymbol = symbol
-        self.size = size
-    }
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .fill(VesperTheme.surfaceElevated)
-            Image(systemName: avatarSymbol ?? "person.crop.circle")
-                .font(.system(size: size * 0.44, weight: .medium))
-                .foregroundStyle(VesperTheme.accent)
-        }
-        .frame(width: size, height: size)
-        .clipShape(Circle())
-    }
-}
-
 // MARK: - Menu
 
 /// Dropdown account menu opened from the profile picture: profile switching,
@@ -103,6 +74,7 @@ struct AccountMenuView: View {
     let onShowProfiles: () -> Void
     let onOpenSources: () -> Void
     let onOpenSettings: () -> Void
+    let onOpenVPN: () -> Void
 
     @State private var errorMessage: String?
 
@@ -148,7 +120,7 @@ struct AccountMenuView: View {
                 value: model.vpnValue
             ) {
                 onClose()
-                onOpenSettings()
+                onOpenVPN()
             }
 
             if let errorMessage {
@@ -182,7 +154,7 @@ struct AccountMenuView: View {
         } label: {
             HStack(spacing: 14) {
                 VesperProfileAvatar(
-                    symbol: item.avatarSymbol,
+                    picture: item.picture,
                     size: 44
                 )
                 VStack(alignment: .leading, spacing: 2) {
@@ -305,7 +277,8 @@ struct AccountMenuView: View {
             onClose: {},
             onShowProfiles: {},
             onOpenSources: {},
-            onOpenSettings: {}
+            onOpenSettings: {},
+            onOpenVPN: {}
         )
         .padding(.top, 84)
         .padding(.trailing, 32)

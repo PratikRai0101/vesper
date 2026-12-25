@@ -235,7 +235,7 @@ struct HomeView: View {
                         },
                         onOpenSettings: {
                             closePicker()
-                            router.open(.settings)
+                            router.openSettings(.filmInformation)
                         }
                     )
                     .transition(.opacity)
@@ -296,7 +296,7 @@ struct HomeView: View {
         ) {
             Button("Open Settings") {
                 stremioAlertMessage = nil
-                router.open(.settings)
+                router.openSettings(.filmInformation)
             }
             Button("OK", role: .cancel) {
                 stremioAlertMessage = nil

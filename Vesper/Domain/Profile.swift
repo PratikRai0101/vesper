@@ -63,6 +63,8 @@ public struct Profile: Codable, Sendable, Identifiable, Hashable {
     public var id: UUID
     public var name: String
     public var avatarSymbol: String
+    /// The face the viewer chose. `nil` means Vesper picks one.
+    public var picture: ProfilePicture?
     public var createdAt: Date
     public var updatedAt: Date
     public var playbackPreferences: PlaybackPreferences
@@ -74,6 +76,7 @@ public struct Profile: Codable, Sendable, Identifiable, Hashable {
         id: UUID = UUID(),
         name: String,
         avatarSymbol: String = "person.crop.circle",
+        picture: ProfilePicture? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
         playbackPreferences: PlaybackPreferences = PlaybackPreferences(),
@@ -84,6 +87,7 @@ public struct Profile: Codable, Sendable, Identifiable, Hashable {
         self.id = id
         self.name = name
         self.avatarSymbol = avatarSymbol
+        self.picture = picture
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.playbackPreferences = playbackPreferences

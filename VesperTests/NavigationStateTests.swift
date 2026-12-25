@@ -122,7 +122,7 @@ final class NavigationStateTests: XCTestCase {
         XCTAssertFalse(router.showsTopBar)
 
         router.open(.settings)
-        XCTAssertEqual(router.path, [.sources, .settings])
+        XCTAssertEqual(router.path, [.sources, .settings(.watching)])
         XCTAssertEqual(router.selection, .library)
 
         router.goBack()
