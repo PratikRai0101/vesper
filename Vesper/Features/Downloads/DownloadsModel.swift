@@ -132,9 +132,9 @@ final class DownloadsModel {
 
     @ObservationIgnored private var driver: DownloadsDriving!
     @ObservationIgnored private var resolveMetadata: (@MainActor @Sendable (DownloadItem) async -> DownloadMetadata)?
-    @ObservationIgnored private var progressProvider: @Sendable () -> [WatchProgress] = { [] }
-    @ObservationIgnored private var cacheProvider: @Sendable () -> (bytes: Int64, limit: Int64) = { (0, 0) }
-    @ObservationIgnored private var freeBytesProvider: @Sendable () -> Int64? = { nil }
+    @ObservationIgnored private var progressProvider: @MainActor @Sendable () -> [WatchProgress] = { [] }
+    @ObservationIgnored private var cacheProvider: @MainActor @Sendable () -> (bytes: Int64, limit: Int64) = { (0, 0) }
+    @ObservationIgnored private var freeBytesProvider: @MainActor @Sendable () -> Int64? = { nil }
 
     @ObservationIgnored private var rowsByID: [String: DownloadRowModel] = [:]
     @ObservationIgnored private var metadataByKey: [String: DownloadMetadata] = [:]
@@ -159,9 +159,9 @@ final class DownloadsModel {
     func configure(
         driver: DownloadsDriving,
         resolveMetadata: @escaping @MainActor @Sendable (DownloadItem) async -> DownloadMetadata,
-        progressProvider: @escaping @Sendable () -> [WatchProgress],
-        cacheProvider: @escaping @Sendable () -> (bytes: Int64, limit: Int64),
-        freeBytesProvider: @escaping @Sendable () -> Int64?
+        progressProvider: @escaping @MainActor @Sendable () -> [WatchProgress],
+        cacheProvider: @escaping @MainActor @Sendable () -> (bytes: Int64, limit: Int64),
+        freeBytesProvider: @escaping @MainActor @Sendable () -> Int64?
     ) {
         self.driver = driver
         self.resolveMetadata = resolveMetadata
@@ -407,13 +407,15 @@ final class DownloadsModel {
     }
 
     func pause(id: String) async {
-        await perform(id: id) { [driver] in
+        guard let driver else { return }
+        await perform(id: id) {
             try await driver.pause(id: id)
         }
     }
 
     func resume(id: String) async {
-        await perform(id: id) { [driver] in
+        guard let driver else { return }
+        await perform(id: id) {
             try await driver.resume(id: id)
         }
     }
