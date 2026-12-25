@@ -878,7 +878,15 @@ obtain_ipa() {
 # Build the stub app with Xcode automatic signing; sets OUT_STUB_APP on success.
 OUT_STUB_APP=""
 build_stub() {
-  local derived="$1" xlog="$2"
+  # Aim at the iPad first: Xcode only registers a device with a free Personal
+  # Team when it is the destination, and without a registered device Apple gives
+  # no profile. The generic destination still works once it is registered.
+  build_stub_for "id=$DEVICE_UDID" "$1" "$2" \
+    || build_stub_for 'generic/platform=iOS' "$1" "$2"
+}
+
+build_stub_for() {
+  local destination="$1" derived="$2" xlog="$3"
   OUT_STUB_APP=""
   rm -rf "$derived"
   if ! xcodebuild build \
@@ -886,7 +894,8 @@ build_stub() {
       -scheme Stub \
       -configuration Release \
       -sdk iphoneos \
-      -destination 'generic/platform=iOS' \
+      -destination "$destination" \
+      -destination-timeout 60 \
       -derivedDataPath "$derived" \
       -allowProvisioningUpdates \
       -allowProvisioningDeviceRegistration \
