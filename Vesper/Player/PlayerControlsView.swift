@@ -37,13 +37,14 @@ enum PlayerPanel: String, Equatable {
 }
 
 /// Close button and the glass capsule with subtitles, streams, picture in
-/// picture and "…".
+/// picture, the lock and "…".
 struct PlayerTopBar: View {
     let controller: PlayerController
     let metrics: PlayerMetrics
     let onClose: () -> Void
     let onPanel: (PlayerPanel) -> Void
     let onPictureInPicture: () -> Void
+    let onLock: () -> Void
 
     var body: some View {
         HStack(alignment: .top) {
@@ -65,6 +66,7 @@ struct PlayerTopBar: View {
                         ? "Leave picture in picture" : "Picture in picture",
                     action: onPictureInPicture
                 )
+                capsuleButton("lock.open", label: "Lock the player", action: onLock)
                 capsuleButton("ellipsis", label: "Speed, sound and fit") { onPanel(.more) }
             }
             .padding(.horizontal, 5)
@@ -83,7 +85,7 @@ struct PlayerTopBar: View {
             Image(systemName: systemImage)
                 .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(.white)
-                .frame(width: 50, height: 48)
+                .frame(width: metrics.layout.isCompact ? 42 : 50, height: 48)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -20,6 +20,7 @@ struct VesperPlayerView: View {
     var actions = PlayerActions()
 
     @State private var showsControls = true
+    @State private var isLocked = false
     @State private var panel: PlayerPanel?
     @State private var isScrubbing = false
     @State private var interactionTick = 0
@@ -87,6 +88,12 @@ struct VesperPlayerView: View {
         .onChange(of: isAtEnd) { _, atEnd in
             if atEnd { panel = nil } else { showControls() }
         }
+        // Those pages have buttons that must work.
+        .onChange(of: isAtEnd || isStopped) { _, needsTouch in
+            if needsTouch { isLocked = false }
+        }
+        // While locked, leaving the app takes a second swipe.
+        .defersSystemGestures(on: isLocked ? .all : [])
         .task(id: HideKey(
             isWaitingToHide: showsControls && controller.isPlaying && !keepsControls,
             tick: interactionTick
@@ -120,16 +127,22 @@ struct VesperPlayerView: View {
             trailingInset: panel != nil && panel != .more && metrics.layout == .landscape
                 ? PlayerPanelView<EmptyView>.width(metrics: metrics, size: size) : 0
         )
-        PlayerGestureLayer(
-            controller: controller,
-            size: size,
-            levelPill: $levelPill,
-            onTap: toggleControls,
-            onSeek: seek
-        )
-        .accessibilityHidden(true)
+        if isLocked {
+            waitingPill(metrics: metrics)
+            PlayerLockLayer(metrics: metrics, onUnlock: unlock)
+                .transition(.opacity)
+        } else {
+            PlayerGestureLayer(
+                controller: controller,
+                size: size,
+                levelPill: $levelPill,
+                onTap: toggleControls,
+                onSeek: seek
+            )
+            .accessibilityHidden(true)
+        }
 
-        if !isStopped {
+        if !isStopped, !isLocked {
             PlayerCentreControls(
                 controller: controller,
                 metrics: metrics,
@@ -147,7 +160,8 @@ struct VesperPlayerView: View {
                     onPictureInPicture: {
                         controller.togglePictureInPicture()
                         interactionTick += 1
-                    }
+                    },
+                    onLock: lock
                 )
                 .modifier(FadingControls(isVisible: showsControls && !isScrubbing))
                 Spacer(minLength: 0)
@@ -324,6 +338,18 @@ struct VesperPlayerView: View {
         interactionTick += 1
     }
 
+    private func lock() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isLocked = true
+            showsControls = false
+        }
+    }
+
+    private func unlock() {
+        withAnimation(.easeInOut(duration: 0.2)) { isLocked = false }
+        showControls()
+    }
+
     private func togglePlayPause() {
         Task { await controller.togglePlayPause() }
         interactionTick += 1
@@ -356,7 +382,7 @@ struct VesperPlayerView: View {
         case .forward: seek(by: 10)
         case .louder: changeVolume(by: 0.1)
         case .quieter: changeVolume(by: -0.1)
-        case .escape: if panel != nil { closePanel() } else { actions.close() }
+        case .escape: if isLocked { unlock() } else if panel != nil { closePanel() } else { actions.close() }
         case .fit: controller.toggleAspectMode()
         case .mute:
             controller.toggleMute()
