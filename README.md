@@ -1,12 +1,15 @@
 <div align="center">
-  <img src="docs/icon.png" width="128" height="128" alt="Vesper app icon" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/vesper-icon-dark.png" />
+    <img src="docs/assets/vesper-icon.png" width="144" alt="Vesper app icon: a dark cat with big round eyes, at sunset" />
+  </picture>
 
   <h1>Vesper</h1>
 
-  <p><strong>A native iPadOS media center with on-device P2P torrent streaming.</strong></p>
+  <p><strong>Three things to watch tonight.</strong></p>
   <p>
-    Nuvio's discovery, multi-profile, and JS plugin experience — rebuilt natively for iPadOS.<br />
-    Stremio Addons, Nuvio Plugins, Rust P2P torrents, 4K HDR/Dolby Vision, and floating Picture-in-Picture, with no relay server required.
+    A native, open-source media center for iPad.<br />
+    Films, series, and good YouTube from the sources you choose, with torrents that stream on the iPad itself. No server, account, or tracking.
   </p>
 
   <p>
@@ -18,62 +21,114 @@
   </p>
 
   <p>
-    <a href="#requirements"><img src="https://img.shields.io/badge/iPadOS-17%2B-19191B?logo=apple&amp;logoColor=white" alt="iPadOS 17 or later" /></a>
+    <a href="#requirements"><img src="https://img.shields.io/badge/iPadOS-17%2B-2B2045?logo=apple&amp;logoColor=white" alt="iPadOS 17 or later" /></a>
     <a href="#architecture"><img src="https://img.shields.io/badge/Swift-5.10-E2774F?logo=swift&amp;logoColor=white" alt="Swift 5.10" /></a>
-    <a href="#architecture"><img src="https://img.shields.io/badge/Rust-librqbit-42C08D?logo=rust&amp;logoColor=white" alt="Rust librqbit" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3A3160.svg" alt="MIT License" /></a>
+    <a href="#architecture"><img src="https://img.shields.io/badge/Rust-librqbit-DE6B7B?logo=rust&amp;logoColor=white" alt="Rust, with librqbit" /></a>
+    <a href="https://github.com/PratikRai0101/vesper/releases/latest"><img src="https://img.shields.io/github/v/release/PratikRai0101/vesper?color=F2B066" alt="Latest release" /></a>
+    <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20source%20%C2%B7%20GPL--3.0%20app-1C1430.svg" alt="MIT source, GPL-3.0 app" /></a>
     <a href="https://github.com/PratikRai0101/vesper/stargazers"><img src="https://img.shields.io/github/stars/PratikRai0101/vesper?style=flat&amp;color=E6AA5A" alt="GitHub stars" /></a>
   </p>
 </div>
 
 > [!NOTE]
-> **Vesper is distributed as an unsigned `.ipa` for SideStore / AltStore.** It requires no paid Apple Developer account and no iCloud/CloudKit entitlements — everything runs locally on your iPad and syncs optionally through Trakt or Simkl.
+> **Vesper is not on the App Store.** You install it as an unsigned `.ipa` with [SideStore or AltStore](#install), or [build it yourself](#build-an-unsigned-ipa-locally). A paid Apple developer account is not needed.
 
 ## Why Vesper?
 
-Watching on an iPad usually forces a trade-off: Stremio's web/iOS clients can't stream P2P torrents natively on-device without a Debrid subscription or a home server, and cross-platform wrappers lose native HDR, floating PiP, or iPad ergonomics.
+Media apps answer "what should I watch?" with endless rows, and on an iPad they usually need a paid service or a computer at home to play a torrent.
 
-Vesper puts the entire pipeline on the iPad itself: a pure-Rust `librqbit` BitTorrent engine streaming over `127.0.0.1` straight into `KSPlayer` (`AVSampleBufferDisplayLayer` + VideoToolbox), paired with TMDB metadata, Stremio Addons, Nuvio JS Plugins, and offline Downloads. No backend, no account, nothing to host.
+Vesper opens with three suggestions instead. When you press Play, the iPad does the work: a torrent engine written in Rust runs inside the app and hands the video to a native player.
+
+**Vesper** is Latin for evening, and for the evening star.
+
+## See Vesper in action
+
+<p align="center">
+  <img src="docs/screenshots/home.webp" width="1000" alt="Vesper's Home screen on an iPad: Sprite Fright fills the screen with 8 of 10 minutes left, above a row called Three for tonight" />
+  <br />
+  <sub><strong>Three for tonight.</strong> Something to finish and something new. If none of them fit, ask for three others.</sub>
+</p>
+
+<table>
+  <tr>
+    <td width="33%"><img src="docs/screenshots/film.webp" alt="The page for Sintel, with a Resume button and the stream it will use written below" /></td>
+    <td width="33%"><img src="docs/screenshots/streams.webp" alt="Choosing a stream for Sintel: recommended, next best and smallest on top, and a torrent grayed out because it needs a VPN" /></td>
+    <td width="33%"><img src="docs/screenshots/player.webp" alt="Sprite Fright playing with subtitles and the player controls showing" /></td>
+  </tr>
+  <tr>
+    <td align="center"><strong>Press Play and it plays</strong><br /><sub>It remembers the stream you used before</sub></td>
+    <td align="center"><strong>Or choose for yourself</strong><br /><sub>The best three on top, everything else below</sub></td>
+    <td align="center"><strong>A native player</strong><br /><sub>Subtitles, floating video, and a lock</sub></td>
+  </tr>
+  <tr>
+    <td width="33%"><img src="docs/screenshots/picks.webp" alt="Picks: three videos about the Sun, Pluto and rock dams, sorted by length" /></td>
+    <td width="33%"><img src="docs/screenshots/library.webp" alt="The library, with three saved films on top and posters with progress below" /></td>
+    <td width="33%"><img src="docs/screenshots/studio.webp" alt="The Blender Studio page, with free short films that come with Vesper" /></td>
+  </tr>
+  <tr>
+    <td align="center"><strong>YouTube without the feed</strong><br /><sub>Fifteen videos a day, and then it ends</sub></td>
+    <td align="center"><strong>What you saved, in reach</strong><br /><sub>Three to pick from, then the whole library</sub></td>
+    <td align="center"><strong>Films from day one</strong><br /><sub>Blender Studio’s open films come built in</sub></td>
+  </tr>
+</table>
+
+<p align="center"><sub>Vesper in the iPad simulator with sample data. Films © Blender Foundation | <a href="https://studio.blender.org">studio.blender.org</a>, <a href="THIRD_PARTY_NOTICES.md#films-and-artwork">Creative Commons</a>. Picks show videos by NASA and the U.S. Geological Survey.</sub></p>
 
 ## What it does
 
-### Native on-device P2P torrent streaming
+### Help you choose
 
-- Embedded `librqbit` (Rust, `rust-tls`) with an in-process localhost HTTP Range server — zero video bytes copied across FFI and dynamic piece prioritization when you seek
-- **Bounded Stream Cache** (30 GB default, configurable) that auto-evicts oldest entries so resuming a movie is instant without filling your storage
-- **Persistent Downloads** that never auto-evict and reuse any bytes already buffered in Stream Cache
-- Seeding stops automatically when you close the player or a Download finishes
-- Optional **Background Download Keep-Alive** (auto-shuts off when the queue drains) so multi-episode Downloads finish with the screen locked
-- Settings toggles for **VPN-only P2P lock** (blocks swarms unless a VPN is active while keeping direct HTTP streams working) and **Wi-Fi-only P2P**
+- **Three for tonight** on Home: something to finish, the next episode, or something new, and a button for three others
+- Suggestions learned from what you watch, worked out on the iPad, with a page that shows what Vesper knows and a switch to turn them off
+- **Picks**: fifteen videos a day from YouTube channels you choose, sorted by how long you have. No YouTube account
+- **Blender Studio's open films** built in, so there is something to play before you add a source
+- Hold a poster to see details, start again, mark it watched, or remove it
 
-### Stremio Addons + Nuvio JS Plugins
+### Play from your own sources
 
-- Install any **Stremio Addon** by manifest URL (`manifest`, `catalog`, `meta`, `stream`, `subtitles`)
-- Install **Nuvio Plugin Repositories** and run local JS **Plugins** on-device inside an isolated `JavaScriptCore` sandbox with native `URLSession` shims
-- **TMDB canonical Title spine** carrying linked IMDb and MAL IDs so Addons, Plugins, and Skip Segments all resolve cleanly from one Title model
-- Choose between the live **Stream Picker** (quality, HDR/DV, codec, seeders, file size) or **Instant Auto-Play** via a per-Profile toggle, with a one-tap **Change Stream** switcher inside the player
+- Install any **Stremio addon** by its address, or bring the ones from your Stremio account
+- Install **Nuvio plugin repositories**, which run on the iPad inside a JavaScript sandbox
+- Vesper ranks what comes back by quality, size, and what your iPad can decode
+- Play again with the stream you used last time, and the same kind of stream for the next episode
 
-### Built for the iPad screen
+### Stream torrents on the iPad
 
-- **4K HDR / Dolby Vision** hardware decoding, MKV/MP4 support, Spatial Audio, and native floating **Picture-in-Picture** via `KSPlayer`
-- **Skip Segments** from IntroDB, AniSkip, and embedded MKV chapters — one-tap Skip Intro / Recap / Next Episode button plus a per-Profile Auto-Skip toggle
-- Embedded and Stremio **Subtitle** tracks with live font styling and timing offset (`+/- 0.5s`)
-- True-black dark interface with a full-bleed Hero spotlight, horizontal Continue Watching and catalog shelves, touch gestures (brightness, volume, double-tap seek, pinch zoom), Magic Keyboard shortcuts (`Space`, arrows, `F`, `M`), and Split View / Stage Manager support
+- [`librqbit`](https://github.com/ikatson/rqbit) runs inside the app and starts playing before the file is complete
+- Jump ahead, and the engine fetches that part first
+- **Only use torrents with a VPN on**: with this switch on and no VPN, the engine stops and torrent streams turn gray. Another switch limits torrents to Wi-Fi
+- The engine starts when a torrent needs it, and stops after 90 seconds without work, to save battery
+- A stream cache with a size limit (30 GB unless you change it) that clears the oldest files first
 
-### Local-first Profiles & sync
+### Watch comfortably
 
-- Multiple **Profiles** on one iPad: isolated Watch Progress, Library, Trakt/Simkl sync, and playback preferences per Profile
-- Device-wide shared Addons, Plugins, TMDB key, and Downloaded video files (no duplicate 15 GB files across Profiles)
-- Full JSON backup export/import for migrating or reinstalling via SideStore
+- 4K, HDR, and Dolby Vision, in MKV and MP4, decoded by the iPad where it can
+- Floating Picture in Picture
+- **Lock** the player so a stray touch does nothing
+- Skip intros, recaps, and credits, by button or automatically
+- Subtitles from the file or your addons, with style and timing controls
+- Double tap to jump 10 seconds, drag for brightness and volume, pinch to fill the screen
+- Keyboard: `Space`, arrows, `F` fit, `M` mute, `P` Picture in Picture, `S` skip, `Esc`
+
+### Keep it for the train
+
+- Download films and episodes to the iPad, and carry on with the screen locked if you turn that on
+- Downloads are never cleared automatically
+- See what uses the space, and free it in one place
+
+### Share one iPad
+
+- Profiles, each with their own library, progress, sync, and playback choices
+- Optional sync with **Trakt** or **Simkl**
+- Save everything to a backup file, and restore it
 
 ## Install
 
 ### Requirements
 
-- iPad running **iPadOS 17** or later
-- [SideStore](https://sidestore.io) (or AltStore) for sideloading
-- A free [TMDB API key](https://www.themoviedb.org/settings/api) entered in Settings
-- For building locally: macOS with Xcode, Rust (`aarch64-apple-ios` & `aarch64-apple-ios-sim`), and `xcodegen`
+- An iPad with **iPadOS 17** or later
+- [SideStore](https://sidestore.io) or AltStore
+- Recommended: a free [TMDB API key](https://www.themoviedb.org/settings/api), for better film information
+- To build it: a Mac with Xcode, Rust (`aarch64-apple-ios` and `aarch64-apple-ios-sim`), and `xcodegen`
 
 ### SideStore source feed (recommended)
 
@@ -113,30 +168,35 @@ This compiles `rust/vesper-torrent` into `Frameworks/VesperTorrent.xcframework`,
 
 ## Quick start
 
-1. Open **Vesper** on your iPad and create or select your **Profile**.
-2. Go to **Settings** and enter your free **TMDB API key** (and optionally sign in to **Trakt** or **Simkl**).
-3. Open **Sources** to install your **Stremio Addons** (by manifest URL) and **Nuvio Plugin Repositories**.
-4. Pick any Title, tap Play, and choose a direct or P2P torrent **Stream** (or toggle **Instant Auto-Play** in Settings).
+1. Open **Vesper** and play one of the built-in films, to see that everything works.
+2. Open the menu under your profile picture and choose **Sources**. Paste the address of a Stremio addon or a Nuvio plugin repository.
+3. In **Settings**, add your TMDB key, and sign in to Trakt or Simkl if you use them.
+4. If you use torrents, look at **VPN and torrents** in Settings before you start.
+
+Vesper has no films of its own apart from Blender Studio's. You choose the sources, and you are responsible for having the right to watch what you play from them.
 
 ## Privacy by design
 
-Vesper has no backend server, analytics, or telemetry. Everything stays on your iPad except the external services you explicitly configure:
+Vesper has no server, analytics, or telemetry. This is everything it contacts, and why:
 
 | Data | Where it goes |
 | --- | --- |
-| Profiles, Watch Progress, Library, Stream Cache, Downloads | Local Application Support / Caches on your iPad only (no CloudKit) |
-| Title metadata & artwork | `api.themoviedb.org` with automatic failover to `api.tmdb.org` using your own TMDB API key; `v3-cinemeta.strem.io` when TMDB is unreachable or no TMDB API key is set |
-| Streams, catalogs & external subtitles | Only the Stremio Addons and Nuvio Plugin Repositories you install |
-| Watch Progress & Library sync (optional) | Trakt or Simkl API when signed in on a Profile |
-| Skip Segments | IntroDB and AniSkip lookup endpoints |
-| P2P torrent swarms | BitTorrent peers directly from your iPad (enable **VPN-only P2P** in Settings to enforce VPN) |
+| Profiles, progress, library, downloads | Stays on your iPad. No iCloud |
+| Film information and artwork | `api.themoviedb.org` or `api.tmdb.org` with your own key, and `image.tmdb.org`. Without a key, `v3-cinemeta.strem.io` and `images.metahub.space` |
+| Streams, catalogs, outside subtitles | The addons and plugin repositories you install |
+| Picks and trailers | Public channel feeds on `www.youtube.com`, thumbnails on `i.ytimg.com`, and YouTube's own player on `www.youtube-nocookie.com` |
+| Blender Studio's films | `video.blender.org` |
+| Skip times | IntroDB and AniSkip |
+| Sync, if you sign in | Trakt or Simkl |
+| Importing from Stremio, if you use it | `api.strem.io` |
+| Torrents | Other people sharing the same file, who can see your IP address, or your VPN's |
 
 ## Architecture
 
 ```text
 TMDB API ──────────────────────► Canonical Title Spine (TMDB + IMDb + MAL)
 Stremio Addons ───► HTTP Client ─┐
-Nuvio Plugins ────► JSC Sandbox ─┼─► StreamAggregator ──► Stream Picker / Auto-Play
+Nuvio Plugins ────► JSC Sandbox ─┼─► StreamAggregator ──► Stream Picker / Play
 IntroDB / AniSkip ─► SkipResolver┘                              │
                                                                 ▼
                                   ┌─── Direct HTTP ──────────────────────────┐
@@ -152,43 +212,50 @@ IntroDB / AniSkip ─► SkipResolver┘                              │
 | [`docs/adr/`](docs/adr) | Architecture Decision Records (`0001`–`0006`) |
 | `rust/vesper-torrent/` | Pure-Rust `librqbit` staticlib, panic-safe C-FFI, and localhost HTTP Range server |
 | `Vesper/Domain/` · `Vesper/Persistence/` | Canonical Swift models, atomic local store, Profiles, and JSON backup |
-| `Vesper/Services/` | TMDB, Stremio protocol, `JavaScriptCore` Plugin runtime, Torrent bridge, Cache/Downloads, Keep-Alive, P2P guardrails, Trakt/Simkl, IntroDB/AniSkip |
-| `Vesper/Player/` | `KSPlayer` wrapper, floating PiP, gestures, keyboard shortcuts, Skip UI, subtitle styling, Stream switcher |
-| `Vesper/Features/` | iPad-native SwiftUI screens (Home, Search, Detail, Library, Downloads, Sources, Settings) |
+| `Vesper/Services/` | TMDB, Three for tonight, Picks, Blender Studio, Stremio protocol, `JavaScriptCore` Plugin runtime, Torrent bridge, Cache/Downloads, Keep-Alive, P2P guardrails, Trakt/Simkl, IntroDB/AniSkip |
+| `Vesper/Player/` | `KSPlayer` wrapper, floating PiP, gestures, keyboard shortcuts, Skip UI, subtitle styling, lock, Stream switcher |
+| `Vesper/Features/` | SwiftUI screens (Home, Picks, Search, Detail, Library, Downloads, Studio, Sources, Settings) |
 | `scripts/` · `sideStore/` | Rust `XCFramework` build, one-command unsigned `.ipa` builder, SideStore feed generator, Mac → iPad auto-updater |
 
 ## Project status
 
-All six V1 milestones are implemented and verified:
+Vesper is in daily use on one iPad Pro, and still changing. Every push to `main` becomes a [release](https://github.com/PratikRai0101/vesper/releases).
 
-- [x] Domain model ([`CONTEXT.md`](CONTEXT.md)), Architecture Decision Records ([`docs/adr/`](docs/adr)), and blueprint ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md))
-- [x] Milestone 1: Rust `librqbit` engine, `XCFramework` build, XcodeGen scaffold, Domain & local persistence
-- [x] Milestone 2: TMDB spine, Stremio Addon protocol, `JavaScriptCore` Nuvio Plugin runtime, Trakt/Simkl & Skip Segments
-- [x] Milestone 3: Swift `TorrentEngine` bridge, Stream Cache, persistent Downloads, Background Keep-Alive & P2P guardrails
-- [x] Milestone 4: `KSPlayer` HDR/DV video player, floating PiP, touch/keyboard controls, Subtitles & Skip UI
-- [x] Milestone 5: Cinematic iPad-native Nuvio interface
-- [x] Milestone 6: SideStore unsigned `.ipa` pipeline & GitHub Actions CI
+- [x] Torrent engine, addons, plugins, and downloads
+- [x] New design: Three for tonight, Picks, and the stream picker
+- [x] Battery work: 10.3% to 7% of one processor core during playback on an iPad Pro (M2)
+- [ ] Follow the iPad's larger text setting
+- [ ] A full check with VoiceOver, Split View, and Stage Manager
+
+The Swift suite has 653 tests, and the Rust engine 27.
 
 ## Contributing
 
 Issues and focused pull requests are welcome.
 
-1. Read [`CONTEXT.md`](CONTEXT.md) and [`docs/adr/`](docs/adr) first so terminology and locked trade-offs stay consistent.
-2. Check [open issues](https://github.com/PratikRai0101/vesper/issues), or open one before starting anything large.
-3. Keep all credentials local — never log API keys or OAuth tokens.
+1. Read [`CONTEXT.md`](CONTEXT.md) and the [decision records](docs/adr) first, so names and earlier choices stay consistent.
+2. Check the [open issues](https://github.com/PratikRai0101/vesper/issues), or open one before starting something large.
+3. Never put API keys or sign-in tokens in logs, issues, or commits.
 
 Found a security problem? Please report it privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Credits
 
-- Torrent engine powered by [`librqbit`](https://github.com/ikatson/rqbit).
-- Media playback powered by [`KSPlayer`](https://github.com/kingslay/KSPlayer), vendored at `Vendor/KSPlayer` (2.3.4) with a small seek-reliability patch described in `Vendor/KSPlayer/VESPER_PATCHES.md` (note: review upstream GPL/LGPL terms if redistributing compiled binaries).
-- Inspired by [Nuvio](https://github.com/tapframe/NuvioStreaming) and the [Stremio Addon SDK](https://github.com/Stremio/stremio-addon-sdk).
-- Blender Studio's open films come built into Vesper: *Charge*, *Sprite Fright*, *Coffee Run*, *Spring*, *The Daily Dweebs*, *Caminandes* (*Llama Drama*, *Gran Dillama*, *Llamigos*), *Cosmos Laundromat*, *Glass Half*, *Tears of Steel*, *Sintel*, *Big Buck Bunny*, *Elephants Dream*, *Agent 327: Operation Barbershop*, *HERO*, *Wing It!* and *Singularity*. Welcome artwork and the built-in profile faces come from the same films. © Blender Foundation | studio.blender.org, CC BY ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); *Singularity* is CC BY-SA; *Agent 327: Operation Barbershop* is CC BY-ND; *Caminandes 1: Llama Drama* is CC BY 3.0); artwork cropped and resized.
+- [librqbit](https://github.com/ikatson/rqbit) by Igor Katson, the torrent engine
+- [KSPlayer](https://github.com/kingslay/KSPlayer) and [FFmpeg](https://ffmpeg.org), which play the video
+- [Blender Studio](https://studio.blender.org), for films anyone may share
+- [Nuvio](https://github.com/tapframe/NuvioStreaming) and the [Stremio addon SDK](https://github.com/Stremio/stremio-addon-sdk), which Vesper learned from and works with
+- <a href="https://www.themoviedb.org">TMDB</a>. This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 ## License
 
-Vesper's own source code is available under the [MIT License](LICENSE).
+| What | License |
+| --- | --- |
+| Vesper's own source code | [MIT](LICENSE) |
+| The built app, `Vesper.ipa` | [GPL-3.0](Vendor/KSPlayer/LICENSE), because it includes KSPlayer and a GPL build of FFmpeg |
+| Built-in films and their artwork | [Creative Commons](THIRD_PARTY_NOTICES.md#films-and-artwork), © Blender Foundation |
+
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists everything Vesper includes.
 
 ## Support the project
 
