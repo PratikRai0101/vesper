@@ -7,6 +7,7 @@ struct PlayerActions {
     /// Returns false when no Stream was found for the next Episode.
     var playNextEpisode: () async -> Bool = { false }
     var openTitle: (Title) -> Void = { _ in }
+    var openVideo: (PickVideo) -> Void = { _ in }
     var oneMore: () async -> [OneMoreItem] = { [] }
     var isLoved: () -> Bool = { false }
     var toggleLove: () -> Void = {}
@@ -292,6 +293,7 @@ struct VesperPlayerView: View {
                 switch item.target {
                 case .episode: openNextEpisode(cardID: item.id)
                 case .title(let title): actions.openTitle(title)
+                case .video(let video): actions.openVideo(video)
                 }
             }
         )

@@ -29,16 +29,7 @@ struct PicksPlanner: Sendable {
                 guard !shown.contains(entry.id), !known.contains(entry.id),
                       PicksFilter.allows(title: entry.title) else { continue }
                 if let seconds = lengths[entry.id], !PicksFilter.allows(seconds: seconds) { continue }
-                let video = PickVideo(
-                    id: entry.id,
-                    title: PickFeedParser.tidyTitle(entry.title, channelName: channel.name),
-                    channelID: channel.id,
-                    channelName: channel.name,
-                    theme: channel.theme,
-                    published: entry.published,
-                    seconds: lengths[entry.id],
-                    isOutside: channel.isOutside
-                )
+                let video = PickVideo(entry, of: channel, seconds: lengths[entry.id])
                 result.append(Candidate(
                     video: video,
                     score: score(entry, channel: channel, typicalViews: typical, taste: taste)

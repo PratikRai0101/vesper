@@ -182,6 +182,12 @@ final class VesperImageCache: @unchecked Sendable {
         if case .success(let image) = outcome {
             return image
         }
+        // Older videos have no large still.
+        if case .failure = outcome, let smaller = BlackBars.smallerStill(for: url),
+           let image = await loadImage(for: smaller) {
+            storeInMemory(image, for: key)
+            return image
+        }
         return nil
     }
 

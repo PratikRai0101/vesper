@@ -39,6 +39,12 @@ private struct PlayerPresentation: ViewModifier {
                     if router.currentTitleRoute?.id != title.id { router.push(title) }
                 }
             },
+            openVideo: { video in
+                Task {
+                    await container.dismissActivePlayer()
+                    router.path.append(.pickPlayer(video))
+                }
+            },
             oneMore: { await container.oneMoreItems(after: controller, tonight: router.tonight) },
             isLoved: { container.isLoved(controller.title) },
             toggleLove: { container.toggleLove(controller.title) }
@@ -84,6 +90,7 @@ extension AppContainer {
             nextEpisode: controller.nextEpisode,
             similar: similar,
             tonight: picks,
+            video: profileManager.picks.notSeenYet,
             watchedKeys: watched
         )
     }

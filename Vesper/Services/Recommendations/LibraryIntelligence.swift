@@ -6,6 +6,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable, Hashable {
     case all
     case movies
     case series
+    case videos
 
     var id: String { rawValue }
 
@@ -14,6 +15,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable, Hashable {
         case .all: return "All"
         case .movies: return "Films"
         case .series: return "Series"
+        case .videos: return "Videos"
         }
     }
 
@@ -22,6 +24,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable, Hashable {
         case .all: return true
         case .movies: return title.kind == .movie
         case .series: return title.kind == .series
+        case .videos: return false
         }
     }
 }

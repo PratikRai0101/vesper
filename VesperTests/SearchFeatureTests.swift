@@ -27,8 +27,8 @@ final class SearchFeatureTests: XCTestCase {
 
     // MARK: - Filters
 
-    func testSearchFiltersAreAllFilmsAndSeries() {
-        XCTAssertEqual(SearchFilter.allCases.map(\.title), ["All", "Films", "Series"])
+    func testSearchFiltersAreAllFilmsSeriesAndVideos() {
+        XCTAssertEqual(SearchFilter.allCases.map(\.title), ["All", "Films", "Series", "Videos"])
         let movie = title(1, "Film", kind: .movie)
         let series = title(2, "Series", kind: .series)
         XCTAssertTrue(SearchFilter.all.matches(movie))
@@ -37,6 +37,7 @@ final class SearchFeatureTests: XCTestCase {
         XCTAssertFalse(SearchFilter.films.matches(series))
         XCTAssertTrue(SearchFilter.series.matches(series))
         XCTAssertFalse(SearchFilter.series.matches(movie))
+        XCTAssertFalse(SearchFilter.videos.matches(movie))
     }
 
     // MARK: - Best match first

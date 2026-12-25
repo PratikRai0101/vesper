@@ -82,7 +82,7 @@ struct LibraryThreePick: Identifiable, Hashable, Sendable {
 /// same Title twice: the oldest save, the best match for finished Titles,
 /// then the shortest (or the newest when no runtime is known).
 enum LibraryThreePlanner {
-    static func plan(state: ProfileState) -> [LibraryThreePick] {
+    static func plan(state: ProfileState, count: Int = 3) -> [LibraryThreePick] {
         let items = state.library
         guard !items.isEmpty else { return [] }
 
@@ -93,13 +93,13 @@ enum LibraryThreePlanner {
         let history = completionHistory(state: state, items: items)
         // "Saved for later" means what is still waiting to be watched: prefer
         // Titles with no progress at all, and only fall back to started or
-        // finished ones when there are fewer than three not started.
+        // finished ones when there are too few not started.
         let notStarted = items.filter {
             let identity = key($0)
             return !history.finishedKeys.contains(identity) && !history.startedKeys.contains(identity)
         }
         let pool: [LibraryItem]
-        if notStarted.count >= 3 {
+        if notStarted.count >= count {
             pool = notStarted
         } else {
             let started = items.filter {
@@ -137,7 +137,7 @@ enum LibraryThreePlanner {
 
         // 2. Most like what you finish: best genre overlap with finished
         // Titles, among Titles that are not themselves finished.
-        if picks.count < 3, !history.genreWeights.isEmpty {
+        if picks.count < count, !history.genreWeights.isEmpty {
             var best: LibraryItem?
             var bestScore = 0.0
             for item in remaining(pool, used: used)
@@ -163,7 +163,7 @@ enum LibraryThreePlanner {
         }
 
         // 3. The shortest remaining Title with a known runtime.
-        if picks.count < 3 {
+        if picks.count < count {
             let withRuntime = remaining(pool, used: used).filter {
                 ($0.title.runtimeMinutes ?? 0) > 0
             }
@@ -178,7 +178,7 @@ enum LibraryThreePlanner {
         }
 
         // 4. Fill from the newest saves; each is the newest remaining Title.
-        while picks.count < 3 {
+        while picks.count < count {
             let remainingItems = remaining(pool, used: used)
             guard let newest = remainingItems.max(by: { $0.addedAt < $1.addedAt }) else { break }
             append(newest, reason: .justAdded)

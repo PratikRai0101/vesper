@@ -349,9 +349,11 @@ struct HomeView: View {
                                 .padding(.top, 36)
                         }
 
-                        if !continueItems.isEmpty {
+                        let startedVideos = Array(manager.picks.started.prefix(6))
+                        if !continueItems.isEmpty || !startedVideos.isEmpty {
                             ContinueWatchingRow(
                                 entries: continueItems,
+                                videos: startedVideos,
                                 startingID: startingID,
                                 cardWidth: 256,
                                 onPlay: { playContinue($0) },

@@ -123,6 +123,19 @@ public struct PickVideo: Codable, Hashable, Identifiable, Sendable {
         }
     }
 
+    init(_ entry: PickFeedEntry, of channel: PickChannel, seconds: Int?) {
+        self.init(
+            id: entry.id,
+            title: PickFeedParser.tidyTitle(entry.title, channelName: channel.name),
+            channelID: channel.id,
+            channelName: channel.name,
+            theme: channel.theme,
+            published: entry.published,
+            seconds: seconds,
+            isOutside: channel.isOutside
+        )
+    }
+
     /// "Casey Neistat · 14 min"
     var subline: String {
         [channelName, seconds.map(PickLength.text)].compactMap { $0 }.joined(separator: " · ")
@@ -282,7 +295,7 @@ public struct PicksState: Codable, Equatable, Sendable {
     /// Newest first.
     public var events: [PickEvent]
     /// Videos saved from Picks, newest first. The Library's "Videos".
-    public var saved: [PickVideo]
+    public var saved: [SavedPick]
     /// Where unfinished videos stopped, in seconds.
     public var positions: [String: Int]
     /// Videos already shown, oldest first, so that they do not come back.
@@ -316,7 +329,7 @@ public struct PicksState: Codable, Equatable, Sendable {
         removedChannelIDs = (try? container.decodeIfPresent([String].self, forKey: .removedChannelIDs)) ?? []
         addedChannels = (try? container.decodeIfPresent([PickChannel].self, forKey: .addedChannels)) ?? []
         events = (try? container.decodeIfPresent([PickEvent].self, forKey: .events)) ?? []
-        saved = (try? container.decodeIfPresent([PickVideo].self, forKey: .saved)) ?? []
+        saved = (try? container.decodeIfPresent([SavedPick].self, forKey: .saved)) ?? []
         positions = (try? container.decodeIfPresent([String: Int].self, forKey: .positions)) ?? [:]
         shownIDs = (try? container.decodeIfPresent([String].self, forKey: .shownIDs)) ?? []
         edition = (try? container.decodeIfPresent(PicksEdition.self, forKey: .edition)) ?? nil
@@ -355,7 +368,7 @@ public struct PicksState: Codable, Equatable, Sendable {
         saved.removeAll { $0.id == video.id }
         events.removeAll { $0.kind == .saved && $0.video.id == video.id }
         guard isSaved else { return }
-        saved.insert(video, at: 0)
+        saved.insert(SavedPick(video: video, date: now), at: 0)
         record(.saved, video, now: now)
     }
 
@@ -377,6 +390,21 @@ public struct PicksState: Codable, Equatable, Sendable {
         if positions.count > Self.positionLimit, let extra = positions.keys.first(where: { $0 != videoID }) {
             positions[extra] = nil
         }
+    }
+
+    /// The Tune page's order: the viewer's own channels first, then one of
+    /// every theme in turn, so that the first dozen show the whole mix.
+    var channelsByMix: [PickChannel] {
+        let added = Set(addedChannels.map(\.id))
+        let starters = channels.filter { !added.contains($0.id) }
+        var turns: [String: Int] = [:]
+        let ordered = starters.map { channel -> (Int, PickChannel) in
+            let turn = turns[channel.theme.rawValue, default: 0]
+            turns[channel.theme.rawValue] = turn + 1
+            return (turn, channel)
+        }
+        return channels.filter { added.contains($0.id) }.reversed()
+            + ordered.enumerated().sorted { ($0.element.0, $0.offset) < ($1.element.0, $1.offset) }.map(\.element.1)
     }
 
     mutating func removeChannel(_ id: String) {

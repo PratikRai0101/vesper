@@ -49,7 +49,7 @@ final class LibraryFeatureTests: XCTestCase {
     // MARK: - Filters, statuses and sorting words
 
     func testLibraryFilterWordsMatchTheBoard() {
-        XCTAssertEqual(LibraryFilter.allCases.map(\.title), ["All", "Films", "Series"])
+        XCTAssertEqual(LibraryFilter.allCases.map(\.title), ["All", "Films", "Series", "Videos"])
         XCTAssertEqual(LibraryStatusFilter.allCases.map(\.title), [
             "Any status", "Watching", "Not started", "Watched"
         ])

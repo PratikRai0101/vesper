@@ -185,6 +185,35 @@ final class PicksModel {
         return Array(best().filter { $0.seconds != nil }.prefix(count))
     }
 
+    /// Videos with these words, from the channels Picks come from. The words
+    /// stay on the iPad; YouTube is only asked how long the found ones are.
+    func search(_ query: String, limit: Int = 12) async -> [PickVideo] {
+        let state = state
+        let channels = state.channels + PickChannels.outside.filter { !state.removedChannelIDs.contains($0.id) }
+        var feeds = await cache.feeds()
+        if feeds.isEmpty {
+            feeds = await loadFeeds(for: channels, date: now()).feeds
+        }
+        let lengths = await cache.lengths()
+        guard !Task.isCancelled else { return [] }
+        let found = PicksSearch.matches(
+            query, channels: channels, feeds: feeds, lengths: lengths, saved: state.saved.map(\.video)
+        ).prefix(limit + 6)
+        let measured = await client.lengths(videoIDs: found.filter { $0.seconds == nil }.map(\.id))
+        guard !Task.isCancelled else { return [] }
+        await cache.store(lengths: measured)
+        return Array(found.compactMap { video in
+            var video = video
+            video.seconds = video.seconds ?? measured[video.id]
+            return video.seconds.map(PicksFilter.allows(seconds:)) == true ? video : nil
+        }.prefix(limit))
+    }
+
+    /// Takes a video out of "Continue Watching".
+    func forgetPosition(of video: PickVideo) {
+        change { $0.setPosition(nil, for: video.id) }
+    }
+
     func addChannel(_ input: String) async throws -> PickChannel {
         var channel = try await client.findChannel(input)
         if let known = PickChannels.channel(id: channel.id, in: state) {

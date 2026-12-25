@@ -227,13 +227,29 @@ struct LibraryPortraitBar: View {
     let onSurprise: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            ForEach(LibraryFilter.allCases) { option in
-                VesperFilterChip(title: option.title, isSelected: kindFilter == option) {
-                    kindFilter = option
-                }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                kinds
+                Spacer(minLength: 8)
+                actions
             }
-            Spacer(minLength: 8)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) { kinds }
+                HStack(spacing: 8) { actions }
+            }
+        }
+    }
+
+    private var kinds: some View {
+        ForEach(LibraryFilter.allCases) { option in
+            VesperFilterChip(title: option.title, isSelected: kindFilter == option) {
+                kindFilter = option
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actions: some View {
             Button(action: onOpenFilters) {
                 HStack(spacing: 6) {
                     Text("Filter")
@@ -254,7 +270,6 @@ struct LibraryPortraitBar: View {
             .accessibilityLabel("Filter and sort your Library")
 
             LibrarySurpriseButton(isEnabled: canSurprise, action: onSurprise)
-        }
     }
 }
 

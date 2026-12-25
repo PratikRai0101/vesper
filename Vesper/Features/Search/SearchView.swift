@@ -7,6 +7,9 @@ struct SearchView: View {
 
     @State private var query = ""
     @State private var filter: SearchFilter = .all
+    @State private var videos: [PickVideo] = []
+    /// The query `videos` answers.
+    @State private var videosQuery = ""
     @State private var recommendations = HomeRecommendationsLoader()
     @State private var suppressNextQueryChange = false
     @State private var didFocusOnOpen = false
@@ -94,7 +97,7 @@ struct SearchView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .scrollIndicators(.hidden)
-                .scrollDismissesKeyboard(.interactively)
+                .scrollDismissesKeyboard(.immediately)
                 .background(VesperTheme.pageBackground.ignoresSafeArea())
                 .onChange(of: router.scrollToTopSignal) { _, _ in
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
@@ -114,6 +117,9 @@ struct SearchView: View {
             } else {
                 loader.queryChanged(newValue)
             }
+        }
+        .task(id: trimmedQuery) {
+            await searchVideos()
         }
         .task(id: searchConfigKey) {
             if trimmedQuery.isEmpty {
@@ -262,17 +268,22 @@ struct SearchView: View {
 
     @ViewBuilder
     private func threeSection(layout: VesperLayoutClass) -> some View {
-        let picks = threePicks
+        // One of the three is a video, once there are Picks to take it from.
+        let video = manager.picks.notSeenYet
+        let picks = Array(threePicks.prefix(video == nil ? 3 : 2))
         if !picks.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
                 VesperSectionHeading(title: "Three you haven’t seen")
                 VesperWideCardRow(
-                    items: picks.map { SearchCopy.wideItem($0) },
+                    items: picks.map { SearchCopy.wideItem($0) }
+                        + [video?.wideItem(eyebrow: "Video")].compactMap { $0 },
                     layout: layout,
                     imageAspectRatio: 16.0 / 9.0
                 ) { item in
                     if let title = picks.first(where: { TitleIdentity(title: $0).key == item.id }) {
                         router.push(title)
+                    } else if let video {
+                        router.path.append(.pick(video))
                     }
                 }
             }
@@ -283,32 +294,31 @@ struct SearchView: View {
 
     @ViewBuilder
     private func activeContent(layout: VesperLayoutClass, width: CGFloat) -> some View {
-        if !loader.results.isEmpty {
+        if !loader.results.isEmpty || !videos.isEmpty {
             filterRow
                 .padding(.top, layout == .landscape ? 20 : 24)
 
-            if filteredResults.isEmpty {
-                emptySection(layout: layout)
-                    .padding(.top, layout == .landscape ? 30 : 36)
-                threeSection(layout: layout)
-                    .padding(.top, 56)
-            } else {
-                resultsSection(layout: layout, width: width)
-                    .padding(.top, layout == .landscape ? 30 : 36)
+            VStack(alignment: .leading, spacing: layout == .landscape ? 40 : 44) {
+                if filter == .videos {
+                    if videos.isEmpty {
+                        emptySection(layout: layout)
+                    } else {
+                        videosSection(videos, layout: layout, width: width)
+                    }
+                } else if !filteredResults.isEmpty {
+                    resultsSection(layout: layout, width: width)
+                } else {
+                    titlesMissingSection(layout: layout)
+                    if filter == .all { videosSection(videos, layout: layout, width: width) }
+                }
             }
+            .padding(.top, layout == .landscape ? 30 : 36)
         } else if let errorMessage = loader.errorMessage {
             errorSection(layout: layout, errorMessage: errorMessage)
                 .padding(.top, layout == .landscape ? 48 : 52)
         } else if loader.isSearching || !loader.hasCompleted {
-            HStack(spacing: 10) {
-                ProgressView()
-                    .tint(VesperTheme.accent)
-                Text("Searching…")
-                    .font(.system(size: 15))
-                    .foregroundStyle(VesperTheme.onDarkSecondary)
-            }
-            .padding(.top, 36)
-            .accessibilityElement(children: .combine)
+            searchingLine
+                .padding(.top, 36)
         } else if loader.hasCompleted {
             if loader.tmdbUnavailable {
                 unavailableSection(
@@ -324,6 +334,58 @@ struct SearchView: View {
                     .padding(.top, layout == .landscape ? 94 : 90)
             }
         }
+    }
+
+    /// Videos were found. Films and series are still being looked for, did not
+    /// answer, or there are none.
+    @ViewBuilder
+    private func titlesMissingSection(layout: VesperLayoutClass) -> some View {
+        if let errorMessage = loader.errorMessage {
+            errorSection(layout: layout, errorMessage: errorMessage)
+        } else if loader.isSearching || !loader.hasCompleted {
+            searchingLine
+        } else if loader.tmdbUnavailable, loader.results.isEmpty {
+            errorSection(layout: layout, errorMessage: "TMDB did not answer")
+        } else if filter != .all {
+            emptySection(layout: layout)
+        }
+    }
+
+    private var searchingLine: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .tint(VesperTheme.accent)
+            Text("Searching…")
+                .font(.system(size: 15))
+                .foregroundStyle(VesperTheme.onDarkSecondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func videosSection(_ videos: [PickVideo], layout: VesperLayoutClass, width: CGFloat) -> some View {
+        if !videos.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                VesperSectionHeading(title: "Videos")
+                resultsGrid(layout: layout) {
+                    ForEach(videos) { video in
+                        Button {
+                            openVideo(video)
+                        } label: {
+                            SearchVideoResultCard(video: video)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu { PickMenu(video: video) }
+                    }
+                }
+            }
+        }
+    }
+
+    /// How many small cards stand side by side.
+    private func columnCount(layout: VesperLayoutClass, width: CGFloat) -> Int {
+        let (minimum, spacing) = smallCard(layout)
+        return max(1, Int((width + spacing) / (minimum + spacing)))
     }
 
     private var filterRow: some View {
@@ -375,10 +437,8 @@ struct SearchView: View {
                 }
 
                 let rest = Array(results.dropFirst(1 + beside.count))
-                if !rest.isEmpty {
-                    smallResultsGrid(rest, layout: layout, width: width)
-                        .padding(.top, 10)
-                }
+                videosAndMore(rest, layout: layout, width: width)
+                    .padding(.top, 10)
             } else if let featured = results.first {
                 Button {
                     openTitle(featured)
@@ -388,20 +448,52 @@ struct SearchView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(featured.name), \(SearchCopy.facts(featured))")
 
-                let rest = Array(results.dropFirst())
-                if !rest.isEmpty {
-                    smallResultsGrid(rest, layout: layout, width: width)
+                let columns = columnCount(layout: layout, width: width)
+                let firstRow = Array(results.dropFirst().prefix(columns))
+                if !firstRow.isEmpty {
+                    smallResultsGrid(firstRow, layout: layout)
                         .padding(.top, 8)
                 }
+                videosAndMore(Array(results.dropFirst(1 + firstRow.count)), layout: layout, width: width)
+                    .padding(.top, 10)
             }
         }
     }
 
-    private func smallResultsGrid(_ results: [Title], layout: VesperLayoutClass, width: CGFloat) -> some View {
-        let minimum: CGFloat = layout == .portrait ? 200 : (layout == .compact ? 140 : 240)
-        let spacing: CGFloat = layout == .portrait ? 17 : (layout == .compact ? 14 : 22)
+    /// One row of videos high up on the page, then the other Titles.
+    @ViewBuilder
+    private func videosAndMore(_ rest: [Title], layout: VesperLayoutClass, width: CGFloat) -> some View {
+        let row = filter == .all ? Array(videos.prefix(columnCount(layout: layout, width: width))) : []
+        VStack(alignment: .leading, spacing: 36) {
+            videosSection(row, layout: layout, width: width)
+            if !rest.isEmpty {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !row.isEmpty { VesperSectionHeading(title: "More films and series") }
+                    smallResultsGrid(rest, layout: layout)
+                }
+            }
+        }
+        .padding(.top, row.isEmpty ? 0 : 16)
+    }
+
+    private func smallCard(_ layout: VesperLayoutClass) -> (minimum: CGFloat, spacing: CGFloat) {
+        switch layout {
+        case .landscape: return (240, 22)
+        case .portrait: return (200, 17)
+        case .compact: return (140, 14)
+        }
+    }
+
+    private func resultsGrid<Content: View>(
+        layout: VesperLayoutClass, @ViewBuilder content: () -> Content
+    ) -> some View {
+        let (minimum, spacing) = smallCard(layout)
         let columns = [GridItem(.adaptive(minimum: minimum, maximum: 300), spacing: spacing, alignment: .top)]
-        return LazyVGrid(columns: columns, alignment: .leading, spacing: 24) {
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: 24, content: content)
+    }
+
+    private func smallResultsGrid(_ results: [Title], layout: VesperLayoutClass) -> some View {
+        resultsGrid(layout: layout) {
             ForEach(results) { title in
                 Button {
                     openTitle(title)
@@ -424,7 +516,7 @@ struct SearchView: View {
         if let copy = SearchEmptyStateBuilder.copy(
             query: trimmedQuery,
             filter: filter,
-            totalResultCount: loader.results.count,
+            totalResultCount: loader.results.count + videos.count,
             isOffline: loader.failureIsOffline,
             errorMessage: nil,
             suggestion: suggestion
@@ -498,6 +590,28 @@ struct SearchView: View {
         filter = .all
         loader.clear()
         isFieldFocused = true
+    }
+
+    private func searchVideos() async {
+        let term = trimmedQuery
+        guard !term.isEmpty else {
+            videos = []
+            videosQuery = ""
+            return
+        }
+        guard term != videosQuery else { return }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        guard !Task.isCancelled else { return }
+        let found = await container.picks.search(term)
+        guard !Task.isCancelled else { return }
+        videos = found
+        videosQuery = term
+    }
+
+    private func openVideo(_ video: PickVideo) {
+        let term = trimmedQuery
+        Task { try? await manager.recordRecentSearch(term) }
+        router.path.append(.pick(video))
     }
 
     private func openTitle(_ title: Title) {

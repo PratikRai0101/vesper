@@ -27,27 +27,63 @@ struct ContinueWatchingEntry: Identifiable, Hashable {
 /// 16:9 horizontal shelf of unfinished Watch Progress for the active Profile.
 struct ContinueWatchingRow: View {
     let entries: [ContinueWatchingEntry]
+    /// Videos from Picks that were stopped partway.
+    var videos: [StartedPick] = []
     /// The entry whose Stream is being looked for.
     let startingID: String?
     var cardWidth: CGFloat = 256
     let onPlay: (ContinueWatchingEntry) -> Void
     let onHold: (ContinueWatchingEntry) -> Void
 
+    private enum Item: Identifiable {
+        case title(ContinueWatchingEntry)
+        case video(StartedPick)
+
+        var id: String {
+            switch self {
+            case .title(let entry): return entry.id
+            case .video(let video): return "video:\(video.id)"
+            }
+        }
+
+        var date: Date {
+            switch self {
+            case .title(let entry): return entry.progress.updatedAt
+            case .video(let video): return video.date
+            }
+        }
+    }
+
+    /// Whatever was watched last comes first. Titles keep their own order.
+    private var items: [Item] {
+        var result = entries.map(Item.title)
+        for video in videos {
+            let index = result.firstIndex { $0.date < video.date } ?? result.endIndex
+            result.insert(.video(video), at: index)
+        }
+        return result
+    }
+
     var body: some View {
-        if !entries.isEmpty {
+        if !entries.isEmpty || !videos.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
                 VesperSectionHeading(title: "Continue Watching")
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 16) {
-                        ForEach(entries) { entry in
-                            ContinueWatchingCard(
-                                entry: entry,
-                                width: cardWidth,
-                                isStarting: startingID == entry.id,
-                                onPlay: { onPlay(entry) },
-                                onHold: { onHold(entry) }
-                            )
+                        ForEach(items) { item in
+                            switch item {
+                            case .title(let entry):
+                                ContinueWatchingCard(
+                                    entry: entry,
+                                    width: cardWidth,
+                                    isStarting: startingID == entry.id,
+                                    onPlay: { onPlay(entry) },
+                                    onHold: { onHold(entry) }
+                                )
+                            case .video(let started):
+                                StartedPickCard(started: started, width: cardWidth)
+                            }
                         }
                     }
                     .padding(.vertical, 2)
@@ -57,6 +93,35 @@ struct ContinueWatchingRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+private struct StartedPickCard: View {
+    @Environment(AppContainer.self) private var container
+    @Environment(AppRouter.self) private var router
+    let started: StartedPick
+    let width: CGFloat
+
+    var body: some View {
+        Button {
+            router.path.append(.pickPlayer(started.video))
+        } label: {
+            VesperLandscapeCard(
+                imageURL: started.video.cardArtworkURLs.first,
+                title: started.video.title,
+                subtitle: started.label,
+                progress: started.fraction,
+                width: width
+            )
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            PickMenu(video: started.video)
+            Button("Remove from this row", systemImage: "xmark", role: .destructive) {
+                container.picks.forgetPosition(of: started.video)
+            }
+        }
+        .accessibilityHint("Plays right away. Touch and hold for more options.")
     }
 }
 

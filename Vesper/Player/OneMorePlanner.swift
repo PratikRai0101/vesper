@@ -5,6 +5,7 @@ struct OneMoreItem: Identifiable, Equatable {
     enum Target: Equatable {
         case episode(Episode)
         case title(Title)
+        case video(PickVideo)
     }
 
     let id: String
@@ -16,7 +17,7 @@ struct OneMoreItem: Identifiable, Equatable {
 }
 
 /// Chooses what to offer after the end: the next Episode, then something like
-/// what just ended, then tonight's picks. Never more than three, and never
+/// what just ended, then tonight's picks, and a video from Picks last. Never more than three, and never
 /// something already watched.
 enum OneMorePlanner {
     static func plan(
@@ -24,6 +25,7 @@ enum OneMorePlanner {
         nextEpisode: Episode?,
         similar: [Title],
         tonight: [TonightPick],
+        video: PickVideo? = nil,
         watchedKeys: Set<String>
     ) -> [OneMoreItem] {
         var items: [OneMoreItem] = []
@@ -35,7 +37,7 @@ enum OneMorePlanner {
 
         func add(_ title: Title, label: String) {
             let key = TitleIdentity(title: title).key
-            guard items.count < 3, !used.contains(key) else { return }
+            guard items.count < (video == nil ? 3 : 2), !used.contains(key) else { return }
             used.insert(key)
             items.append(item(for: title, label: label))
         }
@@ -50,6 +52,16 @@ enum OneMorePlanner {
         for title in ordered.prefix(nextEpisode == nil ? 2 : 1) { add(title, label: "Same mood") }
         for pick in picks { add(pick.title, label: pick.eyebrow) }
         for title in ordered { add(title, label: "Same mood") }
+        if let video {
+            items.append(OneMoreItem(
+                id: PickVideo.wideID(video.id),
+                label: "From Picks",
+                name: video.title,
+                detail: video.seconds.map(PickLength.text),
+                imageURL: video.cardArtworkURLs.first,
+                target: .video(video)
+            ))
+        }
         return items
     }
 

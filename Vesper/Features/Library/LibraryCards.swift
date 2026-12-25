@@ -28,14 +28,7 @@ struct LibraryPosterCard: View {
             }
             .overlay(alignment: .topTrailing) {
                 if summary.status == .watched {
-                    ZStack {
-                        Circle().fill(Color.black)
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                    .frame(width: 28, height: 28)
-                    .padding(10)
+                    LibraryWatchedTick()
                 }
             }
 
@@ -79,8 +72,8 @@ enum LibraryThreeCopy {
 
 struct LibraryEmptyState: View {
     let layout: VesperLayoutClass
-    let startPicks: [Title]
-    let onSelect: (Title) -> Void
+    let startPicks: [VesperWideCardItem]
+    let onSelect: (VesperWideCardItem) -> Void
 
     private var topPadding: CGFloat {
         switch layout {
@@ -118,14 +111,11 @@ struct LibraryEmptyState: View {
                 VStack(alignment: .leading, spacing: 14) {
                     VesperSectionHeading(title: "Three to start with")
                     VesperWideCardRow(
-                        items: startPicks.map { SearchCopy.wideItem($0) },
+                        items: startPicks,
                         layout: layout,
-                        imageAspectRatio: 16.0 / 9.0
-                    ) { item in
-                        if let title = startPicks.first(where: { TitleIdentity(title: $0).key == item.id }) {
-                            onSelect(title)
-                        }
-                    }
+                        imageAspectRatio: 16.0 / 9.0,
+                        onSelect: onSelect
+                    )
                 }
                 .padding(.top, sectionGap)
             }

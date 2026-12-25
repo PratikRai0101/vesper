@@ -157,6 +157,15 @@ struct SearchSmallResultCard: View {
     }
 }
 
+/// The same for a video: "LEMMiNO · 29 min" underneath.
+struct SearchVideoResultCard: View {
+    let video: PickVideo
+
+    var body: some View {
+        VesperLandscapeCard(imageURL: video.cardArtworkURLs.first, title: video.title, subtitle: video.subline)
+    }
+}
+
 // MARK: - Empty and unavailable states
 
 struct SearchEmptyStateView: View {

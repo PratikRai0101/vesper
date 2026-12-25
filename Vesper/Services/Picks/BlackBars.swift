@@ -9,6 +9,12 @@ enum BlackBars {
         url?.host?.lowercased() == "i.ytimg.com"
     }
 
+    /// Every video has the small still, not every one the large ones.
+    static func smallerStill(for url: URL) -> URL? {
+        guard applies(to: url), url.lastPathComponent != "mqdefault.jpg" else { return nil }
+        return url.deletingLastPathComponent().appendingPathComponent("mqdefault.jpg")
+    }
+
     static func trimmed(_ image: UIImage) -> UIImage {
         guard let picture = image.cgImage, let rect = content(of: picture),
               let cut = picture.cropping(to: rect) else { return image }

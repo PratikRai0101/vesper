@@ -15,7 +15,7 @@ struct LibraryView: View {
     @FocusState private var landscapeSearchFocused: Bool
 
     @State private var summaries: [LibraryItemSummary] = []
-    @State private var displayed: [LibraryItemSummary] = []
+    @State private var displayed: [LibraryEntry] = []
     @State private var genreOptions: [String] = []
     @State private var isLoading = true
     @State private var loadGeneration = 0
@@ -57,7 +57,8 @@ struct LibraryView: View {
             sort.rawValue,
             genreFilter ?? "",
             searchText,
-            String(summaries.count)
+            String(summaries.count),
+            videos.map { "\($0.id) \($0.label)" }.joined(separator: ",")
         ].joined(separator: "|")
     }
 
@@ -73,8 +74,10 @@ struct LibraryView: View {
     }
 
     private var isLibraryEmpty: Bool {
-        manager.activeProfileState.library.isEmpty
+        manager.activeProfileState.library.isEmpty && manager.picks.saved.isEmpty
     }
+
+    private var videos: [LibraryVideo] { LibraryVideo.all(in: manager.picks) }
 
     private var startPicks: [Title] {
         LibraryThreePlanner.threeToStartWith(
@@ -85,7 +88,7 @@ struct LibraryView: View {
     }
 
     private var canSurprise: Bool {
-        summaries.contains { $0.status != .watched }
+        summaries.contains { $0.status != .watched } || videos.contains { $0.status != .watched }
     }
 
     private var hasActiveFilters: Bool {
@@ -109,8 +112,17 @@ struct LibraryView: View {
                             .id("library-top")
 
                         if isLibraryEmpty {
-                            LibraryEmptyState(layout: layout, startPicks: startPicks) { title in
-                                router.push(title)
+                            let titles = startPicks, video = manager.picks.notSeenYet
+                            LibraryEmptyState(
+                                layout: layout,
+                                startPicks: titles.prefix(video == nil ? 3 : 2).map { SearchCopy.wideItem($0) }
+                                    + [video?.wideItem(eyebrow: "Video")].compactMap { $0 }
+                            ) { item in
+                                if let title = titles.first(where: { TitleIdentity(title: $0).key == item.id }) {
+                                    router.push(title)
+                                } else if let video {
+                                    router.path.append(.pick(video))
+                                }
                             }
                         } else {
                             libraryContent(
@@ -226,17 +238,22 @@ struct LibraryView: View {
 
     @ViewBuilder
     private func threeSection(layout: VesperLayoutClass) -> some View {
-        let picks = threeSession.picks
-        if !picks.isEmpty {
+        // A saved video takes the third place while one is waiting.
+        let video = manager.picks.savedForLater
+        let picks = Array(threeSession.picks.prefix(video == nil ? 3 : 2))
+        if !picks.isEmpty || video != nil {
             VStack(alignment: .leading, spacing: 14) {
                 VesperSectionHeading(title: "Three you saved for later")
                 VesperWideCardRow(
-                    items: picks.map { LibraryThreeCopy.item($0) },
+                    items: picks.map { LibraryThreeCopy.item($0) }
+                        + [video?.wideItem(eyebrow: "From Picks")].compactMap { $0 },
                     layout: layout,
                     imageAspectRatio: layout == .landscape ? 352.0 / 180.0 : 16.0 / 9.0
                 ) { item in
                     if let pick = picks.first(where: { $0.identityKey == item.id }) {
                         router.push(pick.title)
+                    } else if let video {
+                        router.path.append(.pick(video))
                     }
                 }
             }
@@ -257,7 +274,7 @@ struct LibraryView: View {
         let columnCount = sizing.columns
         let gap = sizing.gap
 
-        if isLoading && summaries.isEmpty {
+        if isLoading && displayed.isEmpty {
             HStack(spacing: 10) {
                 ProgressView().tint(VesperTheme.accent)
                 Text("Loading your Library…")
@@ -270,8 +287,10 @@ struct LibraryView: View {
             VStack(spacing: 12) {
                 VesperEmptyState(
                     systemImage: "line.3.horizontal.decrease.circle",
-                    title: "No Titles match your filters",
-                    message: "Your Library has \(summaries.count) \(summaries.count == 1 ? "Title" : "Titles") saved. Clear the filters or try a different search.",
+                    title: kindFilter == .videos && videos.isEmpty ? "No videos saved yet" : "Nothing matches your filters",
+                    message: kindFilter == .videos && videos.isEmpty
+                        ? "Tap + on a video in Picks and it waits here."
+                        : "You saved \(savedCount). Clear the filters or try a different search.",
                     actionTitle: "Reset filters",
                     action: { resetFilters() }
                 )
@@ -283,33 +302,63 @@ struct LibraryView: View {
                 count: columnCount
             )
             LazyVGrid(columns: columns, alignment: .leading, spacing: 30) {
-                ForEach(displayed) { summary in
-                    Button {
-                        open(summary)
-                    } label: {
-                        LibraryPosterCard(summary: summary)
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button {
-                            router.push(summary.item.title)
-                        } label: {
-                            Label("Details", systemImage: "info.circle")
-                        }
-                        if summary.status != .watched {
-                            Button {
-                                markWatched(summary.item.title)
-                            } label: {
-                                Label("Mark watched", systemImage: "checkmark.circle")
-                            }
-                        }
-                        Button(role: .destructive) {
-                            removeFromLibrary(summary.item)
-                        } label: {
-                            Label("Remove from Library", systemImage: "trash")
-                        }
+                ForEach(displayed) { entry in
+                    switch entry {
+                    case .title(let summary): titlePoster(summary)
+                    case .video(let item): videoPoster(item)
                     }
                 }
+            }
+        }
+    }
+
+    private var savedCount: String {
+        let titles = "\(summaries.count) \(summaries.count == 1 ? "Title" : "Titles")"
+        let videos = "\(videos.count) \(videos.count == 1 ? "video" : "videos")"
+        if self.videos.isEmpty { return titles }
+        return summaries.isEmpty ? videos : "\(titles) and \(videos)"
+    }
+
+    private func titlePoster(_ summary: LibraryItemSummary) -> some View {
+        Button {
+            open(summary)
+        } label: {
+            LibraryPosterCard(summary: summary)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                router.push(summary.item.title)
+            } label: {
+                Label("Details", systemImage: "info.circle")
+            }
+            if summary.status != .watched {
+                Button {
+                    markWatched(summary.item.title)
+                } label: {
+                    Label("Mark watched", systemImage: "checkmark.circle")
+                }
+            }
+            Button(role: .destructive) {
+                removeFromLibrary(summary.item)
+            } label: {
+                Label("Remove from Library", systemImage: "trash")
+            }
+        }
+    }
+
+    private func videoPoster(_ item: LibraryVideo) -> some View {
+        Button {
+            router.path.append(.pick(item.video))
+        } label: {
+            LibraryVideoCard(item: item)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button("Play", systemImage: "play") { router.path.append(.pickPlayer(item.video)) }
+            Button("Details", systemImage: "info.circle") { router.path.append(.pick(item.video)) }
+            Button("Remove from Library", systemImage: "trash", role: .destructive) {
+                container.picks.setSaved(false, item.video)
             }
         }
     }
@@ -319,9 +368,9 @@ struct LibraryView: View {
     private func loadLibrary() async {
         guard let profileID = manager.activeProfileID else {
             summaries = []
-            displayed = []
             genreOptions = []
             isLoading = false
+            refreshDisplayed()
             return
         }
         loadGeneration += 1
@@ -332,9 +381,9 @@ struct LibraryView: View {
 
         if items.isEmpty {
             summaries = []
-            displayed = []
             genreOptions = []
             isLoading = false
+            refreshDisplayed()
             return
         }
         if summaries.isEmpty {
@@ -417,7 +466,15 @@ struct LibraryView: View {
             genre: genreFilter,
             searchText: searchText
         )
-        displayed = LibraryIntelligence.sort(filtered, by: sort)
+        displayed = LibraryMix.entries(
+            titles: LibraryIntelligence.sort(filtered, by: sort),
+            videos: videos,
+            kind: kindFilter,
+            status: statusFilter,
+            genre: genreFilter,
+            searchText: searchText,
+            sort: sort
+        )
     }
 
     private func prioritizedSeriesTitles(from items: [LibraryItem], state: ProfileState) -> [Title] {
@@ -452,7 +509,7 @@ struct LibraryView: View {
 
     private func refreshThree() {
         let state = manager.activeProfileState
-        let fresh = LibraryThreePlanner.plan(state: state)
+        let fresh = LibraryThreePlanner.plan(state: state, count: state.picks.savedForLater == nil ? 3 : 2)
         threeSession.update(
             fresh: fresh,
             libraryIdentities: Set(state.library.map { TitleIdentity(title: $0.title).key }),
@@ -467,6 +524,13 @@ struct LibraryView: View {
     }
 
     private func surpriseMe() {
+        // Every waiting Title and video has the same chance to be the kind.
+        let waiting = videos.filter { $0.status != .watched }
+        let titleCount = summaries.filter { $0.status != .watched }.count
+        if Int.random(in: 0..<max(1, waiting.count + titleCount)) >= titleCount, let video = waiting.randomElement() {
+            router.path.append(.pick(video.video))
+            return
+        }
         guard let pick = LibraryIntelligence.surprisePick(
             summaries: summaries,
             randomUnit: Double.random(in: 0..<1)

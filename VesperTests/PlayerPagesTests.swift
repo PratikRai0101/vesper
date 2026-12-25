@@ -136,6 +136,22 @@ final class PlayerPagesTests: XCTestCase {
         XCTAssertEqual(items.map(\.label), ["Same mood", "Same mood", "New to you"])
     }
 
+    func testAVideoFromPicksTakesTheLastPlace() {
+        let video = PickVideo(id: "v", title: "V", channelID: "c", channelName: "C", theme: .soloTrips, seconds: 780)
+        let items = OneMorePlanner.plan(
+            finished: movie(1, "Spring"),
+            nextEpisode: nil,
+            similar: [movie(2, "Two"), movie(3, "Three"), movie(4, "Four")],
+            tonight: [],
+            video: video,
+            watchedKeys: []
+        )
+        XCTAssertEqual(items.map(\.name), ["Two", "Three", "V"])
+        XCTAssertEqual(items.last?.label, "From Picks")
+        XCTAssertEqual(items.last?.detail, "13 min")
+        XCTAssertEqual(items.last?.target, .video(video))
+    }
+
     func testAfterAnEpisodeTheNextOneComesFirstAndNothingRepeats() {
         let series = Title(tmdbID: 7, name: "Show", kind: .series, backdropPath: "/s.jpg")
         let next = Episode(titleID: series.id, seasonNumber: 2, episodeNumber: 4, name: " ", runtimeMinutes: 41)
