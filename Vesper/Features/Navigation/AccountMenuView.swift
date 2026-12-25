@@ -64,14 +64,24 @@ struct AccountMenuModel: Equatable {
 // MARK: - Avatar
 
 struct VesperProfileAvatar: View {
-    let profile: Profile?
+    let avatarSymbol: String?
     var size: CGFloat = 44
+
+    init(profile: Profile?, size: CGFloat = 44) {
+        self.avatarSymbol = profile?.avatarSymbol
+        self.size = size
+    }
+
+    init(symbol: String?, size: CGFloat = 44) {
+        self.avatarSymbol = symbol
+        self.size = size
+    }
 
     var body: some View {
         ZStack {
             Circle()
                 .fill(VesperTheme.surfaceElevated)
-            Image(systemName: profile?.avatarSymbol ?? "person.crop.circle")
+            Image(systemName: avatarSymbol ?? "person.crop.circle")
                 .font(.system(size: size * 0.44, weight: .medium))
                 .foregroundStyle(VesperTheme.accent)
         }
@@ -172,7 +182,7 @@ struct AccountMenuView: View {
         } label: {
             HStack(spacing: 14) {
                 VesperProfileAvatar(
-                    profile: container.profileManager.profiles.first { $0.id == item.id },
+                    symbol: item.avatarSymbol,
                     size: 44
                 )
                 VStack(alignment: .leading, spacing: 2) {
