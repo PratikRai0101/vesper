@@ -31,13 +31,9 @@ final class NavigationStateTests: XCTestCase {
 
     // MARK: - AppDestination
 
-    func testBarTabsLeavePicksOutButKeepEveryReachableTab() {
-        XCTAssertFalse(AppDestination.showsPicksInBar)
-        XCTAssertEqual(AppDestination.barTabs, [.home, .library, .downloads])
-        XCTAssertFalse(AppDestination.barTabs.contains(.picks))
-        XCTAssertTrue(AppDestination.allCases.contains(.picks))
+    func testBarTabsAreTheFourPages() {
+        XCTAssertEqual(AppDestination.barTabs.map(\.title), ["Home", "Picks", "Library", "Downloads"])
         XCTAssertTrue(AppDestination.barTabs.allSatisfy(\.isTab))
-        XCTAssertEqual(AppDestination.barTabs.map(\.title), ["Home", "Library", "Downloads"])
     }
 
     func testRouterStartsOnHomeWithNoPath() {
@@ -133,12 +129,13 @@ final class NavigationStateTests: XCTestCase {
         XCTAssertTrue(router.showsTopBar)
     }
 
-    func testPicksCannotBeOpenedWhileHidden() {
+    func testPicksOpenLikeAnyOtherTab() {
         let router = AppRouter()
+        router.path = [.sources]
         router.open(.picks)
-        XCTAssertEqual(router.selection, .home)
+        XCTAssertEqual(router.selection, .picks)
         XCTAssertTrue(router.path.isEmpty)
-        XCTAssertEqual(router.scrollToTopSignal, 0)
+        XCTAssertTrue(router.showsTopBar)
     }
 
     // MARK: - Account menu model

@@ -165,7 +165,7 @@ final class VesperImageCache: @unchecked Sendable {
         )
 
         if let cachedResponse = diskCache.cachedResponse(for: request) {
-            if let image = await Self.decodeImage(from: cachedResponse.data) {
+            if let image = await Self.decodeImage(from: cachedResponse.data, url: url) {
                 guard !Task.isCancelled else { return nil }
                 storeInMemory(image, for: key)
                 return image
@@ -200,7 +200,7 @@ final class VesperImageCache: @unchecked Sendable {
             guard let url = request.url, !data.isEmpty else {
                 return .failure
             }
-            guard let image = await Self.decodeImage(from: data) else {
+            guard let image = await Self.decodeImage(from: data, url: url) else {
                 return .failure
             }
             guard !Task.isCancelled else { return .failure }
@@ -232,8 +232,9 @@ final class VesperImageCache: @unchecked Sendable {
         memoryCache.setObject(image, forKey: key, cost: Self.cost(of: image))
     }
 
-    private static func decodeImage(from data: Data) async -> UIImage? {
-        guard let image = UIImage(data: data) else { return nil }
+    private static func decodeImage(from data: Data, url: URL) async -> UIImage? {
+        guard var image = UIImage(data: data) else { return nil }
+        if BlackBars.applies(to: url) { image = BlackBars.trimmed(image) }
         // Forces off-main-thread bitmapping so SwiftUI never decodes during a scroll frame.
         // `byPreparingForDisplay()` finishes on a background queue; we only return once the
         // display-ready bitmap exists, so the main thread never pays decode cost.

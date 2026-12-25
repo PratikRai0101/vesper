@@ -144,6 +144,7 @@ final class AppContainer {
     let webPageLinks: WebPageLinks
     let playbackLog: PlaybackLog
     let skipSegmentResolver: SkipSegmentResolver
+    let picks: PicksModel
     private(set) var syncCoordinator: SyncCoordinator
 
     private(set) var activePlayerController: PlayerController?
@@ -306,6 +307,7 @@ final class AppContainer {
         self.webPageLinks = WebPageLinks(directory: store.baseDirectory)
         self.playbackLog = PlaybackLog(directory: store.baseDirectory)
         self.skipSegmentResolver = skipSegmentResolver
+        self.picks = PicksModel(manager: manager)
         self.syncCoordinator = coordinator
         self.trackerConfiguration = config
         self.networkPathObserver = networkPathObserver ?? .shared

@@ -25,6 +25,9 @@ public struct ProfileState: Codable, Sendable, Equatable {
     public var rememberedStreams: [RememberedStream]
     /// Recent search queries, newest first. Kept on this iPad only, per Profile.
     public var recentSearches: [String]
+    /// Picks from YouTube: today's page, what was watched and the viewer's own
+    /// choices.
+    public var picks: PicksState
 
     static let watchedTitleLimit = 300
     static let recentSearchLimit = 8
@@ -79,7 +82,8 @@ public struct ProfileState: Codable, Sendable, Equatable {
         recommendations: ProfileRecommendationState = ProfileRecommendationState(),
         watchedTitles: [Title] = [],
         rememberedStreams: [RememberedStream] = [],
-        recentSearches: [String] = []
+        recentSearches: [String] = [],
+        picks: PicksState = PicksState()
     ) {
         self.watchProgress = watchProgress
         self.library = library
@@ -87,6 +91,7 @@ public struct ProfileState: Codable, Sendable, Equatable {
         self.watchedTitles = watchedTitles
         self.rememberedStreams = rememberedStreams
         self.recentSearches = recentSearches
+        self.picks = picks
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -96,6 +101,7 @@ public struct ProfileState: Codable, Sendable, Equatable {
         case watchedTitles
         case rememberedStreams
         case recentSearches
+        case picks
     }
 
     /// Backward-compatible decoding: `state.json` files and backups written
@@ -120,6 +126,7 @@ public struct ProfileState: Codable, Sendable, Equatable {
             [String].self,
             forKey: .recentSearches
         )) ?? []
+        self.picks = (try? container.decodeIfPresent(PicksState.self, forKey: .picks)) ?? PicksState()
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -130,6 +137,7 @@ public struct ProfileState: Codable, Sendable, Equatable {
         try container.encode(watchedTitles, forKey: .watchedTitles)
         try container.encode(rememberedStreams, forKey: .rememberedStreams)
         try container.encode(recentSearches, forKey: .recentSearches)
+        try container.encode(picks, forKey: .picks)
     }
 }
 

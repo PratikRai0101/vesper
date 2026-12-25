@@ -28,8 +28,8 @@ public enum ProfileManagerError: Error, LocalizedError, Equatable {
 @Observable
 public final class ProfileManager {
     @ObservationIgnored private let store: LocalStore
-    @ObservationIgnored private var sharedMutationInFlight = false
-    @ObservationIgnored private var sharedMutationWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private let sharedGate = SaveGate()
+    @ObservationIgnored private let profileGate = SaveGate()
 
     public private(set) var profiles: [Profile] = []
     public private(set) var activeProfileID: UUID?
@@ -513,6 +513,22 @@ public final class ProfileManager {
         try? await store.deleteRecommendationCache(profileID: profileID)
     }
 
+    // MARK: - Picks from YouTube
+
+    public var picks: PicksState { activeProfileState.picks }
+
+    /// Changes the Picks of one Profile, the active one unless told otherwise.
+    public func updatePicks(
+        for profileID: UUID? = nil,
+        _ change: (inout PicksState) -> Void
+    ) async throws {
+        try await ensureBootstrapped()
+        guard let profileID = profileID ?? activeProfileID else {
+            throw ProfileManagerError.noActiveProfile
+        }
+        try await mutateProfileState(profileID: profileID) { change(&$0.picks) }
+    }
+
     // MARK: - Shared device-wide state
 
     public func updateSettings(_ settings: AppSettings) async throws {
@@ -622,6 +638,8 @@ public final class ProfileManager {
         profileID: UUID,
         _ transform: (inout ProfileState) -> Void
     ) async throws {
+        await profileGate.enter()
+        defer { profileGate.leave() }
         guard profiles.contains(where: { $0.id == profileID }) else {
             throw ProfileManagerError.profileNotFound
         }
@@ -633,30 +651,35 @@ public final class ProfileManager {
 
     private func mutateSharedState(_ transform: (inout SharedState) -> Void) async throws {
         try await ensureBootstrapped()
-        await acquireSharedMutationLock()
-        defer { releaseSharedMutationLock() }
+        await sharedGate.enter()
+        defer { sharedGate.leave() }
         var state = sharedState
         transform(&state)
         try await store.saveSharedState(state)
         sharedState = state
     }
+}
 
-    private func acquireSharedMutationLock() async {
-        if !sharedMutationInFlight {
-            sharedMutationInFlight = true
+/// Lets one change finish saving before the next one reads, so that two at the
+/// same time never undo each other.
+@MainActor
+private final class SaveGate {
+    private var isBusy = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func enter() async {
+        if !isBusy {
+            isBusy = true
             return
         }
-        await withCheckedContinuation { continuation in
-            sharedMutationWaiters.append(continuation)
-        }
+        await withCheckedContinuation { waiting.append($0) }
     }
 
-    private func releaseSharedMutationLock() {
-        if sharedMutationWaiters.isEmpty {
-            sharedMutationInFlight = false
+    func leave() {
+        if waiting.isEmpty {
+            isBusy = false
         } else {
-            let next = sharedMutationWaiters.removeFirst()
-            next.resume()
+            waiting.removeFirst().resume()
         }
     }
 }

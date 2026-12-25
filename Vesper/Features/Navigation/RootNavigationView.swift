@@ -11,6 +11,10 @@ enum AppRoute: Hashable {
     case profiles
     /// `nil` starts a new Profile.
     case editProfile(UUID?)
+    case pick(PickVideo)
+    case pickPlayer(PickVideo)
+    case tunePicks
+    case picksKnowledge
 }
 
 enum AppDestination: String, CaseIterable, Identifiable, Hashable {
@@ -22,15 +26,9 @@ enum AppDestination: String, CaseIterable, Identifiable, Hashable {
     case sources
     case settings
 
-    /// The Picks page lands in a later task. Keep its slot out of the bar until
-    /// then so an empty page never ships.
-    static let showsPicksInBar = false
-
     /// Text tabs shown in the glass top bar, left to right. Search is the icon
     /// button at the leading end and is handled separately.
-    static var barTabs: [AppDestination] {
-        [.home] + (showsPicksInBar ? [.picks] : []) + [.library, .downloads]
-    }
+    static let barTabs: [AppDestination] = [.home, .picks, .library, .downloads]
 
     var id: String { rawValue }
 
@@ -92,9 +90,6 @@ final class AppRouter {
             path.append(.sources)
         case .settings:
             path.append(.settings(.watching))
-        case .picks:
-            guard AppDestination.showsPicksInBar else { return }
-            selectTab(.picks)
         default:
             selectTab(destination)
         }
@@ -191,6 +186,18 @@ struct RootNavigationView: View {
                                         .hidesNavigationBarKeepingSwipeBack()
                                 case .editProfile(let id):
                                     ProfileEditView(profileID: id)
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .pick(let video):
+                                    PickVideoView(video: video)
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .pickPlayer(let video):
+                                    PickPlayerView(video: video)
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .tunePicks:
+                                    TunePicksView()
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .picksKnowledge:
+                                    PicksKnowledgeView()
                                         .hidesNavigationBarKeepingSwipeBack()
                                 }
                             }
@@ -326,9 +333,7 @@ struct RootNavigationView: View {
         case .settings:
             SettingsView(section: .watching)
         case .picks:
-            // Picks is hidden behind AppDestination.showsPicksInBar until its
-            // page lands in a later task.
-            HomeView()
+            PicksView()
         }
     }
 

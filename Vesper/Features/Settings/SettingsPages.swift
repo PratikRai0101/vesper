@@ -58,6 +58,7 @@ struct WatchingSettings: View {
 
 struct SuggestionSettings: View {
     @Environment(AppContainer.self) private var container
+    @Environment(AppRouter.self) private var router
     @Binding var dialog: SettingsDialog?
 
     var body: some View {
@@ -78,6 +79,12 @@ struct SuggestionSettings: View {
                 note: "Forgets your likes and skips. Your Library and progress stay."
             ) {
                 VesperRowButton(title: "Forget") { dialog = .forget }
+            }
+            SettingsRow(title: "Picks from YouTube", note: "How much of what, and which channels.") {
+                VesperRowButton(title: "Tune") { router.path.append(.tunePicks) }
+            }
+            SettingsRow(title: "What Vesper knows", note: "Everything Picks learned from you, line by line.") {
+                VesperRowButton(title: "See") { router.path.append(.picksKnowledge) }
             }
         }
     }
