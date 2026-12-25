@@ -76,9 +76,10 @@ struct LibraryView: View {
         manager.activeProfileState.library.isEmpty
     }
 
-    private var startPicks: [RankedTitle] {
+    private var startPicks: [Title] {
         LibraryThreePlanner.threeToStartWith(
             rankedPool: recommendations.rankedPool,
+            pickerSuggestions: recommendations.pickerSuggestions,
             state: manager.activeProfileState
         )
     }

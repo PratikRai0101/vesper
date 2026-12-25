@@ -79,7 +79,7 @@ enum LibraryThreeCopy {
 
 struct LibraryEmptyState: View {
     let layout: VesperLayoutClass
-    let startPicks: [RankedTitle]
+    let startPicks: [Title]
     let onSelect: (Title) -> Void
 
     private var topPadding: CGFloat {
@@ -122,8 +122,8 @@ struct LibraryEmptyState: View {
                         layout: layout,
                         imageAspectRatio: 16.0 / 9.0
                     ) { item in
-                        if let ranked = startPicks.first(where: { $0.identity.key == item.id }) {
-                            onSelect(ranked.title)
+                        if let title = startPicks.first(where: { TitleIdentity(title: $0).key == item.id }) {
+                            onSelect(title)
                         }
                     }
                 }

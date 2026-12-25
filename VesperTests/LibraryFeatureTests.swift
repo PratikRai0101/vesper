@@ -289,6 +289,13 @@ final class LibraryFeatureTests: XCTestCase {
             ranked(4, "Coffee Run")
         ]
         let picks = LibraryThreePlanner.threeToStartWith(rankedPool: pool, state: state)
-        XCTAssertEqual(picks.map(\.title.name), ["Spring", "Sintel", "Coffee Run"])
+        XCTAssertEqual(picks.map(\.name), ["Spring", "Sintel", "Coffee Run"])
+
+        let cold = LibraryThreePlanner.threeToStartWith(
+            rankedPool: [],
+            pickerSuggestions: [movie(9, "Cold One"), movie(10, "Cold Two")],
+            state: state
+        )
+        XCTAssertEqual(cold.map(\.name), ["Cold One", "Cold Two"])
     }
 }

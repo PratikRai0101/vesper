@@ -90,6 +90,26 @@ enum LibraryThreePlanner {
             TitleIdentity(title: item.title).key
         }
 
+        let history = completionHistory(state: state, items: items)
+        // "Saved for later" means what is still waiting to be watched: prefer
+        // Titles with no progress at all, and only fall back to started or
+        // finished ones when there are fewer than three not started.
+        let notStarted = items.filter {
+            let identity = key($0)
+            return !history.finishedKeys.contains(identity) && !history.startedKeys.contains(identity)
+        }
+        let pool: [LibraryItem]
+        if notStarted.count >= 3 {
+            pool = notStarted
+        } else {
+            let started = items.filter {
+                let identity = key($0)
+                return history.startedKeys.contains(identity) && !history.finishedKeys.contains(identity)
+            }
+            let finished = items.filter { history.finishedKeys.contains(key($0)) }
+            pool = notStarted + started + finished
+        }
+
         var picks: [LibraryThreePick] = []
         var used = Set<String>()
 
@@ -106,7 +126,7 @@ enum LibraryThreePlanner {
         }
 
         // 1. Saved the longest: earliest addedAt, first in the Library on ties.
-        if let oldest = remaining(items, used: used).enumerated().min(by: { lhs, rhs in
+        if let oldest = remaining(pool, used: used).enumerated().min(by: { lhs, rhs in
             if lhs.element.addedAt != rhs.element.addedAt {
                 return lhs.element.addedAt < rhs.element.addedAt
             }
@@ -115,34 +135,36 @@ enum LibraryThreePlanner {
             append(oldest, reason: .savedLongest)
         }
 
-        // 2. Most like what you finish: best genre overlap with finished Titles.
-        let finishedGenres = genreAffinity(state: state)
-        if picks.count < 3, !finishedGenres.isEmpty {
-            var best: (item: LibraryItem, score: Double, offset: Int)?
-            for (offset, item) in remaining(items, used: used).enumerated() {
+        // 2. Most like what you finish: best genre overlap with finished
+        // Titles, among Titles that are not themselves finished.
+        if picks.count < 3, !history.genreWeights.isEmpty {
+            var best: LibraryItem?
+            var bestScore = 0.0
+            for item in remaining(pool, used: used)
+            where !history.finishedKeys.contains(key(item)) {
                 var score = 0.0
                 for genre in item.title.genres {
-                    score += finishedGenres[genre.lowercased()] ?? 0
+                    score += history.genreWeights[genre.lowercased()] ?? 0
                 }
                 guard score > 0 else { continue }
-                if let current = best {
-                    if score > current.score
-                        || (score == current.score
-                            && (item.title.rating ?? 0) > (current.item.title.rating ?? 0)) {
-                        best = (item, score, offset)
+                if let current = best, bestScore >= score {
+                    if score == bestScore,
+                       (item.title.rating ?? 0) > (current.title.rating ?? 0) {
+                        best = item
                     }
                 } else {
-                    best = (item, score, offset)
+                    best = item
+                    bestScore = score
                 }
             }
             if let best {
-                append(best.item, reason: .mostLikeWhatYouFinish)
+                append(best, reason: .mostLikeWhatYouFinish)
             }
         }
 
         // 3. The shortest remaining Title with a known runtime.
         if picks.count < 3 {
-            let withRuntime = remaining(items, used: used).filter {
+            let withRuntime = remaining(pool, used: used).filter {
                 ($0.title.runtimeMinutes ?? 0) > 0
             }
             if let shortest = withRuntime.min(by: { lhs, rhs in
@@ -157,7 +179,7 @@ enum LibraryThreePlanner {
 
         // 4. Fill from the newest saves; each is the newest remaining Title.
         while picks.count < 3 {
-            let remainingItems = remaining(items, used: used)
+            let remainingItems = remaining(pool, used: used)
             guard let newest = remainingItems.max(by: { $0.addedAt < $1.addedAt }) else { break }
             append(newest, reason: .justAdded)
         }
@@ -169,10 +191,21 @@ enum LibraryThreePlanner {
     /// same exclusions as Search so nothing already saved or watched appears.
     static func threeToStartWith(
         rankedPool: [RankedTitle],
+        pickerSuggestions: [Title] = [],
         state: ProfileState,
         limit: Int = 3
-    ) -> [RankedTitle] {
-        SearchThreePlanner.threeYouHaventSeen(from: rankedPool, state: state, limit: limit)
+    ) -> [Title] {
+        let ranked = SearchThreePlanner.threeYouHaventSeen(
+            from: rankedPool,
+            state: state,
+            limit: limit
+        )
+        if !ranked.isEmpty { return ranked.map(\.title) }
+        return SearchThreePlanner.threeYouHaventSeen(
+            from: pickerSuggestions,
+            state: state,
+            limit: limit
+        )
     }
 
     private static func remaining(
@@ -182,11 +215,21 @@ enum LibraryThreePlanner {
         items.filter { !used.contains(TitleIdentity(title: $0.title).key) }
     }
 
-    /// Genre weights from Titles the viewer finished: completed movie or
-    /// Episode Watch Progress, or marked watched.
-    private static func genreAffinity(state: ProfileState) -> [String: Double] {
+    private struct CompletionHistory {
+        let finishedKeys: Set<String>
+        let startedKeys: Set<String>
+        let genreWeights: [String: Double]
+    }
+
+    /// Genre weights and identity sets from everything the viewer has started
+    /// or finished: Watch Progress records, Mark Watched feedback, and played
+    /// Titles kept in `watchedTitles`.
+    private static func completionHistory(
+        state: ProfileState,
+        items: [LibraryItem]
+    ) -> CompletionHistory {
         var lookup: [String: Title] = [:]
-        for item in state.library {
+        for item in items {
             lookup[TitleIdentity(title: item.title).key] = item.title
         }
         for title in state.watchedTitles where lookup[TitleIdentity(title: title).key] == nil {
@@ -197,25 +240,34 @@ enum LibraryThreePlanner {
                 lookup[feedback.titleKey] = title
             }
         }
-        let snapshots = state.library.map(\.title)
+        let titles = items.map(\.title)
+        var snapshotIndex: [String: Title] = [:]
+        for title in titles {
+            snapshotIndex[TitleIdentity(title: title).key] = title
+        }
+        for title in state.watchedTitles where snapshotIndex[TitleIdentity(title: title).key] == nil {
+            snapshotIndex[TitleIdentity(title: title).key] = title
+        }
         var finishedKeys = Set<String>()
+        var startedKeys = Set<String>()
         for feedback in state.recommendations.feedback where feedback.kind == .watched {
             finishedKeys.insert(feedback.titleKey)
+            startedKeys.insert(feedback.titleKey)
         }
-        for record in state.watchProgress where record.isCompleted {
-            if let identity = TasteSignalBuilder.progressIdentity(
+        for record in state.watchProgress {
+            guard let identity = TasteSignalBuilder.progressIdentity(
                 for: record.target,
-                snapshotIndex: snapshotsByKey(snapshots)
-            ) {
+                snapshotIndex: snapshotIndex
+            ) else { continue }
+            startedKeys.insert(identity.key)
+            if record.isCompleted {
                 finishedKeys.insert(identity.key)
             }
         }
-        // Titles in the Library that are explicitly marked watched through
-        // feedback are already included; watchedTitles covers earlier plays.
-        if finishedKeys.isEmpty {
-            for title in state.watchedTitles {
-                finishedKeys.insert(TitleIdentity(title: title).key)
-            }
+        for title in state.watchedTitles {
+            let key = TitleIdentity(title: title).key
+            startedKeys.insert(key)
+            finishedKeys.insert(key)
         }
         var weights: [String: Double] = [:]
         for key in finishedKeys {
@@ -226,15 +278,11 @@ enum LibraryThreePlanner {
                 weights[normalized, default: 0] += 1
             }
         }
-        return weights
-    }
-
-    private static func snapshotsByKey(_ titles: [Title]) -> [String: Title] {
-        var result: [String: Title] = [:]
-        for title in titles {
-            result[TitleIdentity(title: title).key] = title
-        }
-        return result
+        return CompletionHistory(
+            finishedKeys: finishedKeys,
+            startedKeys: startedKeys,
+            genreWeights: weights
+        )
     }
 }
 
