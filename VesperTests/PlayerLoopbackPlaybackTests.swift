@@ -286,4 +286,50 @@ final class PlayerLoopbackPlaybackTests: XCTestCase {
             "stop() must interrupt the blocked open through the FFmpeg interrupt callback"
         )
     }
+
+    // MARK: - A connection that breaks in the middle
+
+    /// The Matroska demuxer calls a refused reconnect "end of file". That must
+    /// not look like the end of the film.
+    func testServerRefusingHalfwayIsAnErrorAndNotTheEnd() async throws {
+        let body = TinyVideoFixture.data
+        let sent = body.count * 2 / 3
+        let server = try LoopbackHTTPServer { connection, head in
+            let isFirst = !head.contains("Range: bytes=") || head.contains("Range: bytes=0-")
+            var reply = Data()
+            if isFirst {
+                reply.append(Data("""
+                HTTP/1.1 200 OK\r
+                Content-Type: video/webm\r
+                Content-Length: \(body.count)\r
+                Accept-Ranges: bytes\r
+                Connection: close\r
+                \r
+
+                """.utf8))
+                reply.append(body.prefix(sent))
+            } else {
+                reply.append(Data("""
+                HTTP/1.1 403 Forbidden\r
+                Content-Length: 0\r
+                Connection: close\r
+                \r
+
+                """.utf8))
+            }
+            connection.send(content: reply, contentContext: .finalMessage, isComplete: true,
+                            completion: .contentProcessed { _ in })
+        }
+        defer { server.stop() }
+        let controller = try await makeController()
+        let coordinator = KSPlayerContainerView.Coordinator(controller: controller)
+        let url = URL(string: "http://127.0.0.1:\(server.port)/video.webm")!
+
+        coordinator.load(url: url, headers: [:], startTime: 0)
+        let stopped = await waitUntil(timeout: 20) { controller.errorMessage != nil }
+
+        XCTAssertTrue(stopped, "a refused reconnect must show an error")
+        XCTAssertFalse(controller.didReachEnd)
+        coordinator.stop()
+    }
 }

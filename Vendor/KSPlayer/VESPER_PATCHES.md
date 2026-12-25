@@ -43,6 +43,11 @@ Every behavior change below is marked with a `// Vesper:` comment in source.
   compares and sets under `stateLock`. Upstream's separate check and set
   could discard a seek requested in between.
 
+- **A broken connection is not the end of the file.** The Matroska demuxer
+  returns `AVERROR_EOF` when a read fails. `reading()` checks `pb->error`
+  first and reports the I/O error, so playback reconnects or shows why it
+  stopped instead of freezing with the rest marked as buffered.
+
 ## `Sources/KSPlayer/AVPlayer/MediaPlayerProtocol.swift`
 
 - **Loopback bypasses system proxies.** `setHttpProxy()` appends

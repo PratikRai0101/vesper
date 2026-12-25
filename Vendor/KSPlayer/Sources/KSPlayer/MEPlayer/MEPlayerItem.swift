@@ -667,7 +667,11 @@ extension MEPlayerItem {
                 }
             }
         } else {
-            if readResult == AVError.eof.code || avio_feof(formatCtx?.pointee.pb) > 0 {
+            // Vesper: some demuxers report a broken connection as end of file.
+            // The I/O error behind it means the video did not really end.
+            if let ioError = unexpectedIOError {
+                error = .init(errorCode: .readFrame, avErrorCode: ioError)
+            } else if readResult == AVError.eof.code || avio_feof(formatCtx?.pointee.pb) > 0 {
                 if options.isLoopPlay, allPlayerItemTracks.allSatisfy({ !$0.isLoopModel }) {
                     allPlayerItemTracks.forEach { $0.isLoopModel = true }
                     _ = av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)
@@ -683,6 +687,17 @@ extension MEPlayerItem {
             }
         }
         return readResult
+    }
+
+    // Vesper: the network error that cut reading short, unless the whole file
+    // had been read by then.
+    private var unexpectedIOError: Int32? {
+        guard let pb = formatCtx?.pointee.pb else { return nil }
+        let code = pb.pointee.error
+        guard code < 0, code != AVError.eof.code, code != AVError.exit.code else { return nil }
+        let size = avio_size(pb)
+        if size > 0, avio_seek(pb, 0, SEEK_CUR) >= size { return nil }
+        return code
     }
 
     private func pause() {
