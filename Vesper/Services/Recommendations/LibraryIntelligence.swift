@@ -12,7 +12,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .all: return "All"
-        case .movies: return "Movies"
+        case .movies: return "Films"
         case .series: return "Series"
         }
     }
@@ -53,9 +53,9 @@ enum LibraryStatusFilter: String, CaseIterable, Identifiable, Hashable {
 
     var title: String {
         switch self {
-        case .all: return "All"
+        case .all: return "Any status"
         case .watching: return "Watching"
-        case .notStarted: return "Not Started"
+        case .notStarted: return "Not started"
         case .watched: return "Watched"
         }
     }
@@ -83,10 +83,10 @@ enum LibrarySort: String, CaseIterable, Identifiable, Hashable {
 
     var title: String {
         switch self {
-        case .bestMatch: return "Best Match for You"
-        case .recentlyAdded: return "Recently Added"
-        case .recentlyWatched: return "Recently Watched"
-        case .releaseDate: return "Release Date"
+        case .bestMatch: return "Best match for you"
+        case .recentlyAdded: return "Recently added"
+        case .recentlyWatched: return "Recently watched"
+        case .releaseDate: return "Release date"
         case .rating: return "Rating"
         case .titleAZ: return "Title A–Z"
         case .runtime: return "Runtime"
@@ -95,7 +95,9 @@ enum LibrarySort: String, CaseIterable, Identifiable, Hashable {
 
     var shortTitle: String {
         switch self {
-        case .bestMatch: return "Best Match"
+        case .bestMatch: return "Best match"
+        case .recentlyWatched: return "Recently watched"
+        case .releaseDate: return "Release date"
         case .titleAZ: return "Title A–Z"
         default: return title
         }

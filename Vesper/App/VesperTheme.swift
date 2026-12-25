@@ -247,6 +247,12 @@ enum VesperFormat {
         guard let minutes, minutes > 0 else { return nil }
         return "\(minutes)m"
     }
+
+    /// Board wording for a duration: "12 min" (not "12m").
+    static func minutesText(_ minutes: Int?) -> String? {
+        guard let minutes, minutes > 0 else { return nil }
+        return "\(minutes) min"
+    }
 }
 
 // MARK: - Cached artwork

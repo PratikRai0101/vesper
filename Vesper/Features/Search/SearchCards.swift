@@ -13,14 +13,14 @@ enum SearchCopy {
         if let year = VesperFormat.year(from: title.releaseDate) {
             parts.append(year)
         }
-        if let runtime = VesperFormat.runtime(minutes: title.runtimeMinutes) {
+        if let runtime = VesperFormat.minutesText(title.runtimeMinutes) {
             parts.append(runtime)
         }
         return parts.joined(separator: " · ")
     }
 
     static func durationLine(_ title: Title) -> String {
-        if let runtime = VesperFormat.runtime(minutes: title.runtimeMinutes) {
+        if let runtime = VesperFormat.minutesText(title.runtimeMinutes) {
             return runtime
         }
         if let year = VesperFormat.year(from: title.releaseDate) {
