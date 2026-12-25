@@ -89,7 +89,8 @@ final class TorrentEngineHealthTests: XCTestCase {
     private func makeEngine(
         directory: URL,
         probe: @escaping TorrentEngine.HealthProbe,
-        retryDelay: TimeInterval = 0.01
+        retryDelay: TimeInterval = 0.01,
+        idleStopDelay: TimeInterval = 90
     ) -> TorrentEngine {
         TorrentEngine(
             config: TorrentEngineConfig(
@@ -103,8 +104,68 @@ final class TorrentEngineHealthTests: XCTestCase {
                 concurrentInitLimit: 2
             ),
             healthProbe: probe,
-            healthProbeRetryDelay: retryDelay
+            healthProbeRetryDelay: retryDelay,
+            idleStopDelay: idleStopDelay
         )
+    }
+
+    // MARK: - Idle stop
+
+    func testAnUnusedEngineStopsAndStartsAgainWhenNeeded() async throws {
+        let directory = try TorrentTestSupport.makeTemporaryDirectory("IdleStop")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = makeEngine(directory: directory, probe: { _ in true }, idleStopDelay: 0.3)
+        let idleStops = RunningStateBox()
+        await engine.observeIdleStop { idleStops.append(false) }
+        _ = try await engine.start()
+
+        let stopped = await waitUntil { await !engine.isRunning() }
+
+        XCTAssertTrue(stopped, "an engine nobody uses keeps the radio awake")
+        let reported = await waitUntil { idleStops.count(of: false) == 1 }
+        XCTAssertTrue(reported)
+        let torrents = try await engine.list()
+        XCTAssertTrue(torrents.isEmpty)
+        let running = await engine.isRunning()
+        XCTAssertTrue(running, "the next operation starts it again")
+        await engine.stop()
+        XCTAssertEqual(idleStops.count(of: false), 1, "a requested stop is not an idle stop")
+    }
+
+    func testAnEngineInUseKeepsRunning() async throws {
+        let directory = try TorrentTestSupport.makeTemporaryDirectory("IdleStopInUse")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = makeEngine(directory: directory, probe: { _ in true }, idleStopDelay: 0.5)
+        _ = try await engine.start()
+
+        for _ in 0..<12 {
+            try await Task.sleep(for: .milliseconds(100))
+            _ = try await engine.list()
+        }
+
+        let running = await engine.isRunning()
+        XCTAssertTrue(running)
+        await engine.stop()
+    }
+
+    func testAnActiveTorrentKeepsTheEngineRunningUntilItIsPaused() async throws {
+        let directory = try TorrentTestSupport.makeTemporaryDirectory("IdleStopActive")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = makeEngine(directory: directory, probe: { _ in true }, idleStopDelay: 0.3)
+        let pieces = String(repeating: "0", count: 20)
+        let torrent = try await engine.addTorrentBytes(
+            Data("d4:infod6:lengthi4e4:name8:test.mkv12:piece lengthi16384e6:pieces20:\(pieces)ee".utf8),
+            outputDirectory: directory.path,
+            paused: false
+        )
+
+        try await Task.sleep(for: .seconds(1.2))
+        let running = await engine.isRunning()
+        XCTAssertTrue(running, "a Stream or Download in progress must not be cut off")
+
+        try await engine.pause(torrentID: torrent.id)
+        let stopped = await waitUntil { await !engine.isRunning() }
+        XCTAssertTrue(stopped)
     }
 
     func testEnsureEngineHealthyNeverStartsStoppedEngine() async throws {

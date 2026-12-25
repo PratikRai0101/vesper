@@ -414,6 +414,10 @@ final class AppContainer {
                 self?.handleEngineRunningStateChange(running)
             }
         }
+        await torrentEngine.observeIdleStop { @MainActor @Sendable [weak self] in
+            self?.streamCacheManager.forgetTorrentIDs()
+            self?.downloadManager.forgetTorrentIDs()
+        }
     }
 
     private func registerNetworkPathObserverIfNeeded() {

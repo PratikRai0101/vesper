@@ -286,6 +286,10 @@ public protocol TorrentEngineProtocol: Sendable {
     func isRunning() async -> Bool
     /// Receives changes to `isRunning()`. Default is a no-op for test doubles.
     func observeRunningState(_ handler: @escaping @Sendable (Bool) -> Void) async
+    /// Called just before the engine stops by itself because nothing uses it.
+    /// Its torrents get new IDs at the next start, so known IDs must be
+    /// forgotten here. Default is a no-op for test doubles.
+    func observeIdleStop(_ handler: @escaping @Sendable () async -> Void) async
     /// Probes the local HTTP server only while the engine is running and P2P
     /// traffic is allowed, restarting the engine once if the server is dead.
     /// Never starts an engine that was not already running and never probes
@@ -298,6 +302,7 @@ public extension TorrentEngineProtocol {
     /// Default no-op so lightweight test doubles only implement the calls
     /// their test actually exercises.
     func selectOnlyFile(torrentID: Int, fileIndex: Int) async throws {}
+    func observeIdleStop(_ handler: @escaping @Sendable () async -> Void) async {}
     func endStreamingSession(torrentID: Int) async throws {
         try await remove(torrentID: torrentID, deleteFiles: false)
     }
@@ -408,20 +413,27 @@ public actor TorrentEngine: TorrentEngineProtocol {
     private var p2pTrafficAllowed = true
     private var runningObservers: [UUID: @Sendable (Bool) -> Void] = [:]
     private var healthCheckTask: Task<TorrentEngineHealth, Never>?
+    private let idleStopDelay: TimeInterval
+    private var lastUse = ContinuousClock.now
+    private var idleStopTask: Task<Void, Never>?
+    private var idleStopObservers: [@Sendable () async -> Void] = []
 
     public init(
         config: TorrentEngineConfig = .default,
         healthProbe: @escaping HealthProbe = { port in
             await TorrentEngine.probeLoopbackHTTPServer(port: port)
         },
-        healthProbeRetryDelay: TimeInterval = 0.25
+        healthProbeRetryDelay: TimeInterval = 0.25,
+        idleStopDelay: TimeInterval = 90
     ) {
         self.config = config
+        self.idleStopDelay = idleStopDelay
         self.healthProbe = healthProbe
         self.healthProbeRetryDelay = max(0, healthProbeRetryDelay)
     }
 
     deinit {
+        idleStopTask?.cancel()
         handleBox?.stop()
     }
 
@@ -456,6 +468,48 @@ public actor TorrentEngine: TorrentEngineProtocol {
 
     public func stop() async {
         stopRunningEngine()
+    }
+
+    // MARK: - Idle stop
+
+    public func observeIdleStop(_ handler: @escaping @Sendable () async -> Void) async {
+        idleStopObservers.append(handler)
+    }
+
+    /// A running engine is a public DHT node: the longer it stays up, the more
+    /// strangers it answers, even with every torrent paused. That keeps the
+    /// radio awake for nothing, so an engine nobody uses is stopped. The next
+    /// operation starts it again.
+    private func scheduleIdleStop() {
+        idleStopTask?.cancel()
+        let interval = max(0.02, idleStopDelay / 3)
+        idleStopTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(interval))
+                guard !Task.isCancelled, let self else { return }
+                if await self.stopIfIdle() { return }
+            }
+        }
+    }
+
+    /// Returns whether there is nothing left to watch.
+    private func stopIfIdle() async -> Bool {
+        guard handleBox?.handle != nil else { return true }
+        guard isIdle() else { return false }
+        for observer in idleStopObservers { await observer() }
+        // Something may have started to use the engine in the meantime.
+        guard handleBox?.handle != nil else { return true }
+        guard isIdle() else { return false }
+        stopRunningEngine()
+        return true
+    }
+
+    private func isIdle() -> Bool {
+        guard let handle = handleBox?.handle,
+              healthCheckTask == nil,
+              ContinuousClock.now - lastUse >= .seconds(idleStopDelay),
+              let torrents = try? listTorrents(handle) else { return false }
+        return torrents.allSatisfy { $0.paused || $0.state == "error" }
     }
 
     // MARK: - Health
@@ -580,6 +634,8 @@ public actor TorrentEngine: TorrentEngineProtocol {
 
     private func stopRunningEngine() {
         let wasRunning = handleBox?.handle != nil
+        idleStopTask?.cancel()
+        idleStopTask = nil
         handleBox?.stop()
         handleBox = nil
         if wasRunning {
@@ -598,6 +654,7 @@ public actor TorrentEngine: TorrentEngineProtocol {
         guard p2pTrafficAllowed else {
             throw TorrentEngineError.p2pTrafficDisallowed
         }
+        lastUse = .now
         if let handle = handleBox?.handle {
             return handle
         }
@@ -623,6 +680,8 @@ public actor TorrentEngine: TorrentEngineProtocol {
             throw TorrentEngineError.startFailed("The engine returned a null handle.")
         }
         handleBox = EngineHandleBox(handle: handle)
+        lastUse = .now
+        scheduleIdleStop()
         notifyRunningObservers(true)
         return handle
     }
@@ -635,6 +694,8 @@ public actor TorrentEngine: TorrentEngineProtocol {
         paused: Bool
     ) async throws -> TorrentStatus {
         let handle = try startIfNeeded()
+        // Waiting for the torrent's details can take longer than the idle delay.
+        defer { lastUse = .now }
         var errorPointer: UnsafeMutablePointer<CChar>?
         let resultPointer = magnetURI.withCString { magnetPointer -> UnsafeMutablePointer<CChar>? in
             if let outputDirectory {
@@ -712,7 +773,10 @@ public actor TorrentEngine: TorrentEngineProtocol {
     }
 
     public func list() async throws -> [TorrentStatus] {
-        let handle = try startIfNeeded()
+        try listTorrents(startIfNeeded())
+    }
+
+    private func listTorrents(_ handle: OpaquePointer) throws -> [TorrentStatus] {
         var errorPointer: UnsafeMutablePointer<CChar>?
         let resultPointer = vesper_engine_list(handle, &errorPointer)
         let json = try decodeString(resultPointer, errorPointer: &errorPointer, operation: "list")

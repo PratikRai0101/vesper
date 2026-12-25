@@ -421,6 +421,13 @@ public final class StreamCacheManager {
         }
     }
 
+    /// The engine is about to stop because nothing uses it, and its torrents
+    /// come back under new IDs. They are found again by info hash.
+    public func forgetTorrentIDs() {
+        activeTorrentIDsByHash.removeAll()
+        borrowedDownloadTorrents.removeAll()
+    }
+
     /// Rebuilds torrent-ID mappings after the engine restarted. Torrents are
     /// restored from the session under new IDs, so the old IDs are dropped and
     /// re-derived from the engine's current list instead of being trusted.

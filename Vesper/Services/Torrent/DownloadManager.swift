@@ -699,6 +699,13 @@ public final class DownloadManager {
         }
     }
 
+    /// The engine is about to stop because nothing uses it, and its torrents
+    /// come back under new IDs. An old ID could then name another torrent.
+    public func forgetTorrentIDs() {
+        torrentIDsByDownloadID.removeAll()
+        downloadIDsByTorrentID.removeAll()
+    }
+
     /// Rebuilds torrent-ID mappings after the engine restarted and resumes
     /// torrent Downloads that were `.downloading`. Restored torrents come back
     /// paused under new IDs, so stale IDs are discarded instead of trusted.
