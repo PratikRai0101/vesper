@@ -149,12 +149,12 @@ final class DetailComponentsTests: XCTestCase {
         let small = direct(id: "720", quality: "720p", title: "Movie 720p", size: 41 * 1_048_576)
         let options = ranked([fourK, small, direct(id: "480", quality: "480p", title: "Movie 480p", size: 20_000_000)])
         let choices = StreamTopThree.choose(from: options, remembered: nil, episodeID: nil)
-        XCTAssertEqual(choices.map(\.title), ["Recommended", "Best picture", "Smallest"])
+        XCTAssertEqual(choices.map(\.title), ["Recommended", "Next best", "Smallest"])
         XCTAssertEqual(Set(choices.map(\.ranked.stream.id)).count, 3)
 
         let two = ranked([fourK, small])
         let pair = StreamTopThree.choose(from: two, remembered: nil, episodeID: nil)
-        XCTAssertEqual(pair.map(\.title), ["Recommended", "Best picture"])
+        XCTAssertEqual(pair.map(\.title), ["Recommended", "Next best"])
         XCTAssertEqual(pair.map(\.ranked.stream.id), ["4k", "720"])
 
         let one = ranked([small])

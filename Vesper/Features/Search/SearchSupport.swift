@@ -39,9 +39,16 @@ enum SearchRanking {
                 let left = score(lhs.element.name, query: query)
                 let right = score(rhs.element.name, query: query)
                 if left != right { return left > right }
+                // Equally good names: the ones with a picture first.
+                let leftHasArt = hasArtwork(lhs.element)
+                if leftHasArt != hasArtwork(rhs.element) { return leftHasArt }
                 return lhs.offset < rhs.offset
             }
             .map(\.element)
+    }
+
+    private static func hasArtwork(_ title: Title) -> Bool {
+        title.backdropPath != nil || title.posterPath != nil
     }
 
     private static func normalized(_ raw: String) -> String {

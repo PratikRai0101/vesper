@@ -15,6 +15,10 @@ enum StreamTopThree {
     static let recommendedTitle = "Recommended"
     static let bestPictureTitle = "Best picture"
     static let smallestTitle = "Smallest"
+    /// The card before it already has the best picture.
+    static let nextBestTitle = "Next best"
+    /// A card before it is already smaller.
+    static let anotherTitle = "Also good"
 
     static func choose(
         from ranked: [RankedStream],
@@ -51,7 +55,10 @@ enum StreamTopThree {
             if lhs.score != rhs.score { return lhs.score < rhs.score }
             return lhs.stream.id > rhs.stream.id
         }
-        add(bestPictureTitle, bestPicture)
+        let firstIsBetter = first.map { shown in
+            bestPicture.map { pictureRank(shown) >= pictureRank($0) } ?? true
+        } ?? false
+        add(firstIsBetter ? nextBestTitle : bestPictureTitle, bestPicture)
 
         let afterSecond = playable.filter { !picked.contains(key($0)) }
         let withSize = afterSecond.filter { ($0.stream.sizeBytes ?? 0) > 0 }
@@ -70,7 +77,12 @@ enum StreamTopThree {
             if lhs.score != rhs.score { return lhs.score < rhs.score }
             return lhs.stream.id < rhs.stream.id
         }
-        add(smallestTitle, smallest)
+        let smallestSize = smallest?.stream.sizeBytes ?? 0
+        let isBeaten = smallestSize > 0 && choices.contains {
+            let size = $0.ranked.stream.sizeBytes ?? 0
+            return size > 0 && size < smallestSize
+        }
+        add(isBeaten ? anotherTitle : smallestTitle, smallest)
 
         return choices
     }

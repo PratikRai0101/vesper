@@ -160,7 +160,7 @@ enum DownloadsDialogCopy {
 
     static func emptyMessage(freeBytes: Int64?) -> String {
         if let freeBytes {
-            return "Download something before a flight or a weak connection. You have \(DownloadSpaceSnapshot.freeSpaceText(freeBytes)) free."
+            return "Download something before a flight or a weak connection. You have \(DownloadSpaceSnapshot.freeSpaceText(freeBytes).replacingOccurrences(of: " ", with: "\u{00A0}")) free."
         }
         return "Download something before a flight or a weak connection."
     }
@@ -224,7 +224,7 @@ enum DownloadSuggestions {
                 if let seasons = title.numberOfSeasons, seasons > 0 {
                     subtitle = seasons == 1 ? "1 season" : "\(seasons) seasons"
                 } else {
-                    subtitle = "Series"
+                    subtitle = VesperFormat.year(from: title.releaseDate) ?? "Series"
                 }
             }
             let imageURL = TMDBImageURL.backdrop(title.backdropPath, size: "w780")

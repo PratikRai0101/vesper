@@ -331,7 +331,7 @@ final class DownloadsFeatureTests: XCTestCase {
 
         XCTAssertEqual(
             DownloadsDialogCopy.emptyMessage(freeBytes: 68_000_000_000),
-            "Download something before a flight or a weak connection. You have 68 GB free."
+            "Download something before a flight or a weak connection. You have 68\u{00A0}GB free."
         )
         XCTAssertEqual(
             DownloadSpaceSnapshot.freeSpaceText(73_940_000_000),

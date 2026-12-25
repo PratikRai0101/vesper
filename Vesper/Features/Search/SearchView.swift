@@ -346,7 +346,9 @@ struct SearchView: View {
             VesperSectionHeading(title: "Films and series")
 
             if layout == .landscape, let featured = results.first {
-                let side = results.dropFirst().first
+                let columns = max(3, Int((width + 22) / 262))
+                let small = (width - 22 * CGFloat(columns - 1)) / CGFloat(columns)
+                let beside = Array(results.dropFirst().prefix(columns - 2))
                 HStack(alignment: .top, spacing: 22) {
                     Button {
                         openTitle(featured)
@@ -354,17 +356,17 @@ struct SearchView: View {
                         SearchFeaturedResultCard(
                             title: featured,
                             layout: .landscape,
-                            fixedWidth: 560
+                            fixedWidth: small * 2 + 22
                         )
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(featured.name), \(SearchCopy.facts(featured))")
 
-                    if let side {
+                    ForEach(beside) { side in
                         Button {
                             openTitle(side)
                         } label: {
-                            SearchSmallResultCard(title: side, fixedWidth: 256)
+                            SearchSmallResultCard(title: side, fixedWidth: small)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("\(side.name), \(SearchCopy.facts(side))")
@@ -372,7 +374,7 @@ struct SearchView: View {
                     Spacer(minLength: 0)
                 }
 
-                let rest = Array(results.dropFirst(side == nil ? 1 : 2))
+                let rest = Array(results.dropFirst(1 + beside.count))
                 if !rest.isEmpty {
                     smallResultsGrid(rest, layout: layout, width: width)
                         .padding(.top, 10)
