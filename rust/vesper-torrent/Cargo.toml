@@ -3,7 +3,7 @@ name = "vesper-torrent"
 version = "0.1.0"
 edition = "2021"
 description = "Embedded librqbit P2P torrent engine with a panic-safe C-FFI surface for Vesper"
-license = "Apache-2.0"
+license = "MIT"
 publish = false
 
 [lib]
