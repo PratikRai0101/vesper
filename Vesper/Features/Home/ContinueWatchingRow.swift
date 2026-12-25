@@ -4,8 +4,53 @@ struct ContinueWatchingEntry: Identifiable, Hashable {
     let progress: WatchProgress
     let title: Title
     let episodeTag: String?
+    /// Set when the card offers the Episode after a finished one.
+    var next: NextUpItem? = nil
 
     var id: String { progress.id }
+
+    init(progress: WatchProgress, title: Title, episodeTag: String?) {
+        self.progress = progress
+        self.title = title
+        self.episodeTag = episodeTag
+    }
+
+    /// The next Episode of a series: nothing of it was watched yet, and it
+    /// stands in the row where its last Episode would.
+    init(next: NextUpItem, profileID: UUID) {
+        self.progress = WatchProgress(
+            profileID: profileID,
+            target: .episode(
+                titleID: next.series.id,
+                seasonNumber: next.seasonNumber,
+                episodeNumber: next.episodeNumber
+            ),
+            positionSeconds: 0,
+            durationSeconds: 0,
+            isCompleted: false,
+            updatedAt: next.lastWatchedAt ?? .distantPast
+        )
+        self.title = next.series
+        self.episodeTag = next.episodeTag
+        self.next = next
+    }
+
+    /// Unfinished Titles and next Episodes in one row, last watched first.
+    static func row(
+        unfinished: [ContinueWatchingEntry],
+        nextUp: [NextUpItem],
+        profileID: UUID?
+    ) -> [ContinueWatchingEntry] {
+        guard let profileID else { return unfinished }
+        var result = unfinished
+        for item in nextUp {
+            let entry = ContinueWatchingEntry(next: item, profileID: profileID)
+            guard !result.contains(where: { $0.id == entry.id }) else { continue }
+            let index = result.firstIndex { $0.progress.updatedAt < entry.progress.updatedAt } ?? result.endIndex
+            result.insert(entry, at: index)
+        }
+        return result
+    }
 
     var minutesLeft: Int? {
         guard progress.durationSeconds > 0 else { return nil }
@@ -14,17 +59,20 @@ struct ContinueWatchingEntry: Identifiable, Hashable {
     }
 
     var resumeLabel: String {
+        if let next { return "Next episode · \(next.episodeTag)" }
         if let minutesLeft { return "\(minutesLeft) min left" }
         return "Resume"
     }
 
     var imageURL: URL? {
-        TMDBImageURL.backdrop(title.backdropPath, size: "w780")
+        if let still = next?.stillPath, let url = TMDBImageURL.still(still, size: "w780") { return url }
+        return TMDBImageURL.backdrop(title.backdropPath, size: "w780")
             ?? TMDBImageURL.poster(title.posterPath, size: "w500")
     }
 }
 
-/// 16:9 horizontal shelf of unfinished Watch Progress for the active Profile.
+/// 16:9 horizontal shelf of what to go on with: unfinished Titles and the next
+/// Episode of each series.
 struct ContinueWatchingRow: View {
     let entries: [ContinueWatchingEntry]
     /// Videos from Picks that were stopped partway.
@@ -146,7 +194,7 @@ private struct ContinueWatchingCard: View {
                 imageURL: entry.imageURL,
                 title: entry.title.name,
                 subtitle: entry.resumeLabel,
-                progress: entry.progress.progressFraction,
+                progress: entry.next == nil ? entry.progress.progressFraction : nil,
                 width: width,
                 titleSize: 16,
                 titleWeight: .semibold
@@ -181,7 +229,7 @@ private struct ContinueWatchingCard: View {
 
     private var accessibilityText: String {
         var parts = [entry.title.name]
-        if let tag = entry.episodeTag {
+        if let tag = entry.episodeTag, entry.next == nil {
             parts.append(tag)
         }
         parts.append(entry.resumeLabel)

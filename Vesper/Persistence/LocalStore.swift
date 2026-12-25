@@ -28,8 +28,11 @@ public struct ProfileState: Codable, Sendable, Equatable {
     /// Picks from YouTube: today's page, what was watched and the viewer's own
     /// choices.
     public var picks: PicksState
+    /// Next Episodes (`NextUpItem.id`) the viewer took off Continue Watching.
+    public var hiddenNextEpisodes: [String]
 
     static let watchedTitleLimit = 300
+    static let hiddenNextEpisodeLimit = 100
     static let recentSearchLimit = 8
 
     mutating func remember(_ stream: RememberedStream) {
@@ -83,7 +86,8 @@ public struct ProfileState: Codable, Sendable, Equatable {
         watchedTitles: [Title] = [],
         rememberedStreams: [RememberedStream] = [],
         recentSearches: [String] = [],
-        picks: PicksState = PicksState()
+        picks: PicksState = PicksState(),
+        hiddenNextEpisodes: [String] = []
     ) {
         self.watchProgress = watchProgress
         self.library = library
@@ -92,6 +96,7 @@ public struct ProfileState: Codable, Sendable, Equatable {
         self.rememberedStreams = rememberedStreams
         self.recentSearches = recentSearches
         self.picks = picks
+        self.hiddenNextEpisodes = hiddenNextEpisodes
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -102,6 +107,7 @@ public struct ProfileState: Codable, Sendable, Equatable {
         case rememberedStreams
         case recentSearches
         case picks
+        case hiddenNextEpisodes
     }
 
     /// Backward-compatible decoding: `state.json` files and backups written
@@ -127,6 +133,10 @@ public struct ProfileState: Codable, Sendable, Equatable {
             forKey: .recentSearches
         )) ?? []
         self.picks = (try? container.decodeIfPresent(PicksState.self, forKey: .picks)) ?? PicksState()
+        self.hiddenNextEpisodes = (try? container.decodeIfPresent(
+            [String].self,
+            forKey: .hiddenNextEpisodes
+        )) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -138,6 +148,7 @@ public struct ProfileState: Codable, Sendable, Equatable {
         try container.encode(rememberedStreams, forKey: .rememberedStreams)
         try container.encode(recentSearches, forKey: .recentSearches)
         try container.encode(picks, forKey: .picks)
+        try container.encode(hiddenNextEpisodes, forKey: .hiddenNextEpisodes)
     }
 }
 

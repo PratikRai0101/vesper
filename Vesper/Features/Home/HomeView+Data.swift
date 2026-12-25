@@ -146,7 +146,7 @@ extension HomeView {
         let input = TonightThreeInput(
             profileState: state,
             resolvedTitles: resolved,
-            nextUp: recommendations.nextUp,
+            nextUp: visibleNextUp,
             recommendations: recommendations.rankedPool,
             discovery: discoveryTitles,
             completedDownloads: downloads,

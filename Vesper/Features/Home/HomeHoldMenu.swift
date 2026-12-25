@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// F-Hold long-press menu for a Continue Watching card: the preview card and
-/// the five actions, over the blurred Home page.
+/// its actions, over the blurred Home page.
 struct HomeHoldMenuView: View {
     let entry: ContinueWatchingEntry
     let layout: VesperLayoutClass
@@ -91,7 +91,9 @@ struct HomeHoldMenuView: View {
     private var menu: some View {
         VStack(spacing: 0) {
             menuRow("Details", systemImage: "info.circle", action: onDetails)
-            menuRow("Start from the beginning", systemImage: "arrow.counterclockwise", action: onStartFromBeginning)
+            if entry.next == nil {
+                menuRow("Start from the beginning", systemImage: "arrow.counterclockwise", action: onStartFromBeginning)
+            }
             menuRow("Choose another stream", systemImage: "arrow.left.arrow.right", action: onChooseAnotherStream)
             menuRow("Mark as watched", systemImage: "checkmark", action: onMarkWatched)
             menuRow("Remove from this row", systemImage: "trash", destructive: true, action: onRemove)

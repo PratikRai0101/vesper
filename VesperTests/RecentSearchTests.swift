@@ -39,6 +39,16 @@ final class RecentSearchTests: XCTestCase {
         XCTAssertFalse(manager.recentSearches.contains("query 0"))
     }
 
+    func testANextEpisodeTakenOffTheRowStaysOffAfterReopening() async throws {
+        let manager = try await makeManager("hidden-next")
+        try await manager.hideNextEpisode("series:1:s1e2")
+        try await manager.hideNextEpisode("series:1:s1e2")
+        XCTAssertEqual(manager.activeProfileState.hiddenNextEpisodes, ["series:1:s1e2"])
+        let reopened = ProfileManager(store: LocalStore(baseDirectory: temporaryDirectories[0]))
+        try await reopened.bootstrap()
+        XCTAssertEqual(reopened.activeProfileState.hiddenNextEpisodes, ["series:1:s1e2"])
+    }
+
     func testRecentSearchesArePerProfile() async throws {
         let manager = try await makeManager("profiles")
         let mainID = try XCTUnwrap(manager.activeProfileID)

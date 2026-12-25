@@ -74,7 +74,7 @@ struct HomeView: View {
             "\($0.titleKey)|\($0.kind.rawValue)"
         }.joined(separator: ",")
         let pool = recommendations.rankedPool.map(\.identity.key).joined(separator: ",")
-        let nextUp = recommendations.nextUp.map(\.id).joined(separator: ",")
+        let nextUp = visibleNextUp.map(\.id).joined(separator: ",")
         let discovery = discoveryTitles.map(\.id).joined(separator: ",")
         let downloads = container.downloadManager.downloads.map {
             "\($0.id)|\($0.state.rawValue)|\($0.titleID)|\($0.episodeID ?? "")|\($0.displayName)"
@@ -88,6 +88,20 @@ struct HomeView: View {
             recommendations.cached?.dayStamp ?? "no day",
             progress, library, feedback, pool, nextUp, discovery, downloads, continueTitles
         ].joined(separator: "¶")
+    }
+
+    /// Next Episodes, without the ones the viewer took off the row.
+    var visibleNextUp: [NextUpItem] {
+        let hidden = Set(manager.activeProfileState.hiddenNextEpisodes)
+        return recommendations.nextUp.filter { !hidden.contains($0.id) }
+    }
+
+    var continueRow: [ContinueWatchingEntry] {
+        ContinueWatchingEntry.row(
+            unfinished: continueItems,
+            nextUp: visibleNextUp,
+            profileID: manager.activeProfileID
+        )
     }
 
     var libraryIDs: Set<String> {
@@ -154,7 +168,7 @@ struct HomeView: View {
     var showsEmptyState: Bool {
         guard !isInitialLoading else { return false }
         if selectedPick != nil { return false }
-        if !continueItems.isEmpty { return false }
+        if !continueRow.isEmpty { return false }
         if !personalShelves.isEmpty || !discoveryShelves.isEmpty { return false }
         return true
     }
@@ -205,12 +219,16 @@ struct HomeView: View {
                             Task { try? await container.profileManager.markWatched(progress) }
                         },
                         onRemove: {
-                            let progress = holdEntry.progress
+                            let entry = holdEntry
                             closeHoldMenu()
                             Task {
-                                try? await container.profileManager.removeWatchProgress(
-                                    target: progress.target
-                                )
+                                if let next = entry.next {
+                                    try? await container.profileManager.hideNextEpisode(next.id)
+                                } else {
+                                    try? await container.profileManager.removeWatchProgress(
+                                        target: entry.progress.target
+                                    )
+                                }
                             }
                         }
                     )
@@ -355,9 +373,10 @@ struct HomeView: View {
                         }
 
                         let startedVideos = Array(manager.picks.started.prefix(6))
-                        if !continueItems.isEmpty || !startedVideos.isEmpty {
+                        let continueRow = continueRow
+                        if !continueRow.isEmpty || !startedVideos.isEmpty {
                             ContinueWatchingRow(
-                                entries: continueItems,
+                                entries: continueRow,
                                 videos: startedVideos,
                                 startingID: startingID,
                                 cardWidth: 256,

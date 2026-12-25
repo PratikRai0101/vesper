@@ -419,6 +419,22 @@ public final class ProfileManager {
         }
     }
 
+    /// Takes a next Episode off Home's Continue Watching row. The one after it
+    /// shows up again once this one has been watched.
+    public func hideNextEpisode(_ id: String) async throws {
+        try await ensureBootstrapped()
+        guard let profileID = activeProfileID else {
+            throw ProfileManagerError.noActiveProfile
+        }
+        try await mutateProfileState(profileID: profileID) { state in
+            state.hiddenNextEpisodes.removeAll { $0 == id }
+            state.hiddenNextEpisodes.append(id)
+            if state.hiddenNextEpisodes.count > ProfileState.hiddenNextEpisodeLimit {
+                state.hiddenNextEpisodes.removeFirst()
+            }
+        }
+    }
+
     // MARK: - Per-Profile Recommendations
 
     /// Recommendation feedback and onboarding state for the active Profile.

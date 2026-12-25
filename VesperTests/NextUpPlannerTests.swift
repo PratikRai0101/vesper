@@ -160,6 +160,39 @@ final class NextUpPlannerTests: XCTestCase {
         )
     }
 
+    func testContinueRowOffersTheNextEpisodeOfEverySeriesByLastWatched() {
+        let film = Title(tmdbID: 1, name: "Film", kind: .movie)
+        let unfinished = ContinueWatchingEntry(
+            progress: WatchProgress(
+                profileID: profileID, target: .title(titleID: film.id),
+                positionSeconds: 60, durationSeconds: 600, updatedAt: now.addingTimeInterval(-500)
+            ),
+            title: film, episodeTag: nil
+        )
+        func next(_ id: Int, _ name: String, _ episode: Int, at date: Date) -> NextUpItem {
+            let series = seriesTitle(id, name)
+            return NextUpItem(
+                identity: TitleIdentity(title: series), series: series, seasonNumber: 1,
+                episodeNumber: episode, episodeName: "", lastWatchedSeason: 1,
+                lastWatchedEpisode: episode - 1, lastWatchedAt: date
+            )
+        }
+        let row = ContinueWatchingEntry.row(
+            unfinished: [unfinished],
+            nextUp: [
+                next(201, "Just finished", 5, at: now),
+                next(202, "Earlier today", 2, at: now.addingTimeInterval(-1_000))
+            ],
+            profileID: profileID
+        )
+        XCTAssertEqual(row.map(\.title.name), ["Just finished", "Film", "Earlier today"])
+        XCTAssertEqual(row.last?.resumeLabel, "Next episode · S1 · E2")
+        XCTAssertEqual(
+            row.last?.progress.target,
+            .episode(titleID: seriesTitle(202, "").id, seasonNumber: 1, episodeNumber: 2)
+        )
+    }
+
     func testNextUpSortsByMostRecentActivity() {
         let older = seriesTitle(103, "Older")
         let newer = seriesTitle(104, "Newer")
