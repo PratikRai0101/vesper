@@ -439,7 +439,7 @@ enum BlenderStudioCatalog {
         endYear: 2016,
         overview: "Koro the llama crosses Patagonia, and every meal comes with a fight.",
         genres: ["Comedy"],
-        backdropPath: "/tIX2BIhkhoFq1iwtHYzTSbHbe82.jpg",
+        backdropPath: "/206A3X9EH42kmdQMECq90SbjHCn.jpg",
         episodes: films
             .filter { $0.seriesID == "caminandes" }
             .sorted { ($0.episodeNumber ?? 0) < ($1.episodeNumber ?? 0) }
@@ -460,6 +460,9 @@ enum BlenderStudioCatalog {
     /// The catalogue film that matches a Title opened from anywhere, by TMDB
     /// or IMDb id.
     static func film(matching title: Title) -> BlenderStudioFilm? {
+        // TMDB numbers films and series separately, so a series can share a
+        // film's number.
+        guard title.kind == .movie else { return nil }
         if title.tmdbID > 0, let byTMDB = films.first(where: { $0.tmdbID == title.tmdbID }) {
             return byTMDB
         }

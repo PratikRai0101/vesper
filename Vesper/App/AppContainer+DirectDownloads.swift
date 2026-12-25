@@ -15,6 +15,13 @@ extension AppContainer {
             resolvedTitle = libraryTitle
         } else if let watchedTitle {
             resolvedTitle = watchedTitle
+        } else if parsedEpisode == nil,
+                  let film = BlenderStudioCatalog.film(matching: Title(
+                      tmdbID: Self.tmdbID(from: item.titleID) ?? 0,
+                      name: item.displayName,
+                      kind: .movie
+                  )) {
+            resolvedTitle = BlenderStudioCatalog.title(for: film)
         } else if let tmdbID = Self.tmdbID(from: item.titleID),
                   !profileManager.settings.tmdbAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let details = try? await tmdbClient.titleDetails(

@@ -2,6 +2,12 @@ import XCTest
 @testable import Vesper
 
 final class BlenderStudioTests: XCTestCase {
+    func testASeriesSharingAFilmsTMDBNumberIsNotABlenderFilm() throws {
+        let number = try XCTUnwrap(BlenderStudioCatalog.films.compactMap(\.tmdbID).first)
+        XCTAssertNotNil(BlenderStudioCatalog.film(matching: Title(tmdbID: number, name: "Film", kind: .movie)))
+        XCTAssertNil(BlenderStudioCatalog.film(matching: Title(tmdbID: number, name: "Series", kind: .series)))
+    }
+
     private var temporaryDirectories: [URL] = []
 
     override func setUp() {
