@@ -179,6 +179,13 @@ public final class PlayerController {
     /// Raw engine/technical detail kept as small secondary text under
     /// `errorMessage` for diagnosis.
     public private(set) var errorDetail: String?
+    public private(set) var errorKind: PlaybackErrorKind?
+    /// Streams that stopped or never started in this session.
+    private var failedStreamKeys: Set<String> = []
+    /// The video played to its last second.
+    public private(set) var didReachEnd = false
+    /// The last minute, or the end credits when they are known.
+    public private(set) var isNearEnd = false
 
     // MARK: - Buffering, coalesced seek & recovery state
 
@@ -248,7 +255,6 @@ public final class PlayerController {
     @ObservationIgnored private var lastStallCheck: Date?
     @ObservationIgnored private var lastTorrentStatus: TorrentStatus?
     @ObservationIgnored private var lastCheckpointTime: TimeInterval = 0
-    @ObservationIgnored private var didReachEnd = false
     @ObservationIgnored private var pendingRelativeSeekTask: Task<Void, Never>?
     @ObservationIgnored private var recoveryTask: Task<Void, Never>?
     @ObservationIgnored private var recoveryAttempts = 0
@@ -479,7 +485,7 @@ public final class PlayerController {
     }
 
     public var shouldShowNextEpisodePrompt: Bool {
-        guard nextEpisode != nil else { return false }
+        guard nextEpisode != nil, offersNextEpisode else { return false }
         if let activeSkipSegment, activeSkipSegment.kind == .outro {
             return true
         }
@@ -487,6 +493,30 @@ public final class PlayerController {
             return true
         }
         return false
+    }
+
+    private var offersNextEpisode: Bool {
+        profileManager.activeProfile?.playbackPreferences.autoPlayNextEpisode ?? true
+    }
+
+    /// The current Stream has shown video since it was chosen.
+    public var hasPlayedVideo: Bool { hasPlayedCurrentStream }
+
+    /// The Stream "Try the next one" starts: the best one that can play and
+    /// has not failed in this session.
+    public var nextStreamToTry: RankedStream? {
+        let currentKey = StreamRanker.deduplicationKey(for: currentStream.stream)
+        let start = availableStreams.firstIndex {
+            StreamRanker.deduplicationKey(for: $0.stream) == currentKey
+        }.map { $0 + 1 } ?? 0
+        let ordered = availableStreams[start...] + availableStreams[..<start]
+        return ordered.first { ranked in
+            let key = StreamRanker.deduplicationKey(for: ranked.stream)
+            return key != currentKey
+                && !failedStreamKeys.contains(key)
+                && !ranked.opensWebPage
+                && (ranked.isAllowed || ranked.isLocalDownload)
+        }
     }
 
     public var nextEpisodeCountdown: TimeInterval {
@@ -767,6 +797,19 @@ public final class PlayerController {
         guard !isClosed, currentStream.stream.id == newStream.stream.id else { return }
         updateActiveSkipSegment()
         evaluateAutoSkipIfNeeded()
+    }
+
+    /// "Try the next one": carries on in another Stream at the same position.
+    public func tryNextStream() async {
+        guard let next = nextStreamToTry else { return }
+        await switchStream(to: next)
+    }
+
+    /// Starts the finished video again from the beginning.
+    public func watchAgain() {
+        guard !isClosed else { return }
+        play()
+        seek(to: 0)
     }
 
     /// "Try Again": re-runs full Stream preparation for the current Stream and
@@ -1172,6 +1215,7 @@ public final class PlayerController {
     private func noteVideoPlayed() {
         guard !hasPlayedCurrentStream else { return }
         hasPlayedCurrentStream = true
+        failedStreamKeys.remove(StreamRanker.deduplicationKey(for: currentStream.stream))
         log(.playing)
         cancelWebPageCheck()
         guard let webPageLinks, let url = currentStream.stream.webURL,
@@ -1242,11 +1286,14 @@ public final class PlayerController {
     private func presentPlaybackError(_ presentation: PlaybackErrorPresentation) {
         errorMessage = presentation.message
         errorDetail = presentation.technicalDetail
+        errorKind = presentation.kind
+        failedStreamKeys.insert(StreamRanker.deduplicationKey(for: currentStream.stream))
     }
 
     private func clearPlaybackError() {
         if errorMessage != nil { errorMessage = nil }
         if errorDetail != nil { errorDetail = nil }
+        if errorKind != nil { errorKind = nil }
     }
 
     public func handlePlaybackEnded() async {
@@ -1256,6 +1303,7 @@ public final class PlayerController {
         }
         normalizeBufferedTime()
         didReachEnd = true
+        isNearEnd = true
         isPlaying = false
         updateActiveSkipSegment()
         await persistWatchProgress(isCompleted: true)
@@ -1293,6 +1341,7 @@ public final class PlayerController {
         }
         updateActiveSkipSegment()
         evaluateAutoSkipIfNeeded()
+        updateNearEnd()
         normalizeBufferedTime()
         recomputeCachedBarRanges()
         if isRecoveringFromDrop, isPlaying, !isBuffering {
@@ -1302,6 +1351,12 @@ public final class PlayerController {
             lastCheckpointTime = currentTime
             scheduleProgressSave()
         }
+    }
+
+    private func updateNearEnd() {
+        let near = duration > 0
+            && (duration - currentTime <= 60 || activeSkipSegment?.kind == .outro)
+        if isNearEnd != near { isNearEnd = near }
     }
 
     /// Surfaces the engine's cached/buffered far edge (KSPlayer `playableTime`).
