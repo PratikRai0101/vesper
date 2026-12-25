@@ -21,8 +21,15 @@ struct StreamsSheetView: View {
     @State private var downloadError: String?
     @State private var downloadFeedback: String?
 
+    /// Downloads only offer Streams whose source allows saving them.
+    private var availableRanked: [RankedStream] {
+        context.purpose == .download
+            ? loader.ranked.filter { $0.stream.allowsDownload }
+            : loader.ranked
+    }
+
     private var filteredStreams: [RankedStream] {
-        selectedFilter.apply(to: loader.ranked)
+        selectedFilter.apply(to: availableRanked)
     }
 
     private var remembered: RememberedStream? {
@@ -31,7 +38,7 @@ struct StreamsSheetView: View {
 
     private var topChoices: [StreamTopChoice] {
         StreamTopThree.choose(
-            from: loader.ranked,
+            from: availableRanked,
             remembered: remembered,
             episodeID: context.episode?.id
         )
@@ -201,7 +208,7 @@ struct StreamsSheetView: View {
 
     private var allStreamsHeader: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(StreamEmptyCopy.allStreamsTitle(loader.ranked.count))
+            Text(StreamEmptyCopy.allStreamsTitle(availableRanked.count))
                 .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(.white)
             Spacer(minLength: 8)
@@ -235,14 +242,21 @@ struct StreamsSheetView: View {
         if filteredStreams.isEmpty {
             if loader.isFinished {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("No streams match \(selectedFilter.title).")
-                        .font(.system(size: 16))
-                        .foregroundStyle(.white.opacity(0.86))
-                    if selectedFilter != .all {
-                        Button("Show All") {
-                            selectedFilter = .all
+                    if context.purpose == .download, availableRanked.isEmpty {
+                        Text("This one is play only. There’s no download for it.")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.white.opacity(0.86))
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("No streams match \(selectedFilter.title).")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.white.opacity(0.86))
+                        if selectedFilter != .all {
+                            Button("Show All") {
+                                selectedFilter = .all
+                            }
+                            .buttonStyle(VesperGlassPillButtonStyle())
                         }
-                        .buttonStyle(VesperGlassPillButtonStyle())
                     }
                 }
                 .padding(.vertical, 20)
@@ -355,6 +369,10 @@ struct StreamsSheetView: View {
     private func download(_ ranked: RankedStream) {
         guard ranked.isAllowed, !ranked.opensWebPage else { return }
         let stream = ranked.stream
+        guard stream.allowsDownload else {
+            downloadError = AppContainerError.downloadNotOffered.localizedDescription
+            return
+        }
         if ranked.isLocalDownload || StreamRanker.isLocalDownload(stream) {
             downloadFeedback = "Already on this iPad."
             return

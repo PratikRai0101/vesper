@@ -70,7 +70,14 @@ final class StreamSuggestionsLoader {
             guard seen.insert(key).inserted else { continue }
             guard !downloadTitles.contains(where: { $0.id == title.id }) else { continue }
             ordered.append(title)
-            if ordered.count == 6 { break }
+            if ordered.count == 5 { break }
+        }
+        // Blender Studio films count as candidates too, without crowding out
+        // everything else (the planner keeps at most one of the three).
+        for title in studioCandidates(container: container) {
+            guard ordered.count < 6, seen.insert(title.id).inserted else { continue }
+            guard !downloadTitles.contains(where: { $0.id == title.id }) else { continue }
+            ordered.append(title)
         }
         guard !ordered.isEmpty else {
             items = PlayableNowPlanner.plan(
@@ -113,6 +120,19 @@ final class StreamSuggestionsLoader {
     func cancel() {
         generation += 1
         isLoading = false
+    }
+
+    private func studioCandidates(container: AppContainer) -> [Title] {
+        let manager = container.profileManager
+        guard manager.settings.blenderStudioEnabled else { return [] }
+        let finished = Set(
+            manager.watchProgress
+                .filter(\.isCompleted)
+                .map(\.target.titleID)
+        )
+        let all = BlenderStudioCatalog.films.map(BlenderStudioCatalog.title(for:))
+        let unfinished = all.filter { !finished.contains($0.id) }
+        return Array((unfinished.isEmpty ? all : unfinished).prefix(2))
     }
 
     private func catalogCandidates(container: AppContainer) async -> [Title] {

@@ -10,6 +10,8 @@ public struct AppSettings: Codable, Sendable, Hashable {
     public var vpnOnlyP2P: Bool
     public var wifiOnlyP2P: Bool
     public var backgroundDownloadKeepAlive: Bool
+    /// Blender Studio's free films come with Vesper unless turned off in Sources.
+    public var blenderStudioEnabled: Bool
 
     public var streamCacheLimitBytes: Int64 {
         Int64(max(0, streamCacheLimitGB)) * 1_073_741_824
@@ -21,7 +23,8 @@ public struct AppSettings: Codable, Sendable, Hashable {
         streamCacheLimitGB: Int = 30,
         vpnOnlyP2P: Bool = false,
         wifiOnlyP2P: Bool = false,
-        backgroundDownloadKeepAlive: Bool = true
+        backgroundDownloadKeepAlive: Bool = true,
+        blenderStudioEnabled: Bool = true
     ) {
         self.tmdbAPIKey = tmdbAPIKey
         self.tmdbBaseURL = tmdbBaseURL
@@ -29,6 +32,7 @@ public struct AppSettings: Codable, Sendable, Hashable {
         self.vpnOnlyP2P = vpnOnlyP2P
         self.wifiOnlyP2P = wifiOnlyP2P
         self.backgroundDownloadKeepAlive = backgroundDownloadKeepAlive
+        self.blenderStudioEnabled = blenderStudioEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -38,6 +42,7 @@ public struct AppSettings: Codable, Sendable, Hashable {
         case vpnOnlyP2P
         case wifiOnlyP2P
         case backgroundDownloadKeepAlive
+        case blenderStudioEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -52,6 +57,10 @@ public struct AppSettings: Codable, Sendable, Hashable {
             Bool.self,
             forKey: .backgroundDownloadKeepAlive
         ) ?? true
+        self.blenderStudioEnabled = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .blenderStudioEnabled
+        ) ?? true
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -62,5 +71,6 @@ public struct AppSettings: Codable, Sendable, Hashable {
         try container.encode(vpnOnlyP2P, forKey: .vpnOnlyP2P)
         try container.encode(wifiOnlyP2P, forKey: .wifiOnlyP2P)
         try container.encode(backgroundDownloadKeepAlive, forKey: .backgroundDownloadKeepAlive)
+        try container.encode(blenderStudioEnabled, forKey: .blenderStudioEnabled)
     }
 }

@@ -81,6 +81,7 @@ enum TMDBKeyValidation: Equatable, Sendable {
 enum AppContainerError: Error, LocalizedError, Equatable {
     case invalidURL
     case localFileAlreadyDownloaded
+    case downloadNotOffered
 
     var errorDescription: String? {
         switch self {
@@ -88,6 +89,8 @@ enum AppContainerError: Error, LocalizedError, Equatable {
             return "Enter a valid http or https URL."
         case .localFileAlreadyDownloaded:
             return "This local Download is already saved on the iPad."
+        case .downloadNotOffered:
+            return "This one is play only. There is no download for it."
         }
     }
 }
@@ -141,6 +144,7 @@ final class AppContainer {
     let downloadManager: DownloadManager
     let p2pGuard: P2PNetworkGuard
     let streamAggregator: StreamAggregator
+    let blenderStudioSource: BlenderStudioSource
     let webPageLinks: WebPageLinks
     let playbackLog: PlaybackLog
     let skipSegmentResolver: SkipSegmentResolver
@@ -261,16 +265,24 @@ final class AppContainer {
         let searchLoader = SearchLoader(
             tmdbKeyProvider: { box.settings.tmdbAPIKey },
             tmdbSearch: { try await tmdb.search(query: $0) },
-            cinemetaSearch: { try await cinemeta.search(query: $0) }
+            cinemetaSearch: { try await cinemeta.search(query: $0) },
+            localSearch: { query in
+                BlenderStudioCatalog.search(query, enabled: box.settings.blenderStudioEnabled)
+            }
         )
 
+        let blenderStudioSource = BlenderStudioSource(
+            cache: BlenderStudioFileCache(directory: store.baseDirectory)
+        )
         let aggregator = StreamAggregator(
             profileManager: manager,
             stremioClient: stremioClient,
             pluginRuntime: pluginRuntime,
             pluginRepositoryManager: repoManager,
             downloadManager: downloader,
-            tmdbClient: tmdb
+            tmdbClient: tmdb,
+            blenderStudio: blenderStudioSource,
+            blenderEnabled: { box.settings.blenderStudioEnabled }
         )
 
         let config: TrackerClientConfiguration
@@ -303,6 +315,7 @@ final class AppContainer {
         self.downloadManager = downloader
         self.p2pGuard = guardInstance
         self.streamAggregator = aggregator
+        self.blenderStudioSource = blenderStudioSource
         self.webPageLinks = WebPageLinks(directory: store.baseDirectory)
         self.playbackLog = PlaybackLog(directory: store.baseDirectory)
         self.skipSegmentResolver = skipSegmentResolver
@@ -637,6 +650,16 @@ final class AppContainer {
         let tmdb = tmdbClient
         let cinemeta = cinemetaClient
         let box = settingsBox
+        let catalogFallback: TitleDetailLoader.CatalogDetailsOperation?
+        if BlenderStudioCatalog.film(matching: title) != nil {
+            catalogFallback = {
+                guard box.settings.blenderStudioEnabled,
+                      let film = BlenderStudioCatalog.film(matching: title) else { return nil }
+                return BlenderStudioCatalog.details(for: film)
+            }
+        } else {
+            catalogFallback = nil
+        }
         return TitleDetailLoader(
             title: title,
             tmdbKeyProvider: { box.settings.tmdbAPIKey },
@@ -651,7 +674,8 @@ final class AppContainer {
             },
             cinemetaDetailsMatching: { title in
                 try await cinemeta.titleDetails(matching: title)
-            }
+            },
+            catalogDetails: catalogFallback
         )
     }
 
@@ -910,6 +934,9 @@ final class AppContainer {
         case .direct(let url):
             if url.isFileURL {
                 throw AppContainerError.localFileAlreadyDownloaded
+            }
+            guard stream.allowsDownload else {
+                throw AppContainerError.downloadNotOffered
             }
             return try await downloadManager.enqueueDirectDownload(
                 stream: stream,

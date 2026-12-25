@@ -27,8 +27,19 @@ struct TonightThreeDeck: Equatable, Sendable {
     @discardableResult
     mutating func showThreeOthers() -> Bool {
         guard !remaining.isEmpty else { return false }
-        let fresh = Array(remaining.prefix(3))
-        remaining.removeFirst(fresh.count)
+        var fresh: [TonightPick] = []
+        var skipped: [TonightPick] = []
+        while fresh.count < 3, !remaining.isEmpty {
+            let pick = remaining.removeFirst()
+            if BlenderStudioCatalog.isBuiltIn(pick.title),
+               fresh.contains(where: { BlenderStudioCatalog.isBuiltIn($0.title) }) {
+                skipped.append(pick)
+                continue
+            }
+            fresh.append(pick)
+        }
+        remaining.insert(contentsOf: skipped, at: 0)
+        guard !fresh.isEmpty else { return false }
         current = fresh
         seenIDs.formUnion(fresh.map(\.id))
         isFirstPage = false
@@ -53,6 +64,10 @@ struct TonightThreeDeck: Equatable, Sendable {
         var next = Array((leading + kept).prefix(3))
         seenIDs.formUnion(next.map(\.id))
         for pick in fresh where next.count < 3 && pick.kind == .newToYou && !seenIDs.contains(pick.id) {
+            if BlenderStudioCatalog.isBuiltIn(pick.title),
+               next.contains(where: { BlenderStudioCatalog.isBuiltIn($0.title) }) {
+                continue
+            }
             next.append(pick)
             seenIDs.insert(pick.id)
         }

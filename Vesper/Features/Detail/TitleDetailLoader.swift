@@ -21,6 +21,9 @@ final class TitleDetailLoader {
     typealias TMDBResolveOperation = @Sendable (String) async throws -> Title?
     typealias CinemetaIMDbOperation = @Sendable (String, TitleKind) async throws -> TitleDetails?
     typealias CinemetaMatchingOperation = @Sendable (Title) async throws -> TitleDetails?
+    /// Full details kept in the app (Blender Studio), used when TMDB cannot
+    /// be asked.
+    typealias CatalogDetailsOperation = @Sendable () -> TitleDetails?
 
     private enum Event: @unchecked Sendable {
         case tmdb(Result<TitleDetails?, Error>)
@@ -58,10 +61,12 @@ final class TitleDetailLoader {
     @ObservationIgnored private let tmdbResolveExternalID: TMDBResolveOperation
     @ObservationIgnored private let cinemetaDetailsByIMDb: CinemetaIMDbOperation
     @ObservationIgnored private let cinemetaDetailsMatching: CinemetaMatchingOperation
+    @ObservationIgnored private let catalogDetails: CatalogDetailsOperation?
     @ObservationIgnored private let hedgeDelay: TimeInterval
 
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var hasCatalogDetails = false
 
     // @inline(never): see BackgroundDownloadKeepAlive.init for why.
     @inline(never)
@@ -72,7 +77,8 @@ final class TitleDetailLoader {
         tmdbResolveExternalID: @escaping TMDBResolveOperation,
         cinemetaDetailsByIMDb: @escaping CinemetaIMDbOperation,
         cinemetaDetailsMatching: @escaping CinemetaMatchingOperation,
-        hedgeDelay: TimeInterval = 1.0
+        hedgeDelay: TimeInterval = 1.0,
+        catalogDetails: CatalogDetailsOperation? = nil
     ) {
         self.title = title
         self.tmdbKeyProvider = tmdbKeyProvider
@@ -80,6 +86,7 @@ final class TitleDetailLoader {
         self.tmdbResolveExternalID = tmdbResolveExternalID
         self.cinemetaDetailsByIMDb = cinemetaDetailsByIMDb
         self.cinemetaDetailsMatching = cinemetaDetailsMatching
+        self.catalogDetails = catalogDetails
         self.hedgeDelay = max(0, hedgeDelay)
     }
 
@@ -143,6 +150,11 @@ final class TitleDetailLoader {
             }
         }
 
+        let catalog = catalogDetails?()
+        if let catalog, details == nil || hasCatalogDetails {
+            applyCatalogDetails(catalog, generation: gen)
+        }
+
         let rawKey = tmdbKeyProvider().trimmingCharacters(in: .whitespacesAndNewlines)
         let hasKey = !rawKey.isEmpty
         let rawIMDb = title.externalIDs.imdbID?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -160,6 +172,8 @@ final class TitleDetailLoader {
         }
 
         guard canUseTMDB else {
+            // A catalogue film already has its full text, art and facts.
+            if catalog != nil { return }
             do {
                 let loaded = try await cinemetaOperation()
                 guard gen == generation, !Task.isCancelled else { return }
@@ -297,11 +311,24 @@ final class TitleDetailLoader {
 
     // MARK: - State application
 
+    private func applyCatalogDetails(_ loaded: TitleDetails, generation gen: Int) {
+        guard gen == generation else { return }
+        let changed = details != loaded || usingCinemetaFallback
+        details = loaded
+        usingCinemetaFallback = false
+        hasCatalogDetails = true
+        detailsError = nil
+        if changed {
+            detailsVersion += 1
+        }
+    }
+
     private func applyTMDBDetails(_ loaded: TitleDetails, generation gen: Int) {
         guard gen == generation else { return }
         let changed = details != loaded || usingCinemetaFallback
         details = loaded
         usingCinemetaFallback = false
+        hasCatalogDetails = false
         detailsError = nil
         if changed {
             detailsVersion += 1
@@ -310,6 +337,8 @@ final class TitleDetailLoader {
 
     private func applyCinemetaDetails(_ loaded: TitleDetails, generation gen: Int) {
         guard gen == generation else { return }
+        // The built-in catalogue text is fuller than Cinemeta's.
+        if hasCatalogDetails { return }
         // Never downgrade details that TMDB already supplied.
         if details != nil, !usingCinemetaFallback { return }
 
@@ -349,6 +378,11 @@ final class TitleDetailLoader {
 
     private func applyError(_ message: String, generation gen: Int) {
         guard gen == generation else { return }
+        if hasCatalogDetails {
+            usingCinemetaFallback = false
+            detailsError = nil
+            return
+        }
         usingCinemetaFallback = false
         detailsError = message
     }
