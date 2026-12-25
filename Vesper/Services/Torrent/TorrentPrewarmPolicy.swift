@@ -1,7 +1,7 @@
 import Foundation
 
-/// Decides whether the torrent engine (and with it DHT) may be warmed up in
-/// the background after launch.
+/// Decides whether the torrent engine (and with it DHT) may be warmed up
+/// before a torrent is played.
 public enum TorrentPrewarmPolicy {
     public static func hasTorrentCapableSource(addons: [Addon], plugins: [Plugin]) -> Bool {
         let hasStreamAddon = addons.contains { addon in

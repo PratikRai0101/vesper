@@ -159,9 +159,6 @@ final class AppContainer {
     @ObservationIgnored private var isObservingSettings = false
     @ObservationIgnored private var lastAppliedSettings: AppSettings?
     @ObservationIgnored private var hasCompletedInitialBootstrap = false
-    @ObservationIgnored private var prewarmTask: Task<Void, Never>?
-    @ObservationIgnored private var didScheduleTorrentPrewarm = false
-    @ObservationIgnored private var didPrewarmTorrentEngine = false
     @ObservationIgnored private let networkPathObserver: NetworkPathObserver
     @ObservationIgnored private var networkPathObserverID: UUID?
     @ObservationIgnored private let p2pPollInterval: TimeInterval
@@ -358,7 +355,6 @@ final class AppContainer {
         await downloadManager.refresh()
         hasCompletedInitialBootstrap = true
         ensureSettingsObservation()
-        scheduleTorrentEnginePrewarm()
     }
 
     // MARK: - Foreground engine health
@@ -473,18 +469,10 @@ final class AppContainer {
         }
         if !allowed {
             isEngineRunning = false
-            didPrewarmTorrentEngine = false
-            prewarmTask?.cancel()
-            prewarmTask = nil
             stopP2PPolling()
             return
         }
         updateP2PPolling()
-        if didScheduleTorrentPrewarm && !didPrewarmTorrentEngine {
-            Task { @MainActor [weak self] in
-                _ = await self?.prewarmTorrentEngineIfAllowed()
-            }
-        }
     }
 
     private func updateP2PPolling() {
@@ -526,28 +514,14 @@ final class AppContainer {
 
     // MARK: - Torrent engine warm start
 
-    private func scheduleTorrentEnginePrewarm(delayNanoseconds: UInt64 = 350_000_000) {
-        guard !didScheduleTorrentPrewarm else { return }
-        didScheduleTorrentPrewarm = true
-        prewarmTask = Task { @MainActor [weak self] in
-            if delayNanoseconds > 0 {
-                try? await Task.sleep(nanoseconds: delayNanoseconds)
-            }
-            guard let self, !Task.isCancelled else { return }
-            _ = await self.prewarmTorrentEngineIfAllowed()
-        }
-    }
-
     /// Starts the engine (DHT warm-up, restored paused torrents) only when an
     /// enabled source can supply torrents and the P2P safety toggles allow P2P
-    /// on the current network. Returns whether the engine was started.
+    /// on the current network. Called when a torrent may be played next, not at
+    /// launch: a running engine keeps the radio busy. Returns whether the
+    /// engine is running.
     @discardableResult
     func prewarmTorrentEngineIfAllowed() async -> Bool {
-        if didPrewarmTorrentEngine {
-            let running = await torrentEngine.isRunning()
-            if running { return true }
-            didPrewarmTorrentEngine = false
-        }
+        if await torrentEngine.isRunning() { return true }
         let allowed = TorrentPrewarmPolicy.shouldPrewarm(
             settings: profileManager.settings,
             guard: p2pGuard,
@@ -564,7 +538,6 @@ final class AppContainer {
             guard currentP2PAllowed() else { return false }
             let running = await torrentEngine.isRunning()
             guard running else { return false }
-            didPrewarmTorrentEngine = true
             isEngineRunning = true
             updateP2PPolling()
             return true

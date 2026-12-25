@@ -82,6 +82,9 @@ extension AppContainer {
 
         let search = newSearch(title: title, episode: episode)
         while let batch = await search.next() {
+            if remembered?.isTorrent ?? true, batch.streams.contains(where: \.isTorrent) {
+                Task { await prewarmTorrentEngineIfAllowed() }
+            }
             guard let remembered else { continue }
             // Sources are matched one at a time: merging equal Streams from
             // several sources keeps only one source's name.

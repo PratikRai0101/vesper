@@ -256,8 +256,6 @@ final class AppContainerP2PGatingTests: XCTestCase {
         XCTAssertEqual(allowedCalls, [false], "bootstrap must block P2P before anything can start")
         let prewarmed = await container.prewarmTorrentEngineIfAllowed()
         XCTAssertFalse(prewarmed)
-        // Let the scheduled background prewarm task run too.
-        try? await Task.sleep(nanoseconds: 500_000_000)
         let startCount = await engine.startCount
         let running = await engine.isRunning()
         XCTAssertEqual(startCount, 0, "VPN-only without VPN must not start the engine or DHT")
@@ -265,7 +263,29 @@ final class AppContainerP2PGatingTests: XCTestCase {
         XCTAssertFalse(container.isP2PPollingActive)
     }
 
-    func testVPNOnlyWithVPNPrewarmsInBackgroundAndStartsSlowPoll() async throws {
+    func testLaunchAndNetworkChangesDoNotStartTheEngine() async throws {
+        let store = try await prepareStore(settings: AppSettings(), addonEnabled: true)
+        let engine = FakeTorrentEngine()
+        let observer = NetworkPathObserver(watchesSystemPath: false)
+        let container = try await makeContainer(
+            storeDirectory: store,
+            engine: engine,
+            guardInstance: P2PNetworkGuard(snapshotProvider: {
+                P2PNetworkSnapshot(isConnected: true, isCellular: false, isWiFi: true)
+            }),
+            observer: observer
+        )
+        observer.simulatePathChange(isSatisfied: true)
+        await container.handleAppBecameActive()
+        try? await Task.sleep(nanoseconds: 500_000_000)
+
+        let startCount = await engine.startCount
+        XCTAssertEqual(startCount, 0, "a running engine keeps the radio busy while nobody watches")
+        let warmedUp = await container.prewarmTorrentEngineIfAllowed()
+        XCTAssertTrue(warmedUp)
+    }
+
+    func testVPNOnlyWithVPNWarmsUpAndStartsSlowPoll() async throws {
         let store = try await prepareStore(
             settings: AppSettings(vpnOnlyP2P: true),
             addonEnabled: true
@@ -285,8 +305,8 @@ final class AppContainerP2PGatingTests: XCTestCase {
             engine: engine,
             guardInstance: guardInstance
         )
-        let started = await waitUntil { await engine.startCount >= 1 }
-        XCTAssertTrue(started, "background prewarm should start the engine when allowed")
+        let started = await container.prewarmTorrentEngineIfAllowed()
+        XCTAssertTrue(started)
         let running = await engine.isRunning()
         XCTAssertTrue(running)
         XCTAssertTrue(container.isP2PPollingActive)
@@ -355,7 +375,7 @@ final class AppContainerP2PGatingTests: XCTestCase {
             observer: observer,
             pollInterval: 0.02
         )
-        let prewarmed = await waitUntil { await engine.startCount >= 1 }
+        let prewarmed = await container.prewarmTorrentEngineIfAllowed()
         XCTAssertTrue(prewarmed)
 
         try await container.updateSettings { $0.vpnOnlyP2P = true }
@@ -416,7 +436,7 @@ final class AppContainerP2PGatingTests: XCTestCase {
             observer: observer,
             pollInterval: 60.0
         )
-        let prewarmed = await waitUntil { await engine.startCount >= 1 }
+        let prewarmed = await container.prewarmTorrentEngineIfAllowed()
         XCTAssertTrue(prewarmed)
 
         box.snapshot = P2PNetworkSnapshot(
@@ -439,7 +459,9 @@ final class AppContainerP2PGatingTests: XCTestCase {
             activeVPNInterfaces: ["utun4"]
         )
         observer.simulatePathChange(isSatisfied: true)
-        let restarted = await waitUntil(timeout: 1.0) { await engine.isRunning() }
+        let allowedAgain = await waitUntil { await engine.p2pAllowedCalls.last == true }
+        XCTAssertTrue(allowedAgain)
+        let restarted = await container.prewarmTorrentEngineIfAllowed()
         XCTAssertTrue(restarted)
     }
 
@@ -460,7 +482,7 @@ final class AppContainerP2PGatingTests: XCTestCase {
             engine: engine,
             guardInstance: guardInstance
         )
-        let prewarmed = await waitUntil { await engine.startCount >= 1 }
+        let prewarmed = await container.prewarmTorrentEngineIfAllowed()
         XCTAssertTrue(prewarmed)
         XCTAssertFalse(container.isP2PPollingActive, "no strict setting, no slow poll")
 
@@ -472,7 +494,9 @@ final class AppContainerP2PGatingTests: XCTestCase {
         XCTAssertFalse(container.isP2PPollingActive)
 
         try await container.updateSettings { $0.vpnOnlyP2P = false }
-        let restarted = await waitUntil { await engine.isRunning() }
+        let allowedAgain = await waitUntil { await engine.p2pAllowedCalls.last == true }
+        XCTAssertTrue(allowedAgain)
+        let restarted = await container.prewarmTorrentEngineIfAllowed()
         XCTAssertTrue(restarted)
     }
 
@@ -498,8 +522,10 @@ final class AppContainerP2PGatingTests: XCTestCase {
 
         box.snapshot = P2PNetworkSnapshot(isConnected: true, isCellular: false, isWiFi: true)
         observer.simulatePathChange(isSatisfied: true)
-        let started = await waitUntil { await engine.isRunning() }
-        XCTAssertTrue(started, "allowing P2P triggers background prewarm")
+        let allowed = await waitUntil { await engine.p2pAllowedCalls.last == true }
+        XCTAssertTrue(allowed)
+        let started = await container.prewarmTorrentEngineIfAllowed()
+        XCTAssertTrue(started)
         let polling = await waitUntil { container.isP2PPollingActive }
         XCTAssertTrue(polling)
 

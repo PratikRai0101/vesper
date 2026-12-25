@@ -21,6 +21,10 @@ struct StreamPickerOverlay: View {
         loader.isFinished && loader.ranked.isEmpty
     }
 
+    private var offersTorrent: Bool {
+        loader.ranked.contains { $0.isAllowed && $0.stream.isTorrent }
+    }
+
     private var showsVPN: Bool {
         loader.isFinished && TitlePlaybackPlanner.vpnRequired(loader.ranked)
     }
@@ -77,6 +81,10 @@ struct StreamPickerOverlay: View {
             if context.resumesPlaybackOnVPN {
                 checkVPN()
             }
+        }
+        .task(id: offersTorrent) {
+            guard offersTorrent else { return }
+            await container.prewarmTorrentEngineIfAllowed()
         }
         .task(id: showsNoStreams) {
             guard showsNoStreams else { return }
