@@ -493,7 +493,12 @@ enum TonightThreePlanner {
         return lookup
     }
 
-    private static func matches(_ progress: WatchProgress, download: DownloadItem) -> Bool {
+    /// True when one of the completed Downloads covers this Watch Progress target.
+    static func isDownloaded(_ progress: WatchProgress, downloads: [DownloadItem]) -> Bool {
+        downloads.contains { $0.state == .completed && matches(progress, download: $0) }
+    }
+
+    static func matches(_ progress: WatchProgress, download: DownloadItem) -> Bool {
         guard progress.target.titleID == download.titleID else { return false }
         switch progress.target {
         case .title:

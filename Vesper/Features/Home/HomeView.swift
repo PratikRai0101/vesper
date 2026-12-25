@@ -1,215 +1,252 @@
 import SwiftUI
 
 struct HomeView: View {
-    @Environment(AppContainer.self) private var container
-    @Environment(AppRouter.self) private var router
-    @Environment(\.scenePhase) private var scenePhase
+    @Environment(AppContainer.self) var container
+    @Environment(AppRouter.self) var router
+    @Environment(\.scenePhase) var scenePhase
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
 
-    @State private var stremioShelves: [StremioShelf] = []
-    @State private var continueItems: [ContinueWatchingEntry] = []
+    @State var recommendations = HomeRecommendationsLoader()
+    @State var stremioLoader = HomeStremioLoader()
+    @State var stremioResolvingID: String?
+    @State var stremioAlertMessage: String?
+    @State var continueItems: [ContinueWatchingEntry] = []
+    @State var deck: TonightThreeDeck?
+    @State var offlinePicks: [TonightPick] = []
+    @State var offlineWaiting: [ContinueWatchingEntry] = []
+    @State var selectedPickID: String?
+    @State var selectedOfflinePickID: String?
+    @State var holdEntry: ContinueWatchingEntry?
 
-    @State private var isLoadingStremio = false
-    /// The banner Title or card whose Stream is being looked for.
-    @State private var startingID: String?
-    @State private var startTask: Task<Void, Never>?
-    @State private var resolvingPreviewID: String?
-    @State private var stremioAlertMessage: String?
+    @State var startingID: String?
+    @State var startTask: Task<Void, Never>?
+    @State var pickerContext: StreamPickerContext?
+    @State var pendingPickerPlayback: PendingPlayback?
 
-    @State private var pickerContext: StreamPickerContext?
-    @State private var pendingPickerPlayback: PendingPlayback?
+    @State var isConnected = true
+    @State var homeFeedLoadedOnce = false
+    @State var continueLoadedOnce = false
 
-    private var loader: HomeFeedLoader {
-        container.homeFeedLoader
-    }
+    var manager: ProfileManager { container.profileManager }
+    var feedLoader: HomeFeedLoader { container.homeFeedLoader }
 
     // MARK: - Reload keys
 
-    private var tmdbKey: String {
-        container.profileManager.settings.tmdbAPIKey
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+    var tmdbKey: String {
+        manager.settings.tmdbAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var hasTMDBKey: Bool { !tmdbKey.isEmpty }
+    var hasTMDBKey: Bool { !tmdbKey.isEmpty }
 
-    private var tmdbLoadKey: String {
-        "\(tmdbKey)|\(container.profileManager.settings.tmdbBaseURL)"
+    var tmdbLoadKey: String {
+        "\(tmdbKey)|\(manager.settings.tmdbBaseURL)"
     }
 
-    private var stremioLoadKey: String {
-        container.profileManager.addons.map { addon in
-            let catalogs = addon.catalogs
-                .map { "\($0.type):\($0.id):\($0.name ?? "")" }
-                .joined(separator: ",")
-            return "\(addon.id)|\(addon.manifestURL.absoluteString)|\(addon.isEnabled)|\(catalogs)"
-        }
-        .joined(separator: ";")
+    var recommendationReloadKey: String {
+        guard let profileID = manager.activeProfileID else { return "none" }
+        let state = manager.activeProfileState
+        let settings = manager.settings
+        return [
+            profileID.uuidString,
+            RecommendationFingerprint.make(profileID: profileID, state: state),
+            settings.tmdbAPIKey,
+            settings.tmdbBaseURL
+        ].joined(separator: "|")
     }
 
-    private var continueLoadKey: String {
-        let manager = container.profileManager
+    var continueLoadKey: String {
         let progressPart = manager.watchProgress.map { item in
             "\(item.target.id)|\(item.positionSeconds)|\(item.isCompleted)|\(item.updatedAt.timeIntervalSinceReferenceDate)"
-        }
-        .joined(separator: ";")
+        }.joined(separator: ";")
         let libraryPart = manager.library.map { $0.title.id }.joined(separator: ",")
         return "\(manager.activeProfileID?.uuidString ?? "none")|\(tmdbKey)|\(libraryPart)|\(progressPart)"
+    }
+
+    /// Everything the Three picks and offline rows depend on.
+    var planSignature: String {
+        let state = manager.activeProfileState
+        let progress = state.watchProgress.map {
+            "\($0.id)|\($0.positionSeconds)|\($0.durationSeconds)|\($0.isCompleted)|\($0.updatedAt.timeIntervalSinceReferenceDate)"
+        }.joined(separator: ";")
+        let library = state.library.map { "\($0.title.id)|\($0.title.name)" }.joined(separator: ",")
+        let feedback = state.recommendations.feedback.map {
+            "\($0.titleKey)|\($0.kind.rawValue)"
+        }.joined(separator: ",")
+        let pool = recommendations.rankedPool.map(\.identity.key).joined(separator: ",")
+        let nextUp = recommendations.nextUp.map(\.id).joined(separator: ",")
+        let discovery = discoveryTitles.map(\.id).joined(separator: ",")
+        let downloads = container.downloadManager.downloads.map {
+            "\($0.id)|\($0.state.rawValue)|\($0.titleID)|\($0.episodeID ?? "")|\($0.displayName)"
+        }.joined(separator: ",")
+        let continueTitles = continueItems.map {
+            "\($0.title.id)|\($0.title.name)|\($0.title.backdropPath ?? "")|\($0.title.posterPath ?? "")"
+        }.joined(separator: ",")
+        return [
+            manager.activeProfileID?.uuidString ?? "none",
+            progress, library, feedback, pool, nextUp, discovery, downloads, continueTitles
+        ].joined(separator: "¶")
+    }
+
+    var libraryIDs: Set<String> {
+        Set(manager.library.map { $0.title.id })
+    }
+
+    var discoveryTitles: [Title] {
+        var titles: [Title] = []
+        for shelf in feedLoader.shelves {
+            titles.append(contentsOf: shelf.titles)
+        }
+        titles.append(contentsOf: feedLoader.heroTitles)
+        return titles
+    }
+
+    var discoveryShelves: [HomeShelf] {
+        Array(
+            feedLoader.shelfSlots
+                .compactMap(\.shelf)
+                .filter { !$0.titles.isEmpty }
+                .prefix(3)
+        )
+    }
+
+    var personalShelves: [ForYouShelf] {
+        Array(recommendations.shelves.prefix(3))
+    }
+
+    var selectedPick: TonightPick? {
+        guard let deck else { return nil }
+        if let selectedPickID,
+           let match = deck.current.first(where: { $0.id == selectedPickID }) {
+            return match
+        }
+        return deck.current.first
+    }
+
+    var selectedOfflinePick: TonightPick? {
+        if let selectedOfflinePickID,
+           let match = offlinePicks.first(where: { $0.id == selectedOfflinePickID }) {
+            return match
+        }
+        return offlinePicks.first
+    }
+
+    var isInitialLoading: Bool {
+        if !isConnected { return false }
+        if selectedPick != nil { return false }
+        if !recommendations.hasLoaded || !homeFeedLoadedOnce || !continueLoadedOnce {
+            return true
+        }
+        return false
+    }
+
+    var showsEmptyState: Bool {
+        guard !isInitialLoading else { return false }
+        if selectedPick != nil { return false }
+        if !continueItems.isEmpty { return false }
+        if !personalShelves.isEmpty || !discoveryShelves.isEmpty { return false }
+        return true
     }
 
     // MARK: - Body
 
     var body: some View {
-        let libraryIDs = Set(container.profileManager.library.map { $0.title.id })
-        let completedDownloads = container.downloadManager.downloads
-            .filter { $0.state == .completed }
-            .sorted { ($0.completedAt ?? $0.createdAt) > ($1.completedAt ?? $1.createdAt) }
-        let hero = displayHeroTitles
-
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                if !hasTMDBKey {
-                    tmdbKeyBanner
-                        .padding(.horizontal, 24)
-                        .padding(.top, 16)
-                }
-
-                if let errorMessage = loader.errorMessage {
-                    VesperMessageBanner(
-                        tone: .error,
-                        message: errorMessage,
-                        actionTitle: "Retry",
-                        action: { Task { await loader.refresh() } }
-                    )
-                    .padding(.horizontal, 24)
-                }
-
-                if loader.showsTMDBUnreachableBanner {
-                    VesperMessageBanner(
-                        tone: .warning,
-                        message: "TMDB unreachable — showing Cinemeta catalog",
-                        actionTitle: "Retry",
-                        action: { Task { await loader.refresh() } }
-                    )
-                    .padding(.horizontal, 24)
-                }
-
-                if !hero.isEmpty {
-                    HeroSpotlightView(
-                        titles: hero,
-                        libraryIDs: libraryIDs,
-                        onPlay: { play($0, id: $0.id) },
-                        onDetails: { router.push($0) },
-                        onToggleLibrary: { toggleLibrary($0) }
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 28) {
-                    if let startingID, hero.contains(where: { $0.id == startingID }) {
-                        HStack(spacing: 10) {
-                            ProgressView().tint(VesperTheme.accent)
-                            Text("Finding the best Stream…")
-                                .font(VesperFont.callout)
-                                .foregroundStyle(VesperTheme.textSecondary)
-                        }
+        GeometryReader { proxy in
+            let layout = VesperLayoutClass(width: proxy.size.width)
+            ZStack(alignment: .top) {
+                Group {
+                    if isInitialLoading {
+                        HomeLoadingView(width: proxy.size.width, layout: layout)
+                    } else if !isConnected {
+                        offlinePage(width: proxy.size.width, layout: layout)
+                    } else {
+                        onlinePage(width: proxy.size.width, layout: layout)
                     }
+                }
+                .blur(radius: holdEntry == nil ? 0 : 18)
+                .opacity(holdEntry == nil ? 1 : 0.55)
+                .allowsHitTesting(holdEntry == nil)
+                .accessibilityHidden(holdEntry != nil)
 
-                    ContinueWatchingRow(
-                        entries: continueItems,
-                        startingID: startingID,
-                        onPlay: { play($0) },
-                        onStartFromBeginning: { play($0, fromBeginning: true) },
-                        onMarkWatched: { entry in
-                            Task { try? await container.profileManager.markWatched(entry.progress) }
+                if let holdEntry {
+                    HomeHoldMenuView(
+                        entry: holdEntry,
+                        layout: layout,
+                        onDismiss: { closeHoldMenu() },
+                        onDetails: {
+                            let title = holdEntry.title
+                            closeHoldMenu()
+                            router.push(title)
                         },
-                        onDetails: { router.push($0.title) },
-                        onRemove: { entry in removeWatchProgress(entry) }
-                    )
-
-                    ForYouShelvesView(startingID: startingID) { item in
-                        play(
-                            item.series,
-                            id: item.id,
-                            episode: (item.seasonNumber, item.episodeNumber)
-                        )
-                    }
-                    // Home discovery shelves are inserted directly below
-                    // Continue Watching. Keep new rows anchored here.
-                    DownloadShelfRow(
-                        downloads: completedDownloads,
-                        onPlay: { item in
-                            Task { _ = await container.playOfflineDownload(item) }
-                        }
-                    )
-
-                    ForEach(loader.shelfSlots) { slot in
-                        Group {
-                            if let shelf = slot.shelf {
-                                PosterShelfRow(title: shelf.title, titles: shelf.titles) { title in
-                                    router.push(title)
-                                }
-                            } else if loader.loadCycle == 0 || loader.isLoading {
-                                HomeShelfLoadingPlaceholder(title: slot.title)
+                        onStartFromBeginning: {
+                            let entry = holdEntry
+                            closeHoldMenu()
+                            playContinue(entry, fromBeginning: true)
+                        },
+                        onChooseAnotherStream: {
+                            let entry = holdEntry
+                            closeHoldMenu()
+                            chooseAnotherStream(entry)
+                        },
+                        onMarkWatched: {
+                            let progress = holdEntry.progress
+                            closeHoldMenu()
+                            Task { try? await container.profileManager.markWatched(progress) }
+                        },
+                        onRemove: {
+                            let progress = holdEntry.progress
+                            closeHoldMenu()
+                            Task {
+                                try? await container.profileManager.removeWatchProgress(
+                                    target: progress.target
+                                )
                             }
                         }
-                        .task(id: loader.loadCycle) {
-                            loader.loadShelfIfNeeded(id: slot.id)
-                        }
-                    }
-
-                    ForEach(stremioShelves) { shelf in
-                        StremioCatalogShelfRow(
-                            shelf: shelf,
-                            resolvingPreviewID: resolvingPreviewID,
-                            onSelect: { preview in openStremioPreview(preview, shelf: shelf) }
-                        )
-                    }
-
-                    if isLoadingStremio && stremioShelves.isEmpty {
-                        HStack(spacing: 10) {
-                            ProgressView().tint(VesperTheme.textSecondary)
-                            Text("Loading Stremio Catalog Addon shelves…")
-                                .font(VesperFont.callout)
-                                .foregroundStyle(VesperTheme.textSecondary)
-                        }
-                    }
-
-                    if showsEmptyState {
-                        VesperEmptyState(
-                            systemImage: "film.stack",
-                            title: "Nothing here yet",
-                            message: hasTMDBKey
-                                ? "Check your connection and pull to refresh, or install a Stremio Catalog Addon in Sources to discover Streams and shelves."
-                                : "Add your free TMDB API key in Settings to unlock discovery & metadata, or install a Stremio Catalog Addon in Sources to see shelves here."
-                        )
-                        .padding(.top, 8)
-                    }
+                    )
+                    .transition(.opacity)
+                    .zIndex(5)
                 }
-                .padding(.horizontal, 24)
-                .padding(.bottom, 40)
             }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: holdEntry?.id)
         }
-        .scrollIndicators(.hidden)
         .background(VesperTheme.canvas.ignoresSafeArea())
-        .navigationTitle("Home")
-        .navigationBarTitleDisplayMode(.inline)
-        .task(id: tmdbLoadKey) {
-            await loader.loadIfNeeded()
+        .onChange(of: planSignature, initial: true) { _, _ in
+            rebuildPlan()
         }
-        .task(id: stremioLoadKey) {
-            await loadStremioShelves()
+        .task(id: tmdbLoadKey) {
+            await feedLoader.loadIfNeeded()
+            guard !Task.isCancelled else { return }
+            homeFeedLoadedOnce = true
+        }
+        .task(id: recommendationReloadKey) {
+            await loadRecommendations(force: false)
         }
         .task(id: continueLoadKey) {
             await loadContinueWatching()
         }
-        .onChange(of: scenePhase) { _, newPhase in
-            guard newPhase == .active else { return }
-            Task { await loader.handleForeground() }
+        .task(id: stremioKey) {
+            await stremioLoader.load(addons: manager.addons, client: container.stremioClient)
+        }
+        .task {
+            await monitorConnectivity()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            Task {
+                await feedLoader.handleForeground()
+                guard !Task.isCancelled else { return }
+                homeFeedLoadedOnce = true
+                await loadRecommendations(force: false)
+                await loadContinueWatching()
+            }
         }
         .refreshable {
-            await loader.refresh()
-            await loadStremioShelves()
-            await loadContinueWatching()
+            await refreshAll()
         }
-        .onDisappear(perform: cancelStart)
+        .onDisappear {
+            cancelStart()
+            if holdEntry != nil { closeHoldMenu() }
+        }
         .sheet(item: $pickerContext, onDismiss: launchPendingPickerPlayback) { context in
             StreamPickerSheet(context: context) { stream, available in
                 pendingPickerPlayback = PendingPlayback(
@@ -242,404 +279,160 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Banner & derived state
+    // MARK: - Online page
 
-    private var tmdbKeyBanner: some View {
-        HStack(alignment: .center, spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(VesperTheme.accent.opacity(0.14))
-                Image(systemName: "key.horizontal.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(VesperTheme.accent)
-            }
-            .frame(width: 38, height: 38)
+    func onlinePage(width: CGFloat, layout: VesperLayoutClass) -> some View {
+        let margin = layout.horizontalMargin
+        let contentHeight: CGFloat = layout == .landscape ? 536
+            : (layout == .portrait ? 640 : 430)
+        let backdropHeight: CGFloat = layout == .landscape ? 834
+            : (layout == .portrait ? 900 : 620)
+        let heroAreaHeight = selectedPick == nil
+            ? (layout == .compact ? 120 : 140)
+            : contentHeight
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Unlock discovery & metadata")
-                    .font(VesperFont.headline)
-                    .foregroundStyle(VesperTheme.textPrimary)
-                Text("Add your free TMDB API key in Settings to unlock discovery & metadata, including posters, cast, trailers, and Seasons & Episodes. Without a key, Home shows the Cinemeta catalog.")
-                    .font(VesperFont.callout)
-                    .foregroundStyle(VesperTheme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 8)
-
-            Button("Open Settings") {
-                router.open(.settings)
-            }
-            .buttonStyle(VesperPrimaryButtonStyle())
-        }
-        .padding(15)
-        .background(
-            RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                .fill(VesperTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                .strokeBorder(VesperTheme.border, lineWidth: 1)
-        )
-    }
-
-    private var displayHeroTitles: [Title] {
-        if !loader.heroTitles.isEmpty {
-            return loader.heroTitles
-        }
-        var seen = Set<String>()
-        var fallback: [Title] = []
-        for entry in continueItems where seen.insert(entry.title.id).inserted {
-            fallback.append(entry.title)
-        }
-        for item in container.profileManager.library where seen.insert(item.title.id).inserted {
-            fallback.append(item.title)
-        }
-        return Array(fallback.prefix(5))
-    }
-
-    private var showsEmptyState: Bool {
-        displayHeroTitles.isEmpty
-            && continueItems.isEmpty
-            && container.downloadManager.downloads.filter { $0.state == .completed }.isEmpty
-            && loader.shelves.isEmpty
-            && stremioShelves.isEmpty
-            && loader.loadCycle > 0
-            && !loader.isLoading
-            && !isLoadingStremio
-            && loader.errorMessage == nil
-    }
-
-    // MARK: - Stremio shelves
-
-    private func loadStremioShelves() async {
-        let addons = container.profileManager.addons.filter { addon in
-            addon.isEnabled && !addon.catalogs.isEmpty
-        }
-        guard !addons.isEmpty else {
-            stremioShelves = []
-            isLoadingStremio = false
-            return
-        }
-
-        var requests: [(addon: Addon, catalog: AddonCatalog)] = []
-        for addon in addons {
-            for catalog in addon.catalogs where catalog.type == "movie" || catalog.type == "series" {
-                requests.append((addon, catalog))
-            }
-        }
-        requests = Array(requests.prefix(10))
-        guard !requests.isEmpty else {
-            stremioShelves = []
-            isLoadingStremio = false
-            return
-        }
-
-        isLoadingStremio = true
-        let client = container.stremioClient
-        let results = await withTaskGroup(of: (Int, StremioShelf?).self) { group in
-            for (index, request) in requests.enumerated() {
-                group.addTask {
-                    guard let items = try? await client.fetchCatalog(
-                        addon: request.addon,
-                        type: request.catalog.type,
-                        catalogID: request.catalog.id
-                    ) else {
-                        return (index, nil)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                ZStack(alignment: .top) {
+                    if let selected = selectedPick, let deck {
+                        HomeHeroStage(
+                            picks: deck.current,
+                            selectedID: selected.id,
+                            layout: layout,
+                            width: width,
+                            backdropHeight: backdropHeight,
+                            contentHeight: contentHeight,
+                            isInLibrary: libraryIDs.contains(selected.title.id),
+                            isOffline: false,
+                            reduceMotion: reduceMotion,
+                            onPlay: { play($0) },
+                            onToggleLibrary: { toggleLibrary($0.title) },
+                            onDetails: { router.push($0.title) }
+                        )
                     }
-                    let previews = Array(items.prefix(20))
-                    guard !previews.isEmpty else { return (index, nil) }
-                    let shelf = StremioShelf(
-                        id: "\(request.addon.id)|\(request.catalog.type)|\(request.catalog.id)",
-                        addonName: request.addon.name,
-                        catalogName: request.catalog.name ?? request.catalog.id,
-                        type: request.catalog.type,
-                        items: previews
-                    )
-                    return (index, shelf)
+
+                    VStack(alignment: .leading, spacing: 0) {
+                        Color.clear
+                            .frame(height: heroAreaHeight)
+                            .id("home-top")
+
+                        if !(deck?.current.isEmpty ?? true) {
+                            threeRow(layout: layout, isOffline: false)
+                                .padding(.horizontal, margin)
+                                .padding(.top, 36)
+                        }
+
+                        if !continueItems.isEmpty {
+                            ContinueWatchingRow(
+                                entries: continueItems,
+                                startingID: startingID,
+                                cardWidth: 256,
+                                onPlay: { playContinue($0) },
+                                onHold: { openHoldMenu($0) }
+                            )
+                            .padding(.horizontal, margin)
+                            .padding(.top, sectionGap(layout))
+                        }
+
+                        shelvesSection(layout: layout)
+                            .padding(.horizontal, margin)
+                            .padding(.top, 40)
+
+                        if showsEmptyState {
+                            emptyState
+                                .padding(.horizontal, margin)
+                                .padding(.top, 8)
+                        }
+
+                        Color.clear.frame(height: 40)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .top)
+            }
+            .scrollIndicators(.hidden)
+            .background(VesperTheme.canvas.ignoresSafeArea())
+            .onChange(of: router.scrollToTopSignal) { _, _ in
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                    proxy.scrollTo("home-top", anchor: .top)
                 }
             }
-            var collected: [(Int, StremioShelf?)] = []
-            for await result in group {
-                collected.append(result)
-            }
-            return collected
         }
-        guard !Task.isCancelled else { return }
-        stremioShelves = results.sorted { $0.0 < $1.0 }.compactMap(\.1)
-        isLoadingStremio = false
     }
 
-    private func openStremioPreview(_ preview: StremioMetaPreview, shelf: StremioShelf) {
-        guard resolvingPreviewID == nil else { return }
-        let rawID = preview.id.trimmingCharacters(in: .whitespacesAndNewlines)
-        let kind: TitleKind = shelf.type == "movie" ? .movie : .series
-        let hasKey = hasTMDBKey
-        let tmdbClient = container.tmdbClient
-        let cinemetaClient = container.cinemetaClient
+    // MARK: - Offline page
 
-        enum Resolution {
-            case imdb(String)
-            case tmdb(Int)
-        }
+    func offlinePage(width: CGFloat, layout: VesperLayoutClass) -> some View {
+        let margin = layout.horizontalMargin
+        let contentHeight: CGFloat = layout == .landscape ? 536
+            : (layout == .portrait ? 640 : 430)
+        let backdropHeight: CGFloat = layout == .landscape ? 834
+            : (layout == .portrait ? 900 : 620)
+        let selected = selectedOfflinePick
+        let heroAreaHeight = selected == nil
+            ? (layout == .compact ? 120 : 150)
+            : contentHeight
 
-        let resolution: Resolution
-        if rawID.hasPrefix("tt") {
-            resolution = .imdb(rawID)
-        } else if let tmdbID = AppContainer.tmdbID(from: rawID) {
-            resolution = .tmdb(tmdbID)
-        } else {
-            stremioAlertMessage = "This Stremio Catalog entry (\(rawID)) has no IMDb or TMDB ID, so it cannot be mapped to a canonical Title. Install an Addon whose catalog uses IMDb IDs."
-            return
-        }
+        return ScrollViewReader { proxy in
+            ScrollView {
+                ZStack(alignment: .top) {
+                    if let selected {
+                        HomeHeroStage(
+                            picks: offlinePicks,
+                            selectedID: selected.id,
+                            layout: layout,
+                            width: width,
+                            backdropHeight: backdropHeight,
+                            contentHeight: contentHeight,
+                            isInLibrary: libraryIDs.contains(selected.title.id),
+                            isOffline: true,
+                            reduceMotion: reduceMotion,
+                            onPlay: { playOffline($0) },
+                            onToggleLibrary: { toggleLibrary($0.title) },
+                            onDetails: { router.push($0.title) }
+                        )
+                    }
 
-        let previewName = preview.name
-        resolvingPreviewID = preview.id
-        Task {
-            defer { resolvingPreviewID = nil }
-            let tmdbOperation: @Sendable () async throws -> Title? = {
-                guard hasKey else { return nil }
-                switch resolution {
-                case .imdb(let imdbID):
-                    return try await tmdbClient.resolveExternalID(imdbID: imdbID)
-                case .tmdb(let tmdbID):
-                    return try await tmdbClient.titleDetails(tmdbID: tmdbID, kind: kind).title
+                    VStack(alignment: .leading, spacing: 0) {
+                        Color.clear
+                            .frame(height: heroAreaHeight)
+                            .id("home-top")
+
+                        if !offlinePicks.isEmpty {
+                            threeRow(layout: layout, isOffline: true)
+                                .padding(.horizontal, margin)
+                                .padding(.top, 36)
+                        } else {
+                            offlineEmptyState
+                                .padding(.horizontal, margin)
+                                .padding(.top, 12)
+                        }
+
+                        if !offlineWaiting.isEmpty {
+                            HomeOfflineWaitingRow(entries: offlineWaiting, cardWidth: 256)
+                                .padding(.horizontal, margin)
+                                .padding(.top, sectionGap(layout))
+                        }
+
+                        Color.clear.frame(height: 40)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .top)
+            }
+            .scrollIndicators(.hidden)
+            .background(VesperTheme.canvas.ignoresSafeArea())
+            .refreshable {
+                await refreshAll()
+            }
+            .onChange(of: router.scrollToTopSignal) { _, _ in
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                    proxy.scrollTo("home-top", anchor: .top)
                 }
             }
-            let cinemetaOperation: @Sendable () async throws -> Title? = {
-                switch resolution {
-                case .imdb(let imdbID):
-                    return try await cinemetaClient.titleDetails(imdbID: imdbID, kind: kind)?.title
-                case .tmdb(let tmdbID):
-                    let probe = Title(tmdbID: tmdbID, name: previewName, kind: kind)
-                    return try await cinemetaClient.titleDetails(matching: probe)?.title
-                }
-            }
-            let resolved = await PreviewTitleResolver.resolve(
-                hasTMDBKey: hasKey,
-                hedgeDelay: 1.0,
-                tmdb: tmdbOperation,
-                cinemeta: cinemetaOperation
-            )
-            guard !Task.isCancelled else { return }
-            if let title = resolved {
-                router.push(title)
-            } else {
-                stremioAlertMessage = hasKey
-                    ? "TMDB and Cinemeta could not resolve \(previewName). Try again when you are online, or search for it instead."
-                    : "Cinemeta could not resolve \(previewName). Check your connection, or add your free TMDB API key in Settings."
-            }
         }
     }
 
-    // MARK: - Continue Watching
 
-    private func loadContinueWatching() async {
-        let manager = container.profileManager
-        let unfinished = manager.watchProgress.filter { item in
-            !item.isCompleted && (item.positionSeconds > 0 || item.durationSeconds > 0)
-        }
-        guard manager.activeProfileID != nil, !unfinished.isEmpty else {
-            continueItems = []
-            return
-        }
-
-        var known: [String: Title] = [:]
-        for title in manager.activeProfileState.watchedTitles {
-            known[title.id] = title
-        }
-        for item in manager.library {
-            known[item.title.id] = item.title
-        }
-
-        var entries: [ContinueWatchingEntry] = []
-        for item in unfinished.prefix(12) {
-            guard let title = await resolveTitle(for: item.target, known: known) else { continue }
-            known[title.id] = title
-            let tag: String?
-            if case .episode(_, let season, let episode) = item.target {
-                tag = "S\(season) · E\(episode)"
-            } else {
-                tag = nil
-            }
-            entries.append(
-                ContinueWatchingEntry(progress: item, title: title, episodeTag: tag)
-            )
-        }
-        guard !Task.isCancelled else { return }
-        continueItems = entries
-    }
-
-    private func resolveTitle(for target: WatchTarget, known: [String: Title]) async -> Title? {
-        let titleID = target.titleID
-        if let existing = known[titleID] {
-            return existing
-        }
-        guard let tmdbID = AppContainer.tmdbID(from: titleID), !tmdbKey.isEmpty else {
-            return nil
-        }
-        let client = container.tmdbClient
-        let isEpisode: Bool
-        if case .episode = target {
-            isEpisode = true
-        } else {
-            isEpisode = false
-        }
-        if let details = try? await client.titleDetails(
-            tmdbID: tmdbID,
-            kind: isEpisode ? .series : .movie
-        ) {
-            return details.title
-        }
-        if !isEpisode,
-           let details = try? await client.titleDetails(tmdbID: tmdbID, kind: .series) {
-            return details.title
-        }
-        return nil
-    }
-
-    private func removeWatchProgress(_ entry: ContinueWatchingEntry) {
-        Task {
-            try? await container.profileManager.removeWatchProgress(
-                target: entry.progress.target
-            )
-        }
-    }
-
-    // MARK: - Actions
-
-    private func toggleLibrary(_ title: Title) {
-        Task {
-            if container.profileManager.library.contains(where: { $0.title.id == title.id }) {
-                try? await container.profileManager.removeFromLibrary(titleID: title.id)
-            } else {
-                _ = try? await container.profileManager.addToLibrary(title)
-            }
-        }
-    }
-
-    private func resolvePlayableTitle(_ title: Title) async -> Title {
-        let imdbID = title.externalIDs.imdbID?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let imdbID, !imdbID.isEmpty { return title }
-        guard !tmdbKey.isEmpty, title.tmdbID > 0 else { return title }
-        let client = container.tmdbClient
-        let details = await AppContainer.value(within: 4) {
-            try? await client.titleDetails(tmdbID: title.tmdbID, kind: title.kind)
-        }
-        return details??.title ?? title
-    }
-
-    private func play(_ entry: ContinueWatchingEntry, fromBeginning: Bool = false) {
-        var episode: (season: Int, number: Int)?
-        if case .episode(_, let season, let number) = entry.progress.target {
-            episode = (season, number)
-        }
-        play(entry.title, id: entry.id, episode: episode, fromBeginning: fromBeginning)
-    }
-
-    /// Starts playing with the Stream used before, or asks for one when there
-    /// is none. Tapping again while it is looking stops it.
-    private func play(
-        _ title: Title,
-        id: String,
-        episode: (season: Int, number: Int)? = nil,
-        fromBeginning: Bool = false
-    ) {
-        let isRepeatedTap = startingID == id
-        cancelStart()
-        guard !isRepeatedTap else { return }
-        startingID = id
-        startTask = Task {
-            let title = await resolvePlayableTitle(title)
-            let target = await container.playTarget(for: title, episode: episode)
-            guard !Task.isCancelled else { return }
-            guard let target else {
-                // Every Episode so far has been watched.
-                startingID = nil
-                router.push(title)
-                return
-            }
-            let start = await container.prepareStreamStart(title: title, episode: target.episode)
-            guard !Task.isCancelled else { return }
-            startingID = nil
-            switch start.outcome {
-            case .autoPlay(let stream, let available):
-                // Its own task, so leaving Home can't interrupt it.
-                Task {
-                    await container.startPlayback(
-                        title: title,
-                        episode: target.episode,
-                        nextEpisode: target.nextEpisode,
-                        initialStream: stream,
-                        availableStreams: available,
-                        search: start.search,
-                        fromBeginning: fromBeginning
-                    )
-                }
-            case .openPicker(let message):
-                pickerContext = StreamPickerContext(
-                    title: title,
-                    episode: target.episode,
-                    nextEpisode: target.nextEpisode,
-                    purpose: .play,
-                    initialMessage: message,
-                    fromBeginning: fromBeginning
-                )
-            }
-        }
-    }
-
-    private func cancelStart() {
-        startTask?.cancel()
-        startTask = nil
-        startingID = nil
-    }
-
-    private func launchPendingPickerPlayback() {
-        guard let pending = pendingPickerPlayback else { return }
-        pendingPickerPlayback = nil
-        Task {
-            await container.startPlayback(
-                title: pending.title,
-                episode: pending.episode,
-                nextEpisode: pending.nextEpisode,
-                initialStream: pending.stream,
-                availableStreams: pending.availableStreams,
-                fromBeginning: pending.fromBeginning
-            )
-        }
-    }
-}
-
-// MARK: - Shelf placeholder
-
-private struct HomeShelfLoadingPlaceholder: View {
-    let title: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(title)
-                .font(VesperFont.section)
-                .foregroundStyle(VesperTheme.textPrimary)
-
-            HStack(spacing: 10) {
-                ProgressView().tint(VesperTheme.textSecondary)
-                Text("Loading \(title)…")
-                    .font(VesperFont.callout)
-                    .foregroundStyle(VesperTheme.textSecondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 28)
-            .padding(.horizontal, 16)
-            .background(
-                RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                    .fill(VesperTheme.surface.opacity(0.6))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                    .strokeBorder(VesperTheme.border, lineWidth: 1)
-            )
-        }
+    func sectionGap(_ layout: VesperLayoutClass) -> CGFloat {
+        layout == .landscape ? 64 : 40
     }
 }

@@ -6,25 +6,21 @@ struct ContinueWatchingEntry: Identifiable, Hashable {
     let episodeTag: String?
 
     var id: String { progress.id }
-}
 
-/// The play symbol on a card that starts playback, or a spinner while its
-/// Stream is being looked for.
-struct CardPlayIcon: View {
-    let isStarting: Bool
+    var minutesLeft: Int? {
+        guard progress.durationSeconds > 0 else { return nil }
+        let remaining = progress.durationSeconds - progress.positionSeconds
+        return max(1, Int((remaining / 60).rounded()))
+    }
 
-    var body: some View {
-        if isStarting {
-            ProgressView()
-                .tint(.white)
-                .frame(width: 28, height: 28)
-                .background(.black.opacity(0.5), in: Circle())
-        } else {
-            Image(systemName: "play.circle.fill")
-                .font(.system(size: 28, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.92))
-                .shadow(color: .black.opacity(0.5), radius: 6, x: 0, y: 2)
-        }
+    var resumeLabel: String {
+        if let minutesLeft { return "\(minutesLeft) min left" }
+        return "Resume"
+    }
+
+    var imageURL: URL? {
+        TMDBImageURL.backdrop(title.backdropPath, size: "w780")
+            ?? TMDBImageURL.poster(title.posterPath, size: "w500")
     }
 }
 
@@ -33,120 +29,134 @@ struct ContinueWatchingRow: View {
     let entries: [ContinueWatchingEntry]
     /// The entry whose Stream is being looked for.
     let startingID: String?
+    var cardWidth: CGFloat = 256
     let onPlay: (ContinueWatchingEntry) -> Void
-    let onStartFromBeginning: (ContinueWatchingEntry) -> Void
-    let onMarkWatched: (ContinueWatchingEntry) -> Void
-    let onDetails: (ContinueWatchingEntry) -> Void
-    let onRemove: (ContinueWatchingEntry) -> Void
+    let onHold: (ContinueWatchingEntry) -> Void
 
     var body: some View {
         if !entries.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Continue Watching")
-                        .font(VesperFont.section)
-                        .foregroundStyle(VesperTheme.textPrimary)
-                    Spacer()
-                    Text("\(entries.count) in progress")
-                        .font(VesperFont.caption)
-                        .foregroundStyle(VesperTheme.textTertiary)
-                }
+                VesperSectionHeading(title: "Continue Watching")
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 16) {
+                    LazyHStack(alignment: .top, spacing: 16) {
                         ForEach(entries) { entry in
-                            Button {
-                                onPlay(entry)
-                            } label: {
-                                card(for: entry)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityHint("Plays right away. Touch and hold for more options.")
-                            .contextMenu {
-                                Button {
-                                    onDetails(entry)
-                                } label: {
-                                    Label(
-                                        entry.title.kind == .series ? "Go to Series" : "Go to Movie",
-                                        systemImage: "info.circle"
-                                    )
-                                }
-                                Button {
-                                    onStartFromBeginning(entry)
-                                } label: {
-                                    Label("Start from Beginning", systemImage: "arrow.counterclockwise")
-                                }
-                                Button {
-                                    onMarkWatched(entry)
-                                } label: {
-                                    Label("Mark as Watched", systemImage: "checkmark.circle")
-                                }
-                                Divider()
-                                Button(role: .destructive) {
-                                    onRemove(entry)
-                                } label: {
-                                    Label("Remove from Continue Watching", systemImage: "trash")
-                                }
-                            }
+                            ContinueWatchingCard(
+                                entry: entry,
+                                width: cardWidth,
+                                isStarting: startingID == entry.id,
+                                onPlay: { onPlay(entry) },
+                                onHold: { onHold(entry) }
+                            )
                         }
                     }
                     .padding(.vertical, 2)
                 }
+                .scrollClipDisabled()
+                .fixedSize(horizontal: false, vertical: true)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
+}
 
-    private func card(for entry: ContinueWatchingEntry) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ZStack(alignment: .bottomLeading) {
-                AsyncBackdropImage(path: entry.title.backdropPath, size: "w780", cornerRadius: 12)
-                    .frame(width: 286)
+private struct ContinueWatchingCard: View {
+    let entry: ContinueWatchingEntry
+    let width: CGFloat
+    let isStarting: Bool
+    let onPlay: () -> Void
+    let onHold: () -> Void
 
-                LinearGradient(
-                    colors: [.clear, .black.opacity(0.82)],
-                    startPoint: .center,
-                    endPoint: .bottom
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .allowsHitTesting(false)
+    @State private var suppressNextTap = false
 
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        if let tag = entry.episodeTag {
-                            VesperBadge(text: tag, tint: VesperTheme.accent, onArtwork: true)
-                        }
-                        Spacer()
-                        CardPlayIcon(isStarting: startingID == entry.id)
-                    }
-                    Spacer(minLength: 18)
-                    Text(resumeLabel(for: entry.progress))
-                        .font(VesperFont.micro.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.92))
-                    VesperProgressBar(value: entry.progress.progressFraction, height: 4)
-                }
-                .padding(11)
+    var body: some View {
+        Button {
+            if suppressNextTap {
+                suppressNextTap = false
+                return
             }
-            .frame(width: 286)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(VesperTheme.border, lineWidth: 1)
+            onPlay()
+        } label: {
+            VesperLandscapeCard(
+                imageURL: entry.imageURL,
+                title: entry.title.name,
+                subtitle: entry.resumeLabel,
+                progress: entry.progress.progressFraction,
+                width: width,
+                titleSize: 16,
+                titleWeight: .semibold
             )
-
-            Text(entry.title.name)
-                .font(VesperFont.headline)
-                .foregroundStyle(VesperTheme.textPrimary)
-                .lineLimit(1)
+            .overlay {
+                if isStarting {
+                    ZStack {
+                        Color.black.opacity(0.32)
+                        ProgressView()
+                            .tint(.white)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: VesperRadius.card, style: .continuous))
+                    .allowsHitTesting(false)
+                }
+            }
         }
-        .frame(width: 286, alignment: .leading)
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                startHold()
+            }
+        )
+        .accessibilityLabel(accessibilityText)
+        .accessibilityHint("Plays right away. Touch and hold for more options.")
+        .accessibilityAction(named: "More options") {
+            onHold()
+        }
+        .accessibilityAction(named: "Details") {
+            onHold()
+        }
     }
 
-    private func resumeLabel(for progress: WatchProgress) -> String {
-        let position = VesperFormat.timecode(progress.positionSeconds)
-        if progress.durationSeconds > 0 {
-            return "\(position) / \(VesperFormat.timecode(progress.durationSeconds))"
+    private var accessibilityText: String {
+        var parts = [entry.title.name]
+        if let tag = entry.episodeTag {
+            parts.append(tag)
         }
-        return "Resume at \(position)"
+        parts.append(entry.resumeLabel)
+        return parts.joined(separator: ", ")
+    }
+
+    private func startHold() {
+        suppressNextTap = true
+        onHold()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            suppressNextTap = false
+        }
+    }
+}
+
+#Preview("Continue Watching") {
+    ZStack {
+        VesperTheme.pageBackground.ignoresSafeArea()
+        let title = Title(
+            tmdbID: 1,
+            name: "Coffee Run",
+            kind: .movie,
+            backdropPath: nil,
+            runtimeMinutes: 3
+        )
+        let progress = WatchProgress(
+            profileID: UUID(),
+            target: .title(titleID: title.id),
+            positionSeconds: 127,
+            durationSeconds: 180
+        )
+        ContinueWatchingRow(
+            entries: [
+                ContinueWatchingEntry(progress: progress, title: title, episodeTag: nil)
+            ],
+            startingID: nil,
+            onPlay: { _ in },
+            onHold: { _ in }
+        )
+        .padding(24)
     }
 }
