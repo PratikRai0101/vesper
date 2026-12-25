@@ -102,7 +102,7 @@ extension HomeView {
                     title: "Free from Blender Studio",
                     items: BlenderStudioCatalog.homeShelfItems,
                     layout: layout,
-                    showsArrow: true,
+                    isInset: true,
                     onHeadingTap: { router.openStudio() },
                     onSelect: { router.open($0) }
                 )

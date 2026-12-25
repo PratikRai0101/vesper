@@ -324,7 +324,7 @@ enum BlenderStudioCatalog {
             overview: "Emo and Proog walk through a strange machine world that keeps rebuilding itself. Proog says it is safe; Emo is not so sure.",
             tmdbID: 9761,
             imdbID: "tt0807840",
-            posterPath: "/okzZ9BfxtmAamxj23vXC0z5nVur.jpg",
+            posterPath: "https://images.metahub.space/poster/medium/tt0807840/img",
             backdropPath: "/9bJDwuhza19HQcYA99FeslLYmUm.jpg",
             releaseDate: "2006-03-24",
             genres: ["Sci-Fi"],
