@@ -12,6 +12,7 @@ struct VesperTextField: View {
     var systemImage: String? = nil
     var autocapitalization: TextInputAutocapitalization = .never
     var keyboardType: UIKeyboardType = .default
+    var isInvalid: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -55,6 +56,12 @@ struct VesperTextField: View {
                 RoundedRectangle(cornerRadius: VesperRadius.field, style: .continuous)
                     .fill(VesperTheme.fieldFill)
             )
+            .overlay {
+                if isInvalid {
+                    RoundedRectangle(cornerRadius: VesperRadius.field, style: .continuous)
+                        .strokeBorder(VesperTheme.danger, lineWidth: 2)
+                }
+            }
         }
     }
 }

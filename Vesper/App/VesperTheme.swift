@@ -217,6 +217,7 @@ enum VesperFormat {
         formatter.countStyle = .file
         formatter.includesUnit = true
         formatter.isAdaptive = true
+        formatter.allowsNonnumericFormatting = false
         return formatter.string(fromByteCount: max(0, bytes))
     }
 

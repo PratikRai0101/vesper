@@ -1,42 +1,19 @@
 import SwiftUI
 
-private enum SourcesTab: String, CaseIterable, Identifiable {
-    case addons
-    case plugins
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .addons: return "Stremio Addons"
-        case .plugins: return "Plugin Repositories"
-        }
-    }
-}
-
+/// Every place Vesper looks for things to watch, each with one switch.
 struct SourcesView: View {
     @Environment(AppContainer.self) private var container
+    @Environment(AppRouter.self) private var router
 
-    @State private var selectedTab: SourcesTab = .addons
-    @State private var addonURL = ""
-    @State private var repositoryURL = ""
-    @State private var isInstallingAddon = false
-    @State private var isAddingRepository = false
-    @State private var syncingRepositoryID: String?
-    @State private var errorMessage: String?
-    @State private var successMessage: String?
-    @State private var pendingAddonDeletion: Addon?
-    @State private var pendingRepositoryDeletion: PluginRepository?
-    @State private var showImportSheet = false
+    @State private var flow = AddSourceFlow()
+    @State private var silentAddons: Set<String> = []
+    @State private var checking: Set<String> = []
+    @State private var pendingRemoval: SourceRemoval?
 
     private var addons: [Addon] {
         container.profileManager.addons.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
-    }
-
-    private var repositories: [PluginRepository] {
-        container.profileManager.pluginRepositories.sorted { $0.addedAt > $1.addedAt }
     }
 
     private var plugins: [Plugin] {
@@ -45,645 +22,325 @@ struct SourcesView: View {
         }
     }
 
+    /// Repositories that brought nothing would otherwise be impossible to remove.
+    private var emptyRepositories: [PluginRepository] {
+        let used = Set(plugins.compactMap(\.repositoryID))
+        return container.profileManager.pluginRepositories.filter { !used.contains($0.id) }
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("One-Tap Import")
-                            .font(VesperFont.headline)
-                            .foregroundStyle(VesperTheme.textPrimary)
-                        Text("Import Addons and Plugin Repositories from a Nuvio backup, Stremio account, or pasted URLs.")
-                            .font(VesperFont.caption)
-                            .foregroundStyle(VesperTheme.textSecondary)
-                    }
-                    Spacer(minLength: 8)
-                    Button {
-                        showImportSheet = true
-                    } label: {
-                        Label("Import", systemImage: "square.and.arrow.down")
-                    }
-                    .buttonStyle(VesperPrimaryButtonStyle())
+        VesperPage(onBack: { router.goBack() }) { layout, _ in
+            VStack(alignment: .leading, spacing: 0) {
+                header(layout)
+                if addons.isEmpty && plugins.isEmpty && emptyRepositories.isEmpty {
+                    empty
                 }
-
-                Picker("Source type", selection: $selectedTab) {
-                    ForEach(SourcesTab.allCases) { tab in
-                        Text(tab.title).tag(tab)
+                if !addons.isEmpty {
+                    section("Addons", topSpacing: 36) {
+                        ForEach(Array(addons.enumerated()), id: \.element.id) { index, addon in
+                            addonRow(addon, layout: layout, showsDivider: index > 0)
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 420)
-                .tint(VesperTheme.accent)
+                if !plugins.isEmpty || !emptyRepositories.isEmpty {
+                    section("Plugins", topSpacing: addons.isEmpty ? 36 : 44) {
+                        ForEach(Array(plugins.enumerated()), id: \.element.id) { index, plugin in
+                            pluginRow(plugin, layout: layout, showsDivider: index > 0)
+                        }
+                        ForEach(emptyRepositories) { repository in
+                            SourceRow(
+                                name: repository.name, gives: "No plugins in it", layout: layout,
+                                showsDivider: !plugins.isEmpty || repository.id != emptyRepositories.first?.id
+                            ) { EmptyView() }
+                                .contextMenu { repositoryActions(repository) }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, margin(layout))
+        }
+        .addSourceSteps(flow)
+        .vesperModal(isPresented: pendingRemoval != nil, onDismiss: { pendingRemoval = nil }) {
+            if let removal = pendingRemoval { dialog(removal) }
+        }
+        .task(id: container.profileManager.addons.map(\.id)) { await checkAll() }
+    }
 
-                if let errorMessage {
-                    VesperMessageBanner(
-                        tone: .error,
-                        message: errorMessage,
-                        actionTitle: "Dismiss",
-                        action: { self.errorMessage = nil }
-                    )
-                }
-                if let successMessage {
-                    VesperMessageBanner(
-                        tone: .success,
-                        message: successMessage,
-                        actionTitle: "Dismiss",
-                        action: { self.successMessage = nil }
-                    )
-                }
-
-                switch selectedTab {
-                case .addons:
-                    addonsContent
-                case .plugins:
-                    pluginsContent
-                }
-            }
-            .padding(24)
-        }
-        .scrollIndicators(.hidden)
-        .background(VesperTheme.canvas.ignoresSafeArea())
-        .navigationTitle("Sources")
-        .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog(
-            "Remove Addon?",
-            isPresented: Binding(
-                get: { pendingAddonDeletion != nil },
-                set: { if !$0 { pendingAddonDeletion = nil } }
-            ),
-            presenting: pendingAddonDeletion
-        ) { addon in
-            Button("Remove \(addon.name)", role: .destructive) {
-                removeAddon(addon)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { addon in
-            Text("Removing \(addon.name) stops its Catalogs, Streams, and subtitles on this iPad.")
-        }
-        .confirmationDialog(
-            "Remove Plugin Repository?",
-            isPresented: Binding(
-                get: { pendingRepositoryDeletion != nil },
-                set: { if !$0 { pendingRepositoryDeletion = nil } }
-            ),
-            presenting: pendingRepositoryDeletion
-        ) { repository in
-            Button("Remove \(repository.name)", role: .destructive) {
-                removeRepository(repository)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { repository in
-            Text("Removing this Plugin Repository also removes its installed Plugins from this iPad.")
-        }
-        .sheet(isPresented: $showImportSheet) {
-            ImportSourcesSheet()
+    private func margin(_ layout: VesperLayoutClass) -> CGFloat {
+        switch layout {
+        case .landscape: return VesperLayout.landscapeMargin
+        case .portrait: return VesperLayout.portraitMargin
+        case .compact: return VesperLayout.compactMargin
         }
     }
 
-    // MARK: - Stremio Addons
+    // MARK: - Header
 
-    private var addonsContent: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            VesperCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Install Stremio Addon")
-                        .font(VesperFont.headline)
-                        .foregroundStyle(VesperTheme.textPrimary)
-                    Text("Enter a Stremio Addon manifest URL. Vesper reads its Catalogs, metadata, Streams, and subtitles directly from the Addon.")
-                        .font(VesperFont.caption)
-                        .foregroundStyle(VesperTheme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    HStack(spacing: 10) {
-                        urlField(
-                            placeholder: "https://addon.example.com/manifest.json",
-                            text: $addonURL
-                        )
-                        Button {
-                            installAddon()
-                        } label: {
-                            if isInstallingAddon {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.small).tint(VesperTheme.accentForeground)
-                                    Text("Installing…")
-                                }
-                            } else {
-                                Label("Install", systemImage: "plus")
-                            }
-                        }
-                        .buttonStyle(VesperPrimaryButtonStyle())
-                        .disabled(trimmedAddonURL.isEmpty || isInstallingAddon)
-                    }
-                }
-            }
-
-            HStack(alignment: .firstTextBaseline) {
-                Text("Installed Addons")
-                    .font(VesperFont.section)
-                    .foregroundStyle(VesperTheme.textPrimary)
-                Spacer()
-                Text("\(addons.count) \(addons.count == 1 ? "Addon" : "Addons")")
-                    .font(VesperFont.caption)
-                    .foregroundStyle(VesperTheme.textTertiary)
-            }
-
-            if addons.isEmpty {
-                VesperEmptyState(
-                    systemImage: "square.stack.3d.up",
-                    title: "No Addons installed",
-                    message: "Install a Stremio Addon manifest URL above to unlock Catalogs, metadata, Streams, and subtitles. Common Addons provide community Catalogs and Stream sources."
-                )
-                .background(
-                    RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                        .fill(VesperTheme.surface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                        .strokeBorder(VesperTheme.border, lineWidth: 1)
-                )
+    private func header(_ layout: VesperLayoutClass) -> some View {
+        let words = VStack(alignment: .leading, spacing: 8) {
+            Text("Sources")
+                .font(.system(size: 44, weight: .heavy))
+                .tracking(-1.32)
+                .foregroundStyle(.white)
+                .accessibilityAddTraits(.isHeader)
+            Text("Where Vesper looks for things to watch. Hold one to remove it.")
+                .font(.system(size: 17))
+                .lineSpacing(5)
+                .foregroundStyle(VesperTheme.onDarkBody)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: layout == .landscape ? nil : 330, alignment: .leading)
+        }
+        let button = VesperPrimaryPillButton(title: "Add a source", systemImage: "plus") { flow.open(.choose) }
+        return Group {
+            if layout == .compact {
+                VStack(alignment: .leading, spacing: 22) { words; button }
             } else {
-                LazyVStack(spacing: 12) {
-                    ForEach(addons) { addon in
-                        addonRow(addon)
-                    }
-                }
+                HStack(alignment: .bottom, spacing: 24) { words; Spacer(minLength: 12); button }
             }
         }
     }
 
-    private func addonRow(_ addon: Addon) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(VesperTheme.surfaceElevated)
-                    Image(systemName: "square.stack.3d.up.fill")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(VesperTheme.accent)
-                }
-                .frame(width: 40, height: 40)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(addon.name)
-                            .font(VesperFont.headline)
-                            .foregroundStyle(VesperTheme.textPrimary)
-                            .lineLimit(1)
-                        VesperBadge(text: "v\(addon.version)")
-                        Spacer(minLength: 4)
-                        Toggle("", isOn: addonEnabledBinding(addon))
-                            .labelsHidden()
-                            .tint(VesperTheme.accent)
-                            .accessibilityLabel("Enable \(addon.name)")
-                    }
-
-                    if let description = addon.description, !description.isEmpty {
-                        Text(description)
-                            .font(VesperFont.caption)
-                            .foregroundStyle(VesperTheme.textSecondary)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    VesperBadge(
-                        text: "\(addon.catalogs.count) \(addon.catalogs.count == 1 ? "Catalog" : "Catalogs")",
-                        systemImage: "square.grid.2x2",
-                        tint: addon.catalogs.isEmpty ? VesperTheme.textTertiary : VesperTheme.info
-                    )
-                    ForEach(addon.resources.prefix(6), id: \.self) { resource in
-                        VesperBadge(text: resource)
-                    }
-                    ForEach(addon.types.prefix(3), id: \.self) { type in
-                        VesperBadge(text: type, tint: VesperTheme.textTertiary)
-                    }
-                }
-            }
-
-            HStack(spacing: 10) {
-                Text(addon.manifestURL.absoluteString)
-                    .font(VesperFont.caption)
-                    .foregroundStyle(VesperTheme.textTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 8)
-                Button {
-                    pendingAddonDeletion = addon
-                } label: {
-                    Label("Remove", systemImage: "trash")
-                }
-                .buttonStyle(VesperDestructiveButtonStyle())
-            }
+    private var empty: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Nothing here yet")
+                .font(VesperFont.sectionTitle)
+                .foregroundStyle(.white)
+            Text("Bring the addons you already use from Nuvio or Stremio, or paste a link.")
+                .font(.system(size: 17))
+                .foregroundStyle(VesperTheme.onDarkBody)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                .fill(VesperTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                .strokeBorder(VesperTheme.border, lineWidth: 1)
-        )
-        .opacity(addon.isEnabled ? 1 : 0.72)
+        .padding(.top, 48)
     }
 
-    // MARK: - Plugin Repositories & Plugins
+    private func section<Rows: View>(
+        _ title: String,
+        topSpacing: CGFloat,
+        @ViewBuilder rows: () -> Rows
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title)
+                .font(VesperFont.sectionTitle)
+                .tracking(-0.33)
+                .foregroundStyle(.white)
+                .padding(.bottom, 8)
+                .accessibilityAddTraits(.isHeader)
+            rows()
+        }
+        .padding(.top, topSpacing)
+    }
 
-    private var pluginsContent: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            VesperCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Add Plugin Repository")
-                        .font(VesperFont.headline)
-                        .foregroundStyle(VesperTheme.textPrimary)
-                    Text("Enter a Nuvio Plugin Repository manifest URL. Vesper downloads and caches its JS Plugins locally and runs them on-device inside an isolated JavaScriptCore sandbox.")
-                        .font(VesperFont.caption)
-                        .foregroundStyle(VesperTheme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
+    // MARK: - Rows
 
-                    HStack(spacing: 10) {
-                        urlField(
-                            placeholder: "https://plugins.example.com/manifest.json",
-                            text: $repositoryURL
-                        )
-                        Button {
-                            addRepository()
-                        } label: {
-                            if isAddingRepository {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.small).tint(VesperTheme.accentForeground)
-                                    Text("Adding…")
-                                }
-                            } else {
-                                Label("Add Repository", systemImage: "plus")
-                            }
-                        }
-                        .buttonStyle(VesperPrimaryButtonStyle())
-                        .disabled(trimmedRepositoryURL.isEmpty || isAddingRepository)
-                    }
-                }
+    private func addonRow(_ addon: Addon, layout: VesperLayoutClass, showsDivider: Bool) -> some View {
+        SourceRow(
+            name: addon.name,
+            gives: SourceCopy.gives(addon),
+            isSilent: addon.isEnabled && silentAddons.contains(addon.id),
+            isChecking: checking.contains(addon.id),
+            layout: layout,
+            showsDivider: showsDivider,
+            onRetry: { Task { await check([addon]) } }
+        ) {
+            VesperSwitch(isOn: container.enabledBinding(addon), accessibilityLabel: addon.name)
+        }
+        .contextMenu {
+            Button("Remove", systemImage: "trash", role: .destructive) { pendingRemoval = .addon(addon) }
+        }
+        .accessibilityAction(named: "Remove") { pendingRemoval = .addon(addon) }
+    }
+
+    private func pluginRow(_ plugin: Plugin, layout: VesperLayoutClass, showsDivider: Bool) -> some View {
+        let repositories = container.profileManager.pluginRepositories
+        return SourceRow(
+            name: plugin.name,
+            gives: SourceCopy.gives(plugin, repositories: repositories),
+            layout: layout,
+            showsDivider: showsDivider
+        ) {
+            VesperSwitch(isOn: container.enabledBinding(plugin), accessibilityLabel: plugin.name)
+        }
+        .contextMenu {
+            Button("Remove", systemImage: "trash", role: .destructive) { pendingRemoval = .plugin(plugin) }
+            if let repository = repositories.first(where: { $0.id == plugin.repositoryID }) {
+                Divider()
+                repositoryActions(repository)
             }
+        }
+        .accessibilityAction(named: "Remove") { pendingRemoval = .plugin(plugin) }
+    }
 
-            HStack(alignment: .firstTextBaseline) {
-                Text("Plugin Repositories")
-                    .font(VesperFont.section)
-                    .foregroundStyle(VesperTheme.textPrimary)
-                Spacer()
-                Text("\(repositories.count) \(repositories.count == 1 ? "Repository" : "Repositories")")
-                    .font(VesperFont.caption)
-                    .foregroundStyle(VesperTheme.textTertiary)
-            }
-
-            if repositories.isEmpty {
-                VesperEmptyState(
-                    systemImage: "shippingbox",
-                    title: "No Plugin Repositories",
-                    message: "Add a Nuvio Plugin Repository manifest URL above to install JS Plugins that discover Streams on-device."
-                )
-                .background(
-                    RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                        .fill(VesperTheme.surface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                        .strokeBorder(VesperTheme.border, lineWidth: 1)
-                )
-            } else {
-                LazyVStack(spacing: 12) {
-                    ForEach(repositories) { repository in
-                        repositoryRow(repository)
-                    }
-                }
-            }
-
-            HStack(alignment: .firstTextBaseline) {
-                Text("Installed Plugins")
-                    .font(VesperFont.section)
-                    .foregroundStyle(VesperTheme.textPrimary)
-                Spacer()
-                Text("\(plugins.count) \(plugins.count == 1 ? "Plugin" : "Plugins")")
-                    .font(VesperFont.caption)
-                    .foregroundStyle(VesperTheme.textTertiary)
-            }
-
-            if plugins.isEmpty {
-                Text("Plugins appear here after you refresh a Plugin Repository.")
-                    .font(VesperFont.callout)
-                    .foregroundStyle(VesperTheme.textSecondary)
-                    .padding(.vertical, 4)
-            } else {
-                LazyVStack(spacing: 12) {
-                    ForEach(plugins) { plugin in
-                        pluginRow(plugin)
-                    }
-                }
-            }
+    @ViewBuilder
+    private func repositoryActions(_ repository: PluginRepository) -> some View {
+        Button("Update everything from “\(repository.name)”", systemImage: "arrow.clockwise") {
+            Task { _ = try? await container.syncPluginRepository(repository) }
+        }
+        Button("Remove everything from “\(repository.name)”", systemImage: "trash", role: .destructive) {
+            pendingRemoval = .repository(repository)
         }
     }
 
-    private func repositoryRow(_ repository: PluginRepository) -> some View {
-        let pluginCount = plugins.filter { $0.repositoryID == repository.id }.count
-        let isSyncing = syncingRepositoryID == repository.id
+    // MARK: - Removing
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(VesperTheme.surfaceElevated)
-                    Image(systemName: "shippingbox.fill")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(VesperTheme.info)
-                }
-                .frame(width: 40, height: 40)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(repository.name)
-                        .font(VesperFont.headline)
-                        .foregroundStyle(VesperTheme.textPrimary)
-                        .lineLimit(1)
-                    Text(repository.manifestURL.absoluteString)
-                        .font(VesperFont.caption)
-                        .foregroundStyle(VesperTheme.textTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-
-                Spacer(minLength: 8)
-
-                VesperBadge(
-                    text: "\(pluginCount) \(pluginCount == 1 ? "Plugin" : "Plugins")",
-                    tint: VesperTheme.info
-                )
-            }
-
-            HStack(spacing: 8) {
-                Text(
-                    repository.lastRefreshedAt.map { "Refreshed \(VesperFormat.relativeDate($0))" }
-                        ?? "Not refreshed yet"
-                )
-                .font(VesperFont.caption)
-                .foregroundStyle(VesperTheme.textTertiary)
-
-                Spacer(minLength: 6)
-
-                Button {
-                    refreshRepository(repository)
-                } label: {
-                    if isSyncing {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small).tint(VesperTheme.textPrimary)
-                            Text("Refreshing…")
-                        }
-                    } else {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                    }
-                }
-                .buttonStyle(VesperSecondaryButtonStyle())
-                .disabled(syncingRepositoryID != nil)
-
-                Button {
-                    pendingRepositoryDeletion = repository
-                } label: {
-                    Label("Remove", systemImage: "trash")
-                }
-                .buttonStyle(VesperDestructiveButtonStyle())
-                .disabled(isSyncing)
-            }
-        }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                .fill(VesperTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                .strokeBorder(VesperTheme.border, lineWidth: 1)
+    private func dialog(_ removal: SourceRemoval) -> some View {
+        VesperConfirmationDialog(
+            title: "Remove \(removal.name)?",
+            message: removal.message,
+            destructiveTitle: "Remove",
+            safeTitle: "Keep",
+            onDestructive: {
+                pendingRemoval = nil
+                Task { await remove(removal) }
+            },
+            onSafe: { pendingRemoval = nil }
         )
     }
 
-    private func pluginRow(_ plugin: Plugin) -> some View {
-        let repositoryName = repositories.first(where: { $0.id == plugin.repositoryID })?.name
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(VesperTheme.surfaceElevated)
-                    Image(systemName: "chevron.left.forwardslash.chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(VesperTheme.accent)
-                }
-                .frame(width: 40, height: 40)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(plugin.name)
-                            .font(VesperFont.headline)
-                            .foregroundStyle(VesperTheme.textPrimary)
-                            .lineLimit(1)
-                        VesperBadge(text: "v\(plugin.version)")
-                        Spacer(minLength: 4)
-                        Toggle("", isOn: pluginEnabledBinding(plugin))
-                            .labelsHidden()
-                            .tint(VesperTheme.accent)
-                            .accessibilityLabel("Enable \(plugin.name)")
-                    }
-
-                    if let description = plugin.description, !description.isEmpty {
-                        Text(description)
-                            .font(VesperFont.caption)
-                            .foregroundStyle(VesperTheme.textSecondary)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    HStack(spacing: 6) {
-                        if let author = plugin.author, !author.isEmpty {
-                            Text(author)
-                            Text("·")
-                        }
-                        if let repositoryName {
-                            Text(repositoryName)
-                        } else {
-                            Text("Local Plugin")
-                        }
-                    }
-                    .font(VesperFont.caption)
-                    .foregroundStyle(VesperTheme.textTertiary)
-                    .lineLimit(1)
-                }
-
-                Button {
-                    removePlugin(plugin)
-                } label: {
-                    Image(systemName: "trash")
-                }
-                .buttonStyle(VesperIconButtonStyle(tint: VesperTheme.danger))
-                .accessibilityLabel("Delete \(plugin.name)")
-            }
-        }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                .fill(VesperTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: VesperTheme.cornerRadius, style: .continuous)
-                .strokeBorder(VesperTheme.border, lineWidth: 1)
-        )
-        .opacity(plugin.isEnabled ? 1 : 0.72)
-    }
-
-    // MARK: - Helpers
-
-    private var trimmedAddonURL: String {
-        addonURL.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var trimmedRepositoryURL: String {
-        repositoryURL.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func urlField(placeholder: String, text: Binding<String>) -> some View {
-        TextField(placeholder, text: text)
-            .font(VesperFont.body)
-            .foregroundStyle(VesperTheme.textPrimary)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .keyboardType(.URL)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(VesperTheme.surfaceElevated)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(VesperTheme.border, lineWidth: 1)
-            )
-    }
-
-    private func addonEnabledBinding(_ addon: Addon) -> Binding<Bool> {
-        Binding(
-            get: { addon.isEnabled },
-            set: { newValue in
-                var updated = addon
-                updated.isEnabled = newValue
-                updated.updatedAt = Date()
-                Task {
-                    try? await container.profileManager.upsertAddon(updated)
-                }
-            }
-        )
-    }
-
-    private func pluginEnabledBinding(_ plugin: Plugin) -> Binding<Bool> {
-        Binding(
-            get: { plugin.isEnabled },
-            set: { newValue in
-                var updated = plugin
-                updated.isEnabled = newValue
-                updated.updatedAt = Date()
-                Task {
-                    try? await container.profileManager.upsertPlugin(updated)
-                }
-            }
-        )
-    }
-
-    // MARK: - Actions
-
-    private func installAddon() {
-        let raw = trimmedAddonURL
-        guard !raw.isEmpty, !isInstallingAddon else { return }
-        isInstallingAddon = true
-        errorMessage = nil
-        successMessage = nil
-        Task {
-            do {
-                let addon = try await container.installAddon(from: raw)
-                addonURL = ""
-                successMessage = "Installed Addon: \(addon.name)"
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            isInstallingAddon = false
-        }
-    }
-
-    private func removeAddon(_ addon: Addon) {
-        pendingAddonDeletion = nil
-        errorMessage = nil
-        Task {
-            do {
-                try await container.profileManager.removeAddon(id: addon.id)
-                successMessage = "Removed Addon: \(addon.name)"
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func addRepository() {
-        let raw = trimmedRepositoryURL
-        guard !raw.isEmpty, !isAddingRepository else { return }
-        isAddingRepository = true
-        errorMessage = nil
-        successMessage = nil
-        Task {
-            do {
-                let repository = try await container.addPluginRepository(from: raw)
-                repositoryURL = ""
-                let count = container.profileManager.plugins
-                    .filter { $0.repositoryID == repository.id }
-                    .count
-                successMessage = "Added Plugin Repository: \(repository.name) (\(count) \(count == 1 ? "Plugin" : "Plugins"))"
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            isAddingRepository = false
-        }
-    }
-
-    private func refreshRepository(_ repository: PluginRepository) {
-        guard syncingRepositoryID == nil else { return }
-        syncingRepositoryID = repository.id
-        errorMessage = nil
-        successMessage = nil
-        Task {
-            do {
-                let synced = try await container.syncPluginRepository(repository)
-                successMessage = "Refreshed \(repository.name): \(synced.count) \(synced.count == 1 ? "Plugin" : "Plugins")"
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            syncingRepositoryID = nil
-        }
-    }
-
-    private func removeRepository(_ repository: PluginRepository) {
-        pendingRepositoryDeletion = nil
-        errorMessage = nil
-        Task {
+    private func remove(_ removal: SourceRemoval) async {
+        switch removal {
+        case .addon(let addon):
+            try? await container.profileManager.removeAddon(id: addon.id)
+        case .plugin(let plugin):
+            try? await container.profileManager.removePlugin(id: plugin.id)
+            try? FileManager.default.removeItem(at: container.pluginRepositoryManager.cachedScriptURL(for: plugin.id))
+        case .repository(let repository):
             await container.removePluginRepository(repository)
-            successMessage = "Removed Plugin Repository: \(repository.name)"
         }
     }
 
-    private func removePlugin(_ plugin: Plugin) {
-        errorMessage = nil
-        Task {
-            do {
-                try await container.profileManager.removePlugin(id: plugin.id)
-                try? FileManager.default.removeItem(
-                    at: container.pluginRepositoryManager.cachedScriptURL(for: plugin.id)
-                )
-                successMessage = "Removed Plugin: \(plugin.name)"
-            } catch {
-                errorMessage = error.localizedDescription
+    // MARK: - Is it answering?
+
+    private func checkAll() async {
+        await check(addons.filter(\.isEnabled))
+    }
+
+    private func check(_ addons: [Addon]) async {
+        let client = container.stremioClient
+        checking.formUnion(addons.map(\.id))
+        await withTaskGroup(of: (String, Bool).self) { group in
+            for addon in addons {
+                group.addTask { (addon.id, (try? await client.fetchManifest(from: addon.manifestURL)) != nil) }
+            }
+            for await (id, answers) in group {
+                checking.remove(id)
+                guard !Task.isCancelled else { continue }
+                if answers { silentAddons.remove(id) } else { silentAddons.insert(id) }
             }
         }
+    }
+}
+
+enum SourceRemoval {
+    case addon(Addon)
+    case plugin(Plugin)
+    case repository(PluginRepository)
+
+    var name: String {
+        switch self {
+        case .addon(let addon): return addon.name
+        case .plugin(let plugin): return plugin.name
+        case .repository(let repository): return repository.name
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .addon: return "What it brings won’t show up any more. You can add it again with its link."
+        case .plugin: return "Its streams won’t show up any more. Updating its repository brings it back."
+        case .repository: return "All of its plugins go too. You can add it again with its link."
+        }
+    }
+}
+
+private struct SourceRow<Trailing: View>: View {
+    let name: String
+    let gives: String
+    var isSilent = false
+    var isChecking = false
+    let layout: VesperLayoutClass
+    let showsDivider: Bool
+    var onRetry: () -> Void = {}
+    @ViewBuilder var trailing: Trailing
+
+    var body: some View {
+        HStack(spacing: 20) {
+            if layout == .compact {
+                VStack(alignment: .leading, spacing: 3) { nameText; givesText }
+            } else {
+                nameText.frame(width: layout == .landscape ? 250 : 206, alignment: .leading)
+                givesText
+            }
+            Spacer(minLength: 0)
+            if isSilent {
+                if layout != .compact {
+                    Text("Not answering")
+                        .font(VesperFont.listSub)
+                        .foregroundStyle(Color(red: 1, green: 180 / 255, blue: 168 / 255))
+                        .fixedSize()
+                }
+                Button(action: onRetry) {
+                    Text("Try again")
+                        .font(VesperFont.quietButton)
+                        .opacity(isChecking ? 0 : 1)
+                        .overlay { if isChecking { ProgressView().controlSize(.small).tint(.white) } }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 44)
+                        .background(Capsule(style: .continuous).fill(VesperTheme.secondaryFill))
+                        .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .disabled(isChecking)
+                .accessibilityLabel("Not answering. Try again")
+            }
+            trailing
+        }
+        .padding(.vertical, 10)
+        .frame(minHeight: 74)
+        .contentShape(Rectangle())
+        .overlay(alignment: .top) {
+            if showsDivider { Rectangle().fill(VesperTheme.divider).frame(height: 1) }
+        }
+    }
+
+    private var nameText: some View {
+        Text(name)
+            .font(VesperFont.listTitle)
+            .foregroundStyle(.white)
+            .lineLimit(2)
+    }
+
+    private var givesText: some View {
+        Text(gives)
+            .font(.system(size: 16))
+            .foregroundStyle(VesperTheme.textSecondary)
+            .lineLimit(2)
+    }
+}
+
+extension AppContainer {
+    func enabledBinding(_ addon: Addon) -> Binding<Bool> {
+        Binding(
+            get: { self.profileManager.addons.first { $0.id == addon.id }?.isEnabled ?? addon.isEnabled },
+            set: { isOn in
+                var updated = self.profileManager.addons.first { $0.id == addon.id } ?? addon
+                updated.isEnabled = isOn
+                updated.updatedAt = Date()
+                Task { try? await self.profileManager.upsertAddon(updated) }
+            }
+        )
+    }
+
+    func enabledBinding(_ plugin: Plugin) -> Binding<Bool> {
+        Binding(
+            get: { self.profileManager.plugins.first { $0.id == plugin.id }?.isEnabled ?? plugin.isEnabled },
+            set: { isOn in
+                var updated = self.profileManager.plugins.first { $0.id == plugin.id } ?? plugin
+                updated.isEnabled = isOn
+                updated.updatedAt = Date()
+                Task { try? await self.profileManager.upsertPlugin(updated) }
+            }
+        )
     }
 }

@@ -85,11 +85,13 @@ struct VesperWideButton: View {
                 .overlay {
                     if isBusy { ProgressView().tint(.black) }
                 }
-                .foregroundStyle(.black)
+                .foregroundStyle(isEnabled || isBusy ? Color.black : Color.white.opacity(0.5))
                 .frame(maxWidth: .infinity, minHeight: 56)
-                .background(Capsule(style: .continuous).fill(Color.white))
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isEnabled || isBusy ? Color.white : VesperTheme.secondaryFill)
+                )
                 .contentShape(Capsule(style: .continuous))
-                .opacity(isEnabled || isBusy ? 1 : 0.45)
         }
         .buttonStyle(.plain)
         .disabled(isBusy)
