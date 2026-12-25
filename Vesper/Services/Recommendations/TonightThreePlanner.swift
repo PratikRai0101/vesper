@@ -74,7 +74,7 @@ struct TonightPick: Identifiable, Hashable, Sendable {
         switch kind {
         case .finish:
             if let left = minutesLeft, let total = totalMinutes {
-                return "\(left) of \(total) min left"
+                return left < total ? "\(left) of \(total) min left" : "\(left) min left"
             }
             if let left = minutesLeft { return "\(left) min left" }
             return "Resume"

@@ -126,6 +126,9 @@ final class TonightThreeTests: XCTestCase {
         XCTAssertEqual(finish.heroSubline, "5 of 8 min left")
         XCTAssertEqual(finish.heroSentence, "Starts where you stopped.")
         XCTAssertEqual(finish.shortLeftLabel, "5 min left")
+        var barelyStarted = finish
+        barelyStarted.positionSeconds = 3
+        XCTAssertEqual(barelyStarted.heroSubline, "8 min left")
 
         let next = plan.initial[1]
         XCTAssertEqual(next.heroSubline, "Episode 3 · Llamigos")

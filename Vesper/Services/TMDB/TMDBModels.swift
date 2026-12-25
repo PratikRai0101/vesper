@@ -228,7 +228,11 @@ public enum TMDBImageURL {
     }
 
     public static func logo(_ path: String?, size: String = "w500") -> URL? {
-        imageURL(path, size: size)
+        // iPadOS cannot draw an SVG file. TMDB has every SVG logo as PNG too.
+        if let path, path.hasPrefix("/"), path.lowercased().hasSuffix(".svg") {
+            return imageURL(path.dropLast(3) + "png", size: size)
+        }
+        return imageURL(path, size: size)
     }
 
     public static func profile(_ path: String?, size: String = "w185") -> URL? {

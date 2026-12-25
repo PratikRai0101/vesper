@@ -193,11 +193,13 @@ private struct HomeHeroContent: View {
                 contentMode: .fit,
                 alignment: .leading
             ) {
-                fallbackTitle(lineLimit: 2, minimumScale: 0.4)
+                // Shrinks to fit the logo's place, which cuts off the rest.
+                fallbackTitle(lineLimit: 2, minimumScale: 0.3)
             }
             .frame(width: max(120, logoWidth), height: logoHeight, alignment: .leading)
         } else {
             fallbackTitle(lineLimit: 2, minimumScale: 0.55)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -208,7 +210,6 @@ private struct HomeHeroContent: View {
             .lineLimit(lineLimit)
             .minimumScaleFactor(minimumScale)
             .multilineTextAlignment(.leading)
-            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: 470, alignment: .leading)
             .shadow(color: .black.opacity(0.45), radius: 12, x: 0, y: 4)
     }

@@ -318,6 +318,15 @@ final class SourceImporterAndReliabilityTests: XCTestCase {
             "https://cdn.example.com/logo.png"
         )
         XCTAssertNotNil(TMDBImageURL.poster("/poster.jpg"))
+        XCTAssertEqual(
+            TMDBImageURL.logo("/film.svg")?.absoluteString,
+            "https://image.tmdb.org/t/p/w500/film.png",
+            "iPadOS cannot draw SVG files"
+        )
+        XCTAssertEqual(
+            TMDBImageURL.logo("/film.png")?.absoluteString,
+            "https://image.tmdb.org/t/p/w500/film.png"
+        )
     }
 
     // MARK: - Cinemeta fallback
