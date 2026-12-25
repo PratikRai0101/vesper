@@ -128,7 +128,7 @@ struct SettingsRow<Trailing: View>: View {
     var body: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .center, spacing: 24) {
-                text.frame(minWidth: 190, maxWidth: .infinity, alignment: .leading)
+                text.frame(minWidth: 190, idealWidth: 240, maxWidth: .infinity, alignment: .leading)
                 trailing
             }
             VStack(alignment: .leading, spacing: 14) {

@@ -17,8 +17,9 @@ public enum ProfilePicture: Codable, Sendable, Hashable {
     public static func shown(for profile: Profile, among profiles: [Profile]) -> ProfilePicture {
         if let picture = profile.picture { return picture }
         let undecided = profiles
-            .filter { $0.picture == nil && $0.id != profile.id && $0.createdAt < profile.createdAt }
-            .count
+            .filter { $0.picture == nil }
+            .sorted { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }
+            .firstIndex { $0.id == profile.id } ?? 0
         let free = unusedBuiltInNames(among: profiles)
         guard !free.isEmpty else {
             return .builtIn(builtInNames[undecided % builtInNames.count])

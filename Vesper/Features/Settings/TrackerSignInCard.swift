@@ -119,7 +119,8 @@ struct TrackerSignInCard: View {
 
     private func step(_ number: Int, _ text: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 14) {
-            Text("\(number).").font(.system(size: 17, weight: .bold)).foregroundStyle(VesperTheme.accent)
+            Text("\(number).").font(.system(size: 17, weight: .bold).monospacedDigit())
+                .foregroundStyle(VesperTheme.accent)
             Text(text)
                 .font(.system(size: 17))
                 .foregroundStyle(.white)

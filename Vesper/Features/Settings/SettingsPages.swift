@@ -145,10 +145,10 @@ struct TorrentSettings: View {
 enum TorrentStatusCopy {
     static func text(for decision: P2PGuardDecision, network: P2PNetworkSnapshot) -> String {
         guard network.isConnected else { return "This iPad is offline." }
-        guard decision.isAllowed else {
-            return network.isVPNActive || !network.isWiFi
-                ? "Torrents wait until you’re on Wi-Fi."
-                : "Torrents wait until it’s on."
+        switch decision {
+        case .blocked(.vpnRequired): return "Torrents wait until it’s on."
+        case .blocked(.wifiRequired): return "Torrents wait until you’re on Wi-Fi."
+        case .allowed: break
         }
         return network.isVPNActive ? "Torrents are going through it." : "Torrents use your own connection."
     }
