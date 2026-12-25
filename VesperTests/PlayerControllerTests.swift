@@ -1,3 +1,4 @@
+import Observation
 import XCTest
 @testable import Vesper
 
@@ -90,6 +91,14 @@ final class MockPlayerEngine: PlayerEngine {
         stopCount += 1
         isPlaying = false
     }
+}
+
+private final class RedrawCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    var count: Int { lock.withLock { value } }
+    func add() { lock.withLock { value += 1 } }
 }
 
 @MainActor
@@ -791,6 +800,29 @@ final class PlayerControllerTests: XCTestCase {
 
         controller.updatePlaybackTime(100, duration: 1440)
         XCTAssertFalse(controller.shouldShowNextEpisodePrompt)
+
+        // What the player shows with hidden controls must not change with
+        // every tick, or the whole film is spent redrawing it.
+        let redraws = RedrawCounter()
+        withObservationTracking {
+            _ = controller.shouldShowNextEpisodePrompt
+            _ = controller.activeSkipSegment
+            _ = controller.activeSubtitleText
+            _ = controller.embeddedSubtitleDisplay
+            _ = controller.isWaitingForVideo
+            _ = controller.waitingText
+            _ = controller.effectiveDuration
+            _ = controller.isNearEnd
+            _ = controller.didReachEnd
+            _ = controller.errorMessage
+            _ = controller.isPlaying
+        } onChange: {
+            redraws.add()
+        }
+        controller.updatePlaybackTime(100.25, duration: 1440)
+        controller.updateBufferedTime(160)
+        controller.updatePlaybackTime(100.5, duration: 1440)
+        XCTAssertEqual(redraws.count, 0)
 
         // During the outro Skip Segment, even with >30s remaining.
         controller.updatePlaybackTime(1310, duration: 1440)

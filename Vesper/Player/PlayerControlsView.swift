@@ -197,7 +197,6 @@ struct PlayerBottomBlock: View {
                 isInteractive: showsControls,
                 onScrub: onScrub
             )
-            .modifier(HiddenWithControls(isVisible: showsControls))
         }
         .padding(.horizontal, metrics.edge)
         .padding(.bottom, metrics.bottom)

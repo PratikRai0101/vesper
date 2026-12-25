@@ -617,6 +617,10 @@ public struct KSPlayerContainerView: UIViewRepresentable {
                 storedDuration = totalTime
             }
             controller?.updatePlaybackTime(currentTime, duration: totalTime > 0 ? totalTime : nil)
+            // Only subtitles have to follow the picture closely.
+            let hasSubtitles = selectedEmbeddedSubtitleID != nil
+                || controller?.subtitleCues.isEmpty == false
+            layer.tickInterval = hasSubtitles ? 0.1 : 0.25
             refreshEmbeddedSubtitleNow(at: currentTime, detectBackwardSeek: true)
             reportBufferedTime(from: layer)
         }

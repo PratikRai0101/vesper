@@ -14,12 +14,29 @@ struct PlayerTimelineView: View {
     private static let barHeight: CGFloat = 8
     private static let scrubbingBarHeight: CGFloat = 14
     private static let touchHeight: CGFloat = 44
+    private static let timeFont = Font.system(size: 15, weight: .semibold).monospacedDigit()
 
     private var total: TimeInterval { max(controller.effectiveDuration, 0.001) }
     private var shownTime: TimeInterval { scrubTime ?? controller.currentTime }
     private var isScrubbing: Bool { scrubTime != nil }
 
     var body: some View {
+        ZStack {
+            // Keeps the room, so buttons above the bar stay where they are.
+            VStack(spacing: 11) {
+                Color.clear.frame(height: Self.barHeight)
+                Text(verbatim: "0:00").font(Self.timeFont).hidden()
+            }
+            .accessibilityHidden(true)
+            // The position changes several times a second. Behind hidden
+            // controls that would redraw the player for the whole film.
+            if isInteractive {
+                bar.transition(.opacity)
+            }
+        }
+    }
+
+    private var bar: some View {
         VStack(spacing: 11) {
             GeometryReader { proxy in
                 track(width: max(proxy.size.width, 1))
@@ -31,7 +48,7 @@ struct PlayerTimelineView: View {
                 Spacer(minLength: 8)
                 Text(PlayerText.remaining(max(0, controller.effectiveDuration - shownTime)))
             }
-            .font(.system(size: 15, weight: .semibold).monospacedDigit())
+            .font(Self.timeFont)
             .foregroundStyle(.white)
             .accessibilityHidden(true)
         }
@@ -74,7 +91,6 @@ struct PlayerTimelineView: View {
                 .frame(height: Self.touchHeight)
                 .contentShape(Rectangle())
                 .gesture(scrubGesture(width: width))
-                .allowsHitTesting(isInteractive)
         }
         .accessibilityElement()
         .accessibilityLabel("Position")
@@ -88,7 +104,6 @@ struct PlayerTimelineView: View {
             @unknown default: break
             }
         }
-        .accessibilityHidden(!isInteractive)
     }
 
     @ViewBuilder

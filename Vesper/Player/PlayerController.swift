@@ -167,8 +167,15 @@ public final class PlayerController {
     public private(set) var availableStreams: [RankedStream]
     public private(set) var playbackURL: URL?
     public private(set) var headers: [String: String] = [:]
-    public private(set) var currentTime: TimeInterval = 0
-    public private(set) var duration: TimeInterval = 0
+    /// Changes with every tick of the engine. A view that reads it redraws
+    /// just as often, so nothing should while the controls are hidden.
+    public private(set) var currentTime: TimeInterval = 0 {
+        didSet { updateFinalSeconds() }
+    }
+    public private(set) var duration: TimeInterval = 0 {
+        didSet { updateFinalSeconds() }
+    }
+    private var isInFinalSeconds = false
     public private(set) var isPlaying: Bool = false
     public private(set) var isBuffering: Bool = false
     public private(set) var isStarted: Bool = false
@@ -450,7 +457,8 @@ public final class PlayerController {
     }
 
     public var activeSubtitleText: String {
-        SubtitleParser.activeText(
+        guard !subtitleCues.isEmpty else { return "" }
+        return SubtitleParser.activeText(
             in: subtitleCues,
             at: currentTime,
             delaySeconds: subtitleStyle.delaySeconds
@@ -489,10 +497,12 @@ public final class PlayerController {
         if let activeSkipSegment, activeSkipSegment.kind == .outro {
             return true
         }
-        if duration > 0, duration - currentTime <= 30 {
-            return true
-        }
-        return false
+        return isInFinalSeconds
+    }
+
+    private func updateFinalSeconds() {
+        let isFinal = duration > 0 && duration - currentTime <= 30
+        if isInFinalSeconds != isFinal { isInFinalSeconds = isFinal }
     }
 
     private var offersNextEpisode: Bool {
@@ -1310,7 +1320,7 @@ public final class PlayerController {
     }
 
     public func updatePlaybackTime(_ time: TimeInterval, duration newDuration: TimeInterval? = nil) {
-        if let newDuration, newDuration > 0 {
+        if let newDuration, newDuration > 0, newDuration != duration {
             duration = newDuration
         }
         if let target = pendingSeekTarget {
@@ -1368,7 +1378,8 @@ public final class PlayerController {
         if upper > 0 {
             candidate = min(candidate, max(upper, lower))
         }
-        bufferedTime = max(lower, candidate)
+        let next = max(lower, candidate)
+        if bufferedTime != next { bufferedTime = next }
         recomputeCachedBarRanges()
     }
 
@@ -1394,7 +1405,7 @@ public final class PlayerController {
         if upper > 0 {
             value = min(value, max(upper, lower))
         }
-        bufferedTime = value
+        if bufferedTime != value { bufferedTime = value }
     }
 
     private var canAttemptDropRecovery: Bool {
@@ -1564,11 +1575,12 @@ public final class PlayerController {
         let matching = skipSegments.filter { segment in
             segment.isValid && current >= segment.startTime && current < segment.endTime
         }
-        activeSkipSegment = matching.max { lhs, rhs in
+        let next = matching.max { lhs, rhs in
             if lhs.startTime != rhs.startTime { return lhs.startTime < rhs.startTime }
             if lhs.endTime != rhs.endTime { return lhs.endTime < rhs.endTime }
             return Self.skipKindOrder(lhs.kind) < Self.skipKindOrder(rhs.kind)
         }
+        if activeSkipSegment != next { activeSkipSegment = next }
     }
 
     private static func skipKindOrder(_ kind: SkipSegmentKind) -> Int {
