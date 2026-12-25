@@ -839,6 +839,8 @@ final class HomeFeedLoaderTests: XCTestCase {
         }
         XCTAssertNil(loader.errorMessage)
         XCTAssertFalse(loader.lastLoadFailed)
+        // The slower fallback request of the same load may still be starting.
+        try? await Task.sleep(nanoseconds: 200_000_000)
         let successCount = MockURLProtocol.requestCount
         XCTAssertGreaterThan(successCount, failedCount)
 
