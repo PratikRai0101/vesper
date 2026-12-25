@@ -36,9 +36,9 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         set {
             lock.lock()
             handlerStorage = newValue
-            let waiting = pendingEvents
-            pendingEvents.removeAll()
             if let newValue {
+                let waiting = pendingEvents
+                pendingEvents.removeAll()
                 for event in waiting {
                     enqueueDeliveryLocked(event, handler: newValue)
                 }
@@ -246,9 +246,20 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
             enqueueDeliveryLocked(event, handler: handler)
         } else {
             // The app may be waking in the background before its manager has
-            // registered a handler; keep the event until it does.
-            if pendingEvents.count >= 512 {
-                pendingEvents.removeFirst()
+            // registered a handler; keep the event until it does. Only progress
+            // events are coalesced (newest per item); finished/failed are never
+            // dropped, and the outstanding count always matches what is pending.
+            if case .progress = event {
+                let itemID = event.itemID
+                let before = pendingEvents.count
+                pendingEvents.removeAll { pending in
+                    if case .progress(let pendingItemID, _, _, _, _) = pending {
+                        return pendingItemID == itemID
+                    }
+                    return false
+                }
+                let removed = before - pendingEvents.count
+                outstandingEvents = max(0, outstandingEvents - removed)
             }
             pendingEvents.append(event)
         }

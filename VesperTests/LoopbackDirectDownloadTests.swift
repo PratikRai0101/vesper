@@ -163,6 +163,76 @@ final class LoopbackDirectDownloadTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: final.outputPath)), body)
     }
 
+
+    func testPendingEventsKeepNewestProgressAndNeverDropFinished() async throws {
+        let body = patternBytes(100_000)
+        let server = try makeServer { _ in
+            StreamingTestServer.Route(
+                headers: ["Content-Type": "video/x-matroska"],
+                body: body,
+                chunkSize: 128,
+                chunkDelay: 0.0005
+            )
+        }
+        let transport = makeTransport()
+        let directory = try makeDirectory("pending-events-destination")
+        let itemID = "tmdb:170:Movie"
+        let url = server.baseURL.appendingPathComponent("download/pending")
+        transport.registerDestination(
+            DirectDownloadDestination(
+                itemID: itemID,
+                directory: directory,
+                displayName: "Movie",
+                originalURL: url
+            )
+        )
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        _ = try await transport.start(itemID: itemID, request: request, resumeData: nil)
+
+        let deadline = Date().addingTimeInterval(10)
+        var finishedFile: URL?
+        while Date() < deadline {
+            let files = (try? FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: nil
+            )) ?? []
+            if let file = files.first(where: { $0.pathExtension == "mkv" }) {
+                finishedFile = file
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let file = try XCTUnwrap(finishedFile, "The background transfer should finish without a handler")
+
+        let recorder = EventRecorder()
+        let completion = CompletionBox()
+        transport.handleBackgroundEvents {
+            completion.markCalled()
+        }
+        transport.urlSessionDidFinishEvents(forBackgroundURLSession: URLSession.shared)
+        transport.eventHandler = { event in
+            recorder.record(event)
+        }
+        let completed = await waitUntil(timeout: 3) {
+            completion.isCalled && recorder.events.count >= 2
+        }
+        XCTAssertTrue(completed, "Background completion must wait for delivered events and then fire")
+        let events = recorder.events
+        let progress = events.compactMap { event -> Int64? in
+            if case .progress(_, _, let downloadedBytes, _, _) = event { return downloadedBytes }
+            return nil
+        }
+        let finished = events.filter {
+            if case .finished = $0 { return true }
+            return false
+        }
+        XCTAssertEqual(progress.count, 1, "Only the newest progress event per item is kept")
+        XCTAssertEqual(finished.count, 1, "A finished event is never dropped")
+        XCTAssertEqual(events.count, 2)
+        XCTAssertEqual(try Data(contentsOf: file), body)
+    }
+
     func testRealProgressStreamsToCompletionWithMissingExtension() async throws {
         let body = patternBytes(120_000)
         let server = try makeServer { _ in
@@ -405,5 +475,40 @@ final class LoopbackDirectDownloadTests: XCTestCase {
         let final = try XCTUnwrap(manager.downloads.first(where: { $0.id == item.id }))
         XCTAssertTrue(final.outputPath.hasSuffix("Film.Name.720p.mp4"))
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: final.outputPath)), body)
+    }
+}
+
+
+private final class EventRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [DirectDownloadEvent] = []
+
+    var events: [DirectDownloadEvent] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    func record(_ event: DirectDownloadEvent) {
+        lock.lock()
+        storage.append(event)
+        lock.unlock()
+    }
+}
+
+private final class CompletionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var called = false
+
+    var isCalled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return called
+    }
+
+    func markCalled() {
+        lock.lock()
+        called = true
+        lock.unlock()
     }
 }
