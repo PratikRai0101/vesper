@@ -104,14 +104,11 @@ public extension DirectDownloadTransport {
 
 public enum DirectDownloadTransportError: Error, LocalizedError, Equatable {
     case missingDestination
-    case couldNotCreateTask
 
     public var errorDescription: String? {
         switch self {
         case .missingDestination:
             return "The Download could not be started."
-        case .couldNotCreateTask:
-            return "The Download could not be started. Try again."
         }
     }
 }
@@ -134,6 +131,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
     private var finishedTaskIDs: Set<Int> = []
 
     private var handlerStorage: DirectDownloadEventHandler?
+    private var pendingEvents: [DirectDownloadEvent] = []
     private var eventTail: Task<Void, Never>?
     private var outstandingEvents = 0
 
@@ -149,7 +147,15 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         set {
             lock.lock()
             handlerStorage = newValue
+            let waiting = pendingEvents
+            pendingEvents.removeAll()
+            if let newValue {
+                for event in waiting {
+                    enqueueDeliveryLocked(event, handler: newValue)
+                }
+            }
             lock.unlock()
+            completeBackgroundEventsIfReady()
         }
     }
 
@@ -174,12 +180,6 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         let resolved = configuration ?? Self.makeBackgroundConfiguration()
         self.session = URLSession(configuration: resolved, delegate: self, delegateQueue: queue)
     }
-
-    #if DEBUG
-    public convenience init(identifier: String) {
-        self.init(configuration: Self.makeBackgroundConfiguration(identifier: identifier))
-    }
-    #endif
 
     public func handleBackgroundEvents(completionHandler: @escaping () -> Void) {
         lock.lock()
@@ -307,21 +307,32 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
 
     private func emit(_ event: DirectDownloadEvent) {
         lock.lock()
-        let handler = handlerStorage
-        let previous = eventTail
-        if handler != nil {
-            outstandingEvents += 1
-            let task = Task { [weak self] in
-                _ = await previous?.value
-                if let handler {
-                    await handler(event)
-                }
-                self?.eventFinished()
+        outstandingEvents += 1
+        if let handler = handlerStorage {
+            enqueueDeliveryLocked(event, handler: handler)
+        } else {
+            // The app may be waking in the background before its manager has
+            // registered a handler; keep the event until it does.
+            if pendingEvents.count >= 512 {
+                pendingEvents.removeFirst()
             }
-            eventTail = task
+            pendingEvents.append(event)
         }
         lock.unlock()
         completeBackgroundEventsIfReady()
+    }
+
+    private func enqueueDeliveryLocked(
+        _ event: DirectDownloadEvent,
+        handler: @escaping DirectDownloadEventHandler
+    ) {
+        let previous = eventTail
+        let task = Task { [weak self] in
+            _ = await previous?.value
+            await handler(event)
+            self?.eventFinished()
+        }
+        eventTail = task
     }
 
     private func eventFinished() {

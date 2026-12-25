@@ -127,15 +127,14 @@ public enum DirectDownloadRules {
             ?? streamExtension
             ?? "mkv"
 
-        let baseSource: String
+        let base: String
         if let dispositionName, !dispositionName.isEmpty {
-            baseSource = stem(of: sanitized(dispositionName))
+            base = sanitized(stem(of: sanitized(dispositionName)))
         } else if let urlName = url.lastPathComponent.removingPercentEncoding, !urlName.isEmpty, urlName != "/" {
-            baseSource = stem(of: sanitized(urlName))
+            base = sanitized(stem(of: sanitized(urlName)))
         } else {
-            baseSource = sanitized(displayName)
+            base = sanitized(stem(of: sanitized(displayName)))
         }
-        let base = sanitized(stem(of: baseSource))
         let fallbackBase = base.isEmpty ? "download" : base
         let suffix = ".\(resolvedExtension)"
         let maxBaseLength = max(1, 120 - suffix.count)

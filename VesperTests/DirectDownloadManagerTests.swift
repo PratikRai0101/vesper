@@ -1,0 +1,791 @@
+import XCTest
+@testable import Vesper
+
+@MainActor
+final class DirectDownloadManagerTests: XCTestCase {
+    private var temporaryDirectories: [URL] = []
+
+    override func tearDown() async throws {
+        for directory in temporaryDirectories {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        temporaryDirectories.removeAll()
+        try await super.tearDown()
+    }
+
+    private func makeDirectory(_ label: String) throws -> URL {
+        let directory = try TorrentTestSupport.makeTemporaryDirectory(label)
+        temporaryDirectories.append(directory)
+        return directory
+    }
+
+    private func waitUntil(
+        timeout: TimeInterval = 2,
+        _ condition: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return condition()
+    }
+
+    private func makeManager(
+        profileManager: ProfileManager,
+        downloadsDirectory: URL,
+        transport: DirectDownloadTransport,
+        engine: FakeTorrentEngine = FakeTorrentEngine(),
+        keepAlive: BackgroundDownloadKeepAlive? = nil,
+        p2pGuard: P2PNetworkGuard? = nil,
+        availableDiskSpace: (() -> Int64?)? = nil,
+        pollInterval: TimeInterval = 1.0,
+        progressInterval: TimeInterval = 0.01,
+        persistInterval: TimeInterval = 0.05
+    ) -> DownloadManager {
+        DownloadManager(
+            profileManager: profileManager,
+            torrentEngine: engine,
+            backgroundKeepAlive: keepAlive ?? BackgroundDownloadKeepAlive(
+                driver: SpySilentAudioDriver(),
+                isEnabled: true
+            ),
+            p2pGuard: p2pGuard,
+            directTransport: transport,
+            downloadsDirectory: downloadsDirectory,
+            pollInterval: pollInterval,
+            availableDiskSpace: availableDiskSpace,
+            directProgressInterval: progressInterval,
+            directPersistInterval: persistInterval
+        )
+    }
+
+    private func makeProfileManager() async throws -> ProfileManager {
+        try await TorrentTestSupport.makeProfileManager(
+            baseDirectory: try makeDirectory("store-\(UUID().uuidString)")
+        )
+    }
+
+    func testProgressAndSpeedReachLiveStatsAndPersistedBytes() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/movie")!,
+            titleID: "tmdb:10",
+            displayName: "Movie"
+        )
+        await transport.emitProgress(
+            itemID: item.id,
+            downloadedBytes: 1_000,
+            totalBytes: 10_000,
+            timestamp: Date()
+        )
+        await transport.emitProgress(
+            itemID: item.id,
+            downloadedBytes: 4_000,
+            totalBytes: 10_000,
+            timestamp: Date().addingTimeInterval(0.05)
+        )
+        let progressed = await waitUntil {
+            manager.downloads.first(where: { $0.id == item.id })?.downloadedBytes == 4_000
+        }
+        XCTAssertTrue(progressed)
+        let live = try XCTUnwrap(manager.downloads.first(where: { $0.id == item.id }))
+        XCTAssertEqual(live.totalBytes, 10_000)
+        XCTAssertNotNil(manager.liveTransferStats[item.id])
+        XCTAssertGreaterThan(manager.liveTransferStats[item.id]?.downloadSpeedBps ?? 0, 0)
+        let persisted = await waitUntil {
+            profileManager.downloads.first(where: { $0.id == item.id })?.downloadedBytes == 4_000
+        }
+        XCTAssertTrue(persisted, "Progress should be persisted at most every few seconds")
+        await transport.fail(itemID: item.id, reason: .network("stop"))
+    }
+
+    func testPauseWritesResumeDataOnDiskAndResumeUsesIt() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let resumeData = Data("range-resume-data".utf8)
+        transport.pauseHandler = { itemID, task in
+            DirectDownloadPauseOutcome(
+                resumeData: resumeData,
+                downloadedBytes: task?.downloadedBytes ?? 2_000,
+                totalBytes: task?.totalBytes ?? 10_000
+            )
+        }
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/movie")!,
+            titleID: "tmdb:11",
+            displayName: "Movie"
+        )
+        await transport.emitProgress(itemID: item.id, downloadedBytes: 2_000, totalBytes: 10_000)
+        _ = await waitUntil { manager.downloads.first?.downloadedBytes == 2_000 }
+
+        try await manager.pause(id: item.id)
+        let paused = try XCTUnwrap(manager.downloads.first(where: { $0.id == item.id }))
+        XCTAssertEqual(paused.state, .paused)
+        XCTAssertEqual(paused.downloadedBytes, 2_000)
+        let store = DirectDownloadStore(downloadsDirectory: downloadsDirectory)
+        XCTAssertEqual(store.resumeData(for: item.id), resumeData)
+        let backupText = String(decoding: try await profileManager.exportBackup(), as: UTF8.self)
+        XCTAssertFalse(backupText.contains("range-resume-data"))
+
+        try await manager.resume(id: item.id)
+        let resumed = try XCTUnwrap(manager.downloads.first(where: { $0.id == item.id }))
+        XCTAssertEqual(resumed.state, .downloading)
+        let calls = transport.startCalls
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.last?.resumeData, resumeData)
+
+        // A server that can't continue starts over without showing an error.
+        await transport.fail(itemID: item.id, reason: .resumeFailed("range rejected"), wasResume: true)
+        let restarted = await waitUntil {
+            transport.startCalls.count == 3
+                && manager.downloads.first(where: { $0.id == item.id })?.state == .downloading
+        }
+        XCTAssertTrue(restarted, "Resume failure should retry from zero without an error")
+        XCTAssertEqual(transport.startCalls.last?.resumeData, nil)
+        XCTAssertEqual(manager.downloads.first(where: { $0.id == item.id })?.errorMessage, nil)
+        XCTAssertNil(store.resumeData(for: item.id))
+        await transport.complete(itemID: item.id, data: Data("movie-bytes".utf8), fileName: "movie.mkv")
+        _ = await waitUntil { manager.downloads.first?.state == .completed }
+    }
+
+    func testRestartWithTaskStillRunningAdoptsIt() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let first = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        let item = try await first.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/movie")!,
+            titleID: "tmdb:12",
+            displayName: "Movie"
+        )
+        transport.simulateRunningTask(itemID: item.id, downloadedBytes: 4_000, totalBytes: 10_000)
+
+        let second = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        await second.refresh()
+        let adopted = try XCTUnwrap(second.downloads.first(where: { $0.id == item.id }))
+        XCTAssertEqual(adopted.state, .downloading)
+        XCTAssertEqual(adopted.downloadedBytes, 4_000)
+        XCTAssertEqual(adopted.totalBytes, 10_000)
+        XCTAssertEqual(transport.startCalls.count, 1, "An already running task must not start again")
+
+        await transport.emitProgress(itemID: item.id, downloadedBytes: 8_000, totalBytes: 10_000)
+        _ = await waitUntil { second.downloads.first?.downloadedBytes == 8_000 }
+        await transport.complete(itemID: item.id, data: Data("done".utf8), fileName: "movie.mkv")
+        let completed = await waitUntil { second.downloads.first?.state == .completed }
+        XCTAssertTrue(completed)
+    }
+
+    func testRestartWithNothingRunningStartsOverFromStoredSource() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let oldTransport = FakeDirectDownloadTransport()
+        let first = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: oldTransport
+        )
+        let item = try await first.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/movie")!,
+            titleID: "tmdb:13",
+            displayName: "Movie",
+            headers: ["X-Token": "abc"]
+        )
+        await oldTransport.emitProgress(itemID: item.id, downloadedBytes: 3_000, totalBytes: 10_000)
+        _ = await waitUntil { first.downloads.first?.downloadedBytes == 3_000 }
+        // The app is killed: a new transport has no running tasks.
+        let newTransport = FakeDirectDownloadTransport()
+        let second = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: newTransport
+        )
+        await second.refresh()
+        let restarted = await waitUntil {
+            second.downloads.first(where: { $0.id == item.id })?.state == .downloading
+                && newTransport.startCalls.count == 1
+        }
+        XCTAssertTrue(restarted)
+        let call = try XCTUnwrap(newTransport.startCalls.first)
+        XCTAssertEqual(call.request.url?.absoluteString, "https://cdn.example.com/movie")
+        XCTAssertEqual(call.request.value(forHTTPHeaderField: "X-Token"), "abc")
+        XCTAssertNil(call.resumeData)
+        let current = try XCTUnwrap(second.downloads.first(where: { $0.id == item.id }))
+        XCTAssertEqual(current.downloadedBytes, 0, "Starting over from zero must not show old bytes")
+        await newTransport.complete(itemID: item.id, data: Data("fresh".utf8), fileName: "movie.mkv")
+        let completed = await waitUntil { second.downloads.first?.state == .completed }
+        XCTAssertTrue(completed)
+    }
+
+    func testExpiredLinkIsFoundAgainOnceAndContinues() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/old-signed")!,
+            titleID: "tmdb:14",
+            displayName: "Movie"
+        )
+        var resolverCalls = 0
+        manager.streamResolver = { item, _ in
+            resolverCalls += 1
+            return DirectDownloadSource(
+                itemID: item.id,
+                url: URL(string: "https://cdn.example.com/new-signed")!,
+                headers: ["X-Fresh": "yes"],
+                displayName: item.displayName
+            )
+        }
+        await transport.fail(itemID: item.id, reason: .wire(.expiredLink(403)))
+        let restarted = await waitUntil {
+            transport.startCalls.count == 2
+                && manager.downloads.first(where: { $0.id == item.id })?.state == .downloading
+        }
+        XCTAssertTrue(restarted)
+        XCTAssertEqual(resolverCalls, 1)
+        let call = try XCTUnwrap(transport.startCalls.last)
+        XCTAssertEqual(call.request.url?.absoluteString, "https://cdn.example.com/new-signed")
+        XCTAssertEqual(call.request.value(forHTTPHeaderField: "X-Fresh"), "yes")
+        XCTAssertEqual(manager.downloads.first(where: { $0.id == item.id })?.downloadedBytes, 0)
+        XCTAssertNil(manager.downloads.first(where: { $0.id == item.id })?.errorMessage)
+        await transport.complete(itemID: item.id, data: Data("fresh-link".utf8), fileName: "movie.mkv")
+        let completed = await waitUntil { manager.downloads.first?.state == .completed }
+        XCTAssertTrue(completed)
+    }
+
+    func testExpiredLinkNotFoundFailsAndTryAgainLooksAgain() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/old-signed")!,
+            titleID: "tmdb:15",
+            displayName: "Movie"
+        )
+        var resolverCalls = 0
+        manager.streamResolver = { _, _ in
+            resolverCalls += 1
+            return nil
+        }
+        await transport.fail(itemID: item.id, reason: .wire(.expiredLink(403)))
+        let failed = await waitUntil {
+            manager.downloads.first(where: { $0.id == item.id })?.state == .failed
+        }
+        XCTAssertTrue(failed)
+        let message = try XCTUnwrap(manager.downloads.first(where: { $0.id == item.id })?.errorMessage)
+        XCTAssertTrue(message.localizedCaseInsensitiveContains("expired"))
+        XCTAssertTrue(message.localizedCaseInsensitiveContains("Try again"))
+        XCTAssertEqual(resolverCalls, 1)
+
+        manager.streamResolver = { item, _ in
+            resolverCalls += 1
+            return DirectDownloadSource(
+                itemID: item.id,
+                url: URL(string: "https://cdn.example.com/retry-signed")!,
+                headers: [:],
+                displayName: item.displayName
+            )
+        }
+        try await manager.resume(id: item.id)
+        let retried = await waitUntil {
+            transport.startCalls.count == 2
+                && manager.downloads.first(where: { $0.id == item.id })?.state == .downloading
+        }
+        XCTAssertTrue(retried)
+        XCTAssertEqual(resolverCalls, 2)
+        XCTAssertEqual(transport.startCalls.last?.request.url?.absoluteString, "https://cdn.example.com/retry-signed")
+    }
+
+    func testHLSIsRefusedPlainlyBeforeOrAfterResponse() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        do {
+            _ = try await manager.enqueueDirectDownload(
+                url: URL(string: "https://cdn.example.com/live/index.m3u8")!,
+                titleID: "tmdb:16",
+                displayName: "Live"
+            )
+            XCTFail("HLS playlists must be refused")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.localizedCaseInsensitiveContains("HLS"))
+            XCTAssertTrue(error.localizedDescription.localizedCaseInsensitiveContains("playlist"))
+        }
+        XCTAssertTrue(manager.downloads.isEmpty)
+        XCTAssertTrue(transport.startCalls.isEmpty)
+
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/live/stream")!,
+            titleID: "tmdb:17",
+            displayName: "Live"
+        )
+        await transport.fail(itemID: item.id, reason: .wire(.hlsPlaylist))
+        let failed = await waitUntil {
+            manager.downloads.first(where: { $0.id == item.id })?.state == .failed
+        }
+        XCTAssertTrue(failed)
+        let message = try XCTUnwrap(manager.downloads.first(where: { $0.id == item.id })?.errorMessage)
+        XCTAssertTrue(message.localizedCaseInsensitiveContains("HLS"))
+
+        try await manager.resume(id: item.id)
+        _ = await waitUntil { transport.startCalls.count == 2 }
+        await transport.fail(itemID: item.id, reason: .wire(.webPage))
+        let htmlFailed = await waitUntil {
+            manager.downloads.first(where: { $0.id == item.id })?.state == .failed
+        }
+        XCTAssertTrue(htmlFailed)
+        XCTAssertTrue(
+            manager.downloads.first(where: { $0.id == item.id })?.errorMessage?
+                .localizedCaseInsensitiveContains("web page") == true
+        )
+        try await manager.resume(id: item.id)
+        _ = await waitUntil { transport.startCalls.count == 3 }
+        await transport.fail(itemID: item.id, reason: .wire(.jsonBody))
+        let jsonFailed = await waitUntil {
+            manager.downloads.first(where: { $0.id == item.id })?.state == .failed
+        }
+        XCTAssertTrue(jsonFailed)
+        XCTAssertTrue(
+            manager.downloads.first(where: { $0.id == item.id })?.errorMessage?
+                .localizedCaseInsensitiveContains("data instead of a video") == true
+        )
+    }
+
+    func testNoSpaceBeforeStartAndWhenSizeBecomesKnown() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        var available: Int64 = 400
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport,
+            availableDiskSpace: { available }
+        )
+        let stream = Stream(
+            id: "direct",
+            title: "Movie 1080p",
+            source: .direct(url: URL(string: "https://cdn.example.com/movie")!),
+            providerID: "addon.one",
+            sizeBytes: 1_000
+        )
+        do {
+            _ = try await manager.enqueueDirectDownload(
+                stream: stream,
+                titleID: "tmdb:18",
+                displayName: "Movie"
+            )
+            XCTFail("Known size larger than free space must be refused before starting")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Not enough free space"))
+            XCTAssertTrue(error.localizedDescription.contains("Free up"))
+        }
+        XCTAssertTrue(transport.startCalls.isEmpty)
+
+        available = 1_000_000
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/unknown-size")!,
+            titleID: "tmdb:19",
+            displayName: "Unknown"
+        )
+        available = 300
+        await transport.emitProgress(itemID: item.id, downloadedBytes: 0, totalBytes: 1_000)
+        let failed = await waitUntil {
+            manager.downloads.first(where: { $0.id == item.id })?.state == .failed
+        }
+        XCTAssertTrue(failed)
+        let message = try XCTUnwrap(manager.downloads.first(where: { $0.id == item.id })?.errorMessage)
+        XCTAssertTrue(message.contains("Not enough free space"))
+        XCTAssertTrue(message.contains("Free up"))
+        XCTAssertEqual(transport.cancelledItemIDs.last, item.id)
+    }
+
+    func testQueueStartsThreePausesNextAndResumesInOrder() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        var items: [DownloadItem] = []
+        for index in 1...4 {
+            items.append(try await manager.enqueueDirectDownload(
+                url: URL(string: "https://cdn.example.com/\(index)")!,
+                titleID: "tmdb:\(20 + index)",
+                displayName: "Movie \(index)"
+            ))
+        }
+        XCTAssertEqual(items[0].state, .downloading)
+        XCTAssertEqual(items[1].state, .downloading)
+        XCTAssertEqual(items[2].state, .downloading)
+        XCTAssertEqual(items[3].state, .queued)
+        XCTAssertEqual(transport.startCalls.map(\.itemID), Array(items.prefix(3).map(\.id)))
+
+        try await manager.pause(id: items[0].id)
+        XCTAssertEqual(manager.downloads.first(where: { $0.id == items[0].id })?.state, .paused)
+        XCTAssertEqual(manager.downloads.first(where: { $0.id == items[3].id })?.state, .downloading)
+        XCTAssertEqual(transport.startCalls.map(\.itemID), Array(items.map(\.id)))
+
+        try await manager.resume(id: items[0].id)
+        XCTAssertEqual(manager.downloads.first(where: { $0.id == items[0].id })?.state, .queued)
+        await transport.complete(itemID: items[1].id, data: Data("two".utf8), fileName: "two.mkv")
+        let rotated = await waitUntil {
+            manager.downloads.first(where: { $0.id == items[0].id })?.state == .downloading
+        }
+        XCTAssertTrue(rotated)
+        XCTAssertEqual(transport.startCalls.last?.itemID, items[0].id)
+        XCTAssertEqual(manager.downloads.filter { $0.state == .downloading }.count, 3)
+    }
+
+    func testDuplicateTapDoesNotDuplicateOrDestroyFinishedDownload() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let engine = FakeTorrentEngine()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport,
+            engine: engine
+        )
+        let url = URL(string: "https://cdn.example.com/movie")!
+        let first = try await manager.enqueueDirectDownload(
+            url: url,
+            titleID: "tmdb:25",
+            displayName: "Movie"
+        )
+        let second = try await manager.enqueueDirectDownload(
+            url: url,
+            titleID: "tmdb:25",
+            displayName: "Movie"
+        )
+        XCTAssertEqual(first.id, second.id)
+        XCTAssertEqual(transport.startCalls.count, 1)
+        XCTAssertEqual(manager.downloads.count, 1)
+        await transport.complete(itemID: first.id, data: Data("finished-video".utf8), fileName: "movie.mkv")
+        let completed = await waitUntil { manager.downloads.first?.state == .completed }
+        XCTAssertTrue(completed)
+        let saved = try XCTUnwrap(manager.downloads.first)
+        let savedPath = saved.outputPath
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedPath))
+
+        let third = try await manager.enqueueDirectDownload(
+            url: url,
+            titleID: "tmdb:25",
+            displayName: "Movie"
+        )
+        XCTAssertEqual(third.state, .completed)
+        XCTAssertEqual(transport.startCalls.count, 1, "A finished Download must not restart")
+        XCTAssertEqual(manager.downloads.count, 1)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: savedPath)), Data("finished-video".utf8))
+
+        let hash = String(repeating: "c", count: 40)
+        let torrentFirst = try await manager.enqueueTorrentDownload(
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            infoHash: hash,
+            titleID: "tmdb:26",
+            displayName: "Torrent Movie"
+        )
+        let torrentSecond = try await manager.enqueueTorrentDownload(
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            infoHash: hash,
+            titleID: "tmdb:26",
+            displayName: "Torrent Movie"
+        )
+        XCTAssertEqual(torrentFirst.id, torrentSecond.id)
+        let added = await engine.addedTorrents
+        XCTAssertEqual(added.count, 1)
+        XCTAssertEqual(manager.downloads.filter { $0.id == torrentFirst.id }.count, 1)
+    }
+
+    func testOldStuckDirectItemRecoversByFindingStreamOrFailsWithTryAgain() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let oldItem = DownloadItem(
+            id: "tmdb:27:Old Movie",
+            titleID: "tmdb:27",
+            displayName: "Old Movie",
+            outputPath: downloadsDirectory
+                .appendingPathComponent("tmdb_27_Old-Movie")
+                .appendingPathComponent("83b37c52de051f183229c06af3e09319")
+                .path,
+            totalBytes: 0,
+            downloadedBytes: 0,
+            state: .downloading,
+            createdAt: Date(timeIntervalSinceReferenceDate: 0)
+        )
+        try await profileManager.upsertDownload(oldItem)
+
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        await manager.refresh()
+        let failed = await waitUntil {
+            manager.downloads.first(where: { $0.id == oldItem.id })?.state == .failed
+        }
+        XCTAssertTrue(failed)
+        XCTAssertTrue(
+            manager.downloads.first(where: { $0.id == oldItem.id })?.errorMessage?
+                .localizedCaseInsensitiveContains("Try again") == true
+        )
+
+        manager.streamResolver = { item, _ in
+            DirectDownloadSource(
+                itemID: item.id,
+                url: URL(string: "https://cdn.example.com/found-old-movie.mkv")!,
+                headers: [:],
+                displayName: item.displayName
+            )
+        }
+        try await manager.resume(id: oldItem.id)
+        let recovered = await waitUntil {
+            transport.startCalls.count == 1
+                && manager.downloads.first(where: { $0.id == oldItem.id })?.state == .downloading
+        }
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(
+            transport.startCalls.first?.request.url?.absoluteString,
+            "https://cdn.example.com/found-old-movie.mkv"
+        )
+        await transport.complete(itemID: oldItem.id, data: Data("old-found".utf8), fileName: "Old.Movie.mkv")
+        let completed = await waitUntil {
+            manager.downloads.first(where: { $0.id == oldItem.id })?.state == .completed
+        }
+        XCTAssertTrue(completed)
+        let final = try XCTUnwrap(manager.downloads.first(where: { $0.id == oldItem.id }))
+        XCTAssertTrue(final.outputPath.hasSuffix(".mkv"))
+        XCTAssertEqual(manager.localPlaybackURL(titleID: "tmdb:27", episodeID: nil)?.path, final.outputPath)
+    }
+
+    func testTorrentBlockedByP2PRulesWaitsWithReasonAndNeverStarts() async throws {
+        let profileManager = try await makeProfileManager()
+        var settings = profileManager.settings
+        settings.vpnOnlyP2P = true
+        try await profileManager.updateSettings(settings)
+        let box = MutableP2PBox(
+            P2PNetworkSnapshot(isConnected: true, isCellular: false, isWiFi: true, isVPNActive: false)
+        )
+        let guardInstance = P2PNetworkGuard(snapshotProvider: { box.snapshot })
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let engine = FakeTorrentEngine()
+        let keepAlive = BackgroundDownloadKeepAlive(driver: SpySilentAudioDriver(), isEnabled: true)
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport,
+            engine: engine,
+            keepAlive: keepAlive,
+            p2pGuard: guardInstance
+        )
+        let hash = String(repeating: "d", count: 40)
+        let item = try await manager.enqueueTorrentDownload(
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            infoHash: hash,
+            titleID: "tmdb:28",
+            displayName: "Waiting Movie"
+        )
+        XCTAssertEqual(item.state, .queued)
+        XCTAssertNotNil(item.waitingReason)
+        XCTAssertTrue(item.waitingReason?.localizedCaseInsensitiveContains("VPN") == true)
+        let addedWhileBlocked = await engine.addedTorrents
+        let startedWhileBlocked = await engine.startCount
+        let healthWhileBlocked = await engine.healthCheckCalls
+        XCTAssertTrue(addedWhileBlocked.isEmpty, "P2P-forbidden streams must not touch the engine")
+        XCTAssertEqual(startedWhileBlocked, 0)
+        XCTAssertEqual(healthWhileBlocked, 0)
+        XCTAssertFalse(keepAlive.isActive)
+
+        box.snapshot = P2PNetworkSnapshot(
+            isConnected: true,
+            isCellular: false,
+            isWiFi: true,
+            isVPNActive: true,
+            activeVPNInterfaces: ["utun4"]
+        )
+        await manager.refresh()
+        let started = await waitUntil {
+            manager.downloads.first(where: { $0.id == item.id })?.state == .downloading
+        }
+        XCTAssertTrue(started)
+        XCTAssertNil(manager.downloads.first(where: { $0.id == item.id })?.waitingReason)
+        let addedAfterAllowed = await engine.addedTorrents
+        XCTAssertEqual(addedAfterAllowed.count, 1)
+        XCTAssertTrue(keepAlive.isActive)
+
+        box.snapshot = P2PNetworkSnapshot(isConnected: true, isCellular: false, isWiFi: true, isVPNActive: false)
+        await manager.refresh()
+        let waiting = try XCTUnwrap(manager.downloads.first(where: { $0.id == item.id }))
+        XCTAssertEqual(waiting.state, .queued)
+        XCTAssertTrue(waiting.waitingReason?.localizedCaseInsensitiveContains("VPN") == true)
+        XCTAssertFalse(keepAlive.isActive)
+        let addedAfterBlockedAgain = await engine.addedTorrents
+        XCTAssertEqual(addedAfterBlockedAgain.count, 1, "Blocked refresh must not start a new torrent")
+        try await manager.delete(id: item.id)
+    }
+
+    func testTorrentContainerMoveResumesAndUpdatesPathsOnLaunch() async throws {
+        let profileManager = try await makeProfileManager()
+        let oldDownloads = try makeDirectory("downloads-old")
+        let newDownloads = try makeDirectory("downloads-new")
+        let oldEngine = FakeTorrentEngine()
+        let oldFiles = [TorrentFile(index: 0, name: "Movie.mkv", length: 2_000)]
+        await oldEngine.configure(files: oldFiles)
+        let oldTransport = FakeDirectDownloadTransport()
+        let first = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: oldDownloads,
+            transport: oldTransport,
+            engine: oldEngine
+        )
+        let hash = String(repeating: "e", count: 40)
+        let item = try await first.enqueueTorrentDownload(
+            magnetURI: "magnet:?xt=urn:btih:\(hash)",
+            infoHash: hash,
+            titleID: "tmdb:29",
+            displayName: "Movie"
+        )
+        XCTAssertTrue(item.outputPath.hasPrefix(oldDownloads.path))
+        let itemDirectoryName = URL(fileURLWithPath: item.outputPath).deletingLastPathComponent().lastPathComponent
+        let oldItemDirectory = oldDownloads.appendingPathComponent(itemDirectoryName, isDirectory: true)
+        let newItemDirectory = newDownloads.appendingPathComponent(itemDirectoryName, isDirectory: true)
+        try FileManager.default.createDirectory(at: newDownloads, withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: oldItemDirectory, to: newItemDirectory)
+        try Data("partial-bytes".utf8).write(to: newItemDirectory.appendingPathComponent("Movie.mkv"))
+
+        let newEngine = FakeTorrentEngine()
+        await newEngine.configure(files: oldFiles)
+        let restored = await newEngine.simulateRestoredTorrent(
+            infoHash: hash,
+            outputDirectory: newItemDirectory.path,
+            files: oldFiles,
+            progressBytes: 1_000
+        )
+        let second = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: newDownloads,
+            transport: FakeDirectDownloadTransport(),
+            engine: newEngine
+        )
+        await second.refresh()
+        let resumed = await waitUntil {
+            second.downloads.first(where: { $0.id == item.id })?.state == .downloading
+        }
+        XCTAssertTrue(resumed)
+        let resumedIDs = await newEngine.resumedTorrentIDs
+        XCTAssertEqual(resumedIDs, [restored.id])
+        let updated = try XCTUnwrap(second.downloads.first(where: { $0.id == item.id }))
+        XCTAssertTrue(updated.outputPath.hasPrefix(newDownloads.path))
+        XCTAssertTrue(updated.outputPath.hasSuffix("Movie.mkv"))
+        try await second.delete(id: item.id)
+    }
+
+    func testDirectContainerMoveKeepsCompletedFilePlayable() async throws {
+        let profileManager = try await makeProfileManager()
+        let oldDownloads = try makeDirectory("downloads-old")
+        let newDownloads = try makeDirectory("downloads-new")
+        let transport = FakeDirectDownloadTransport()
+        let first = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: oldDownloads,
+            transport: transport
+        )
+        let item = try await first.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/movie")!,
+            titleID: "tmdb:30",
+            displayName: "Movie"
+        )
+        await transport.complete(itemID: item.id, data: Data("offline".utf8), fileName: "Movie.mkv")
+        let completed = await waitUntil { first.downloads.first?.state == .completed }
+        XCTAssertTrue(completed)
+        let oldPath = try XCTUnwrap(first.downloads.first?.outputPath)
+        let itemDirectory = URL(fileURLWithPath: oldPath).deletingLastPathComponent()
+        try FileManager.default.removeItem(at: oldDownloads)
+        try FileManager.default.createDirectory(at: newDownloads, withIntermediateDirectories: true)
+        let newItemDirectory = newDownloads.appendingPathComponent(itemDirectory.lastPathComponent)
+        try FileManager.default.createDirectory(at: newItemDirectory, withIntermediateDirectories: true)
+        try Data("offline".utf8).write(to: newItemDirectory.appendingPathComponent("Movie.mkv"))
+
+        let second = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: newDownloads,
+            transport: FakeDirectDownloadTransport()
+        )
+        let url = try XCTUnwrap(second.localPlaybackURL(titleID: "tmdb:30", episodeID: nil))
+        XCTAssertEqual(url.path, newItemDirectory.appendingPathComponent("Movie.mkv").path)
+        XCTAssertEqual(try Data(contentsOf: url), Data("offline".utf8))
+    }
+
+    func testProgressAndPersistIntervalsDefaultToTwiceASecondAndEveryFewSeconds() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let manager = DownloadManager(
+            profileManager: profileManager,
+            torrentEngine: FakeTorrentEngine(),
+            backgroundKeepAlive: BackgroundDownloadKeepAlive(
+                driver: SpySilentAudioDriver(),
+                isEnabled: true
+            ),
+            directTransport: FakeDirectDownloadTransport(),
+            downloadsDirectory: downloadsDirectory
+        )
+        XCTAssertEqual(manager.directProgressInterval, 0.5)
+        XCTAssertEqual(manager.directPersistInterval, 3.0)
+        XCTAssertEqual(manager.maxConcurrentDownloads, 3)
+    }
+}
+
+private final class MutableP2PBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: P2PNetworkSnapshot
+
+    init(_ snapshot: P2PNetworkSnapshot) {
+        self.value = snapshot
+    }
+
+    var snapshot: P2PNetworkSnapshot {
+        get { lock.lock(); defer { lock.unlock() }; return value }
+        set { lock.lock(); value = newValue; lock.unlock() }
+    }
+}

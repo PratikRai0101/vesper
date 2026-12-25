@@ -85,7 +85,14 @@ extension DownloadManager {
                 if let index = downloads.firstIndex(where: { $0.id == itemID }) {
                     downloads[index] = item
                 }
-                try await persist(item)
+                enqueuingIDs.insert(itemID)
+                do {
+                    try await persist(item)
+                } catch {
+                    enqueuingIDs.remove(itemID)
+                    throw error
+                }
+                enqueuingIDs.remove(itemID)
                 await scheduleQueue()
                 let latest = downloads.first(where: { $0.id == itemID }) ?? item
                 if latest.state == .failed {
@@ -148,7 +155,14 @@ extension DownloadManager {
         directResolvedAttempts.remove(itemID)
         directRestartedFresh.remove(itemID)
         directTransport.registerDestination(destination(for: source, itemID: itemID))
-        try await persist(item)
+        enqueuingIDs.insert(itemID)
+        do {
+            try await persist(item)
+        } catch {
+            enqueuingIDs.remove(itemID)
+            throw error
+        }
+        enqueuingIDs.remove(itemID)
         await scheduleQueue()
         let latest = downloads.first(where: { $0.id == itemID }) ?? item
         if latest.state == .failed {
@@ -215,9 +229,13 @@ extension DownloadManager {
         let expectedTotal = source.expectedSizeBytes
             ?? (resetDownloadedBytes ? nil : (item.totalBytes > 0 ? item.totalBytes : nil))
         if let expected = expectedTotal, expected > 0 {
+            let alreadyDownloaded = resumeData != nil
+                ? min(max(0, item.downloadedBytes), expected)
+                : 0
+            let remaining = max(0, expected - alreadyDownloaded)
             if let available = availableDiskSpace(),
                let message = DirectDownloadRules.spaceFailureMessage(
-                   requiredBytes: expected,
+                   requiredBytes: remaining,
                    availableBytes: available
                ) {
                 await failDirectItem(id: itemID, message: message, removeSource: false)
@@ -264,8 +282,7 @@ extension DownloadManager {
         directLastPublished[itemID] = .distantPast
         directLastPersisted[itemID] = now()
         directPendingProgress.removeValue(forKey: itemID)
-        directPublishTasks[itemID]?.cancel()
-        directPublishTasks.removeValue(forKey: itemID)
+        cancelDirectProgressTasks(itemID)
         directActiveIDs.insert(itemID)
         do {
             try await directTransport.start(itemID: itemID, request: request, resumeData: resumeData)
@@ -292,8 +309,7 @@ extension DownloadManager {
         guard item.state != .completed, item.state != .paused else { return }
 
         directPendingProgress.removeValue(forKey: id)
-        directPublishTasks[id]?.cancel()
-        directPublishTasks.removeValue(forKey: id)
+        cancelDirectProgressTasks(id)
         directSpeedSamples.removeValue(forKey: id)
         directSpaceCheckedTotals.removeValue(forKey: id)
 
@@ -343,8 +359,7 @@ extension DownloadManager {
 
     func cancelDirectDownload(id: String) async {
         directActiveIDs.remove(id)
-        directPublishTasks[id]?.cancel()
-        directPublishTasks.removeValue(forKey: id)
+        cancelDirectProgressTasks(id)
         directPendingProgress.removeValue(forKey: id)
         directSpeedSamples.removeValue(forKey: id)
         directSpaceCheckedTotals.removeValue(forKey: id)
@@ -475,7 +490,30 @@ extension DownloadManager {
         if currentTime.timeIntervalSince(lastPersist) >= directPersistInterval {
             directLastPersisted[itemID] = currentTime
             try? await profileManager.upsertDownload(item)
+        } else if directPersistTasks[itemID] == nil {
+            let delay = max(0.01, directPersistInterval - currentTime.timeIntervalSince(lastPersist))
+            directPersistTasks[itemID] = Task { [weak self] in
+                let nanoseconds = UInt64(delay * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanoseconds)
+                guard !Task.isCancelled else { return }
+                await self?.flushDeferredDirectPersist(itemID: itemID)
+            }
         }
+    }
+
+    private func flushDeferredDirectPersist(itemID: String) async {
+        directPersistTasks[itemID] = nil
+        guard let index = downloads.firstIndex(where: { $0.id == itemID }),
+              downloads[index].state == .downloading else { return }
+        directLastPersisted[itemID] = now()
+        try? await profileManager.upsertDownload(downloads[index])
+    }
+
+    private func cancelDirectProgressTasks(_ itemID: String) {
+        directPublishTasks[itemID]?.cancel()
+        directPublishTasks.removeValue(forKey: itemID)
+        directPersistTasks[itemID]?.cancel()
+        directPersistTasks.removeValue(forKey: itemID)
     }
 
     private func handleDirectFinished(
@@ -484,8 +522,7 @@ extension DownloadManager {
         totalBytes: Int64
     ) async {
         directActiveIDs.remove(itemID)
-        directPublishTasks[itemID]?.cancel()
-        directPublishTasks.removeValue(forKey: itemID)
+        cancelDirectProgressTasks(itemID)
         directPendingProgress.removeValue(forKey: itemID)
         directSpeedSamples.removeValue(forKey: itemID)
         directSpaceCheckedTotals.removeValue(forKey: itemID)
@@ -508,7 +545,6 @@ extension DownloadManager {
         item.completedAt = now()
         item.errorMessage = nil
         item.waitingReason = nil
-        downloads[index] = item
         if oldPath != fileURL.path {
             let directory = downloadDirectory(forID: itemID).standardizedFileURL.path
             let oldURL = URL(fileURLWithPath: oldPath).standardizedFileURL
@@ -518,7 +554,12 @@ extension DownloadManager {
             }
         }
         liveTransferStats.removeValue(forKey: itemID)
-        try? await persist(item)
+        // Persist before publishing `.completed`, so a crash right after the
+        // finish event cannot leave the Download looking unfinished.
+        try? await profileManager.upsertDownload(item)
+        if let latestIndex = downloads.firstIndex(where: { $0.id == itemID }) {
+            downloads[latestIndex] = item
+        }
         updatePolling()
         await scheduleQueue()
         refreshKeepAlive()
@@ -532,8 +573,7 @@ extension DownloadManager {
         guard let index = downloads.firstIndex(where: { $0.id == itemID }),
               downloads[index].state == .downloading else { return }
         directActiveIDs.remove(itemID)
-        directPublishTasks[itemID]?.cancel()
-        directPublishTasks.removeValue(forKey: itemID)
+        cancelDirectProgressTasks(itemID)
         directPendingProgress.removeValue(forKey: itemID)
         directSpeedSamples.removeValue(forKey: itemID)
         liveTransferStats.removeValue(forKey: itemID)
@@ -606,8 +646,7 @@ extension DownloadManager {
 
     func failDirectItem(id: String, message: String, removeSource: Bool) async {
         directActiveIDs.remove(id)
-        directPublishTasks[id]?.cancel()
-        directPublishTasks.removeValue(forKey: id)
+        cancelDirectProgressTasks(id)
         directPendingProgress.removeValue(forKey: id)
         directSpeedSamples.removeValue(forKey: id)
         directSpaceCheckedTotals.removeValue(forKey: id)

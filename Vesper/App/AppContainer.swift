@@ -152,6 +152,8 @@ final class AppContainer {
 
     @ObservationIgnored private let settingsBox: SettingsLiveBox
     @ObservationIgnored private var isObservingSettings = false
+    @ObservationIgnored private var lastAppliedSettings: AppSettings?
+    @ObservationIgnored private var hasCompletedInitialBootstrap = false
     @ObservationIgnored private var prewarmTask: Task<Void, Never>?
     @ObservationIgnored private var didScheduleTorrentPrewarm = false
     @ObservationIgnored private var didPrewarmTorrentEngine = false
@@ -339,6 +341,7 @@ final class AppContainer {
         registerNetworkPathObserverIfNeeded()
         await applyP2PTrafficPolicyFromSystem()
         await downloadManager.refresh()
+        hasCompletedInitialBootstrap = true
         ensureSettingsObservation()
         scheduleTorrentEnginePrewarm()
     }
@@ -446,6 +449,9 @@ final class AppContainer {
         }
         p2pTrafficAllowed = allowed
         await torrentEngine.setP2PTrafficAllowed(allowed)
+        Task { @MainActor [weak self] in
+            await self?.downloadManager.refresh()
+        }
         if !allowed {
             isEngineRunning = false
             didPrewarmTorrentEngine = false
@@ -571,13 +577,17 @@ final class AppContainer {
 
     private func applyCurrentSettings() {
         let settings = profileManager.settings
+        let settingsChanged = lastAppliedSettings != settings
+        lastAppliedSettings = settings
         settingsBox.settings = settings
         if backgroundKeepAlive.isEnabled != settings.backgroundDownloadKeepAlive {
             backgroundKeepAlive.isEnabled = settings.backgroundDownloadKeepAlive
         }
         updateP2PPolling()
-        Task { @MainActor [weak self] in
-            await self?.downloadManager.refresh()
+        if settingsChanged, hasCompletedInitialBootstrap {
+            Task { @MainActor [weak self] in
+                await self?.downloadManager.refresh()
+            }
         }
     }
 

@@ -99,11 +99,6 @@ public struct DirectDownloadStore: Sendable {
         try? FileManager.default.removeItem(at: resumeFileURL(for: itemID))
     }
 
-    public func removeSource(for itemID: String, from sources: inout [String: DirectDownloadSource]) {
-        sources.removeValue(forKey: itemID)
-        saveSources(sources)
-    }
-
     public func removeEverything(for itemID: String, from sources: inout [String: DirectDownloadSource]) {
         sources.removeValue(forKey: itemID)
         saveSources(sources)

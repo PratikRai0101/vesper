@@ -92,6 +92,7 @@ public final class DownloadManager {
     @ObservationIgnored var didMutateDownloads = false
     @ObservationIgnored var isRecoveringFromEngineRestart = false
     @ObservationIgnored var startingDownloadIDs: Set<String> = []
+    @ObservationIgnored var enqueuingIDs: Set<String> = []
     @ObservationIgnored var directSources: [String: DirectDownloadSource] = [:]
     @ObservationIgnored var directActiveIDs: Set<String> = []
     @ObservationIgnored var directResolvedAttempts: Set<String> = []
@@ -102,6 +103,7 @@ public final class DownloadManager {
     @ObservationIgnored var directLastPublished: [String: Date] = [:]
     @ObservationIgnored var directLastPersisted: [String: Date] = [:]
     @ObservationIgnored var directPublishTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var directPersistTasks: [String: Task<Void, Never>] = [:]
 
     /// Filled by `AppContainer` so an expired or missing direct source can be
     /// looked for again with the existing Stream search.
@@ -252,7 +254,14 @@ public final class DownloadManager {
             state: .queued,
             createdAt: now()
         )
-        try await persist(item)
+        enqueuingIDs.insert(itemID)
+        do {
+            try await persist(item)
+        } catch {
+            enqueuingIDs.remove(itemID)
+            throw error
+        }
+        enqueuingIDs.remove(itemID)
         await scheduleQueue()
         let latest = downloads.first(where: { $0.id == itemID }) ?? item
         if latest.state == .failed {
@@ -275,7 +284,11 @@ public final class DownloadManager {
                 + startingDownloadIDs.count
             guard activeCount < maxConcurrentDownloads else { break }
             let queued = downloads
-                .filter { $0.state == .queued && !startingDownloadIDs.contains($0.id) }
+                .filter {
+                    $0.state == .queued
+                        && !startingDownloadIDs.contains($0.id)
+                        && !enqueuingIDs.contains($0.id)
+                }
                 .sorted { lhs, rhs in
                     if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
                     return lhs.id < rhs.id
@@ -358,6 +371,10 @@ public final class DownloadManager {
             var status: TorrentStatus?
 
             if let torrentID = torrentIDsByDownloadID[id] {
+                if let reason = p2pBlockReason() {
+                    await setWaitingReason(reason, for: id)
+                    return
+                }
                 do {
                     try await torrentEngine.resume(torrentID: torrentID)
                     status = try await torrentEngine.status(torrentID: torrentID)
@@ -368,23 +385,36 @@ public final class DownloadManager {
             }
 
             if status == nil,
-               let hash = StreamCacheManager.normalizedInfoHash(item.infoHash),
-               let managed = try? await torrentEngine.list(),
-               let existing = managed.first(where: {
-                   $0.infoHash.lowercased() == hash
-                       && matchesDownloadFolder($0.outputFolder, item: item, id: id)
-               }) {
-                var matched = existing
-                if matched.paused && !matched.finished {
-                    try await torrentEngine.resume(torrentID: matched.id)
-                    matched = try await torrentEngine.status(torrentID: matched.id)
+               let hash = StreamCacheManager.normalizedInfoHash(item.infoHash) {
+                if let reason = p2pBlockReason() {
+                    await setWaitingReason(reason, for: id)
+                    return
                 }
-                torrentIDsByDownloadID[id] = matched.id
-                downloadIDsByTorrentID[matched.id] = id
-                status = matched
+                if let managed = try? await torrentEngine.list(),
+                   let existing = managed.first(where: {
+                       $0.infoHash.lowercased() == hash
+                           && matchesDownloadFolder($0.outputFolder, item: item, id: id)
+                   }) {
+                    var matched = existing
+                    if matched.paused && !matched.finished {
+                        if let reason = p2pBlockReason() {
+                            await setWaitingReason(reason, for: id)
+                            return
+                        }
+                        try await torrentEngine.resume(torrentID: matched.id)
+                        matched = try await torrentEngine.status(torrentID: matched.id)
+                    }
+                    torrentIDsByDownloadID[id] = matched.id
+                    downloadIDsByTorrentID[matched.id] = id
+                    status = matched
+                }
             }
 
             if status == nil {
+                if let reason = p2pBlockReason() {
+                    await setWaitingReason(reason, for: id)
+                    return
+                }
                 let resolvedMagnet = TorrentMagnet.addingDefaultTrackersIfNeeded(to: magnet)
                 var added = try await torrentEngine.addMagnet(
                     resolvedMagnet,
@@ -533,12 +563,14 @@ public final class DownloadManager {
         guard item.state != .completed else { return }
 
         if item.magnetURI != nil {
+            enqueuingIDs.insert(id)
             if let reason = p2pBlockReason() {
                 item.state = .queued
                 item.waitingReason = reason
                 item.errorMessage = nil
                 downloads[index] = item
                 try await persist(item)
+                enqueuingIDs.remove(id)
                 await scheduleQueue()
                 updatePolling()
                 refreshKeepAlive()
@@ -550,11 +582,14 @@ public final class DownloadManager {
             item.completedAt = nil
             downloads[index] = item
             try await persist(item)
+            enqueuingIDs.remove(id)
             await scheduleQueue()
             updatePolling()
             refreshKeepAlive()
         } else {
+            enqueuingIDs.insert(id)
             try await resumeDirect(id: id)
+            enqueuingIDs.remove(id)
             await scheduleQueue()
         }
     }
@@ -710,7 +745,9 @@ public final class DownloadManager {
     }
 
     private func apply(status: TorrentStatus, toItemID id: String) async {
-        guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = downloads.firstIndex(where: { $0.id == id }),
+              downloads[index].state == .downloading,
+              torrentIDsByDownloadID[id] == status.id else { return }
         var item = downloads[index]
 
         if let error = status.error, !status.finished {
