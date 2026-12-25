@@ -1,0 +1,29 @@
+{
+  "total": 4,
+  "data": [
+    {
+      "language": { "id": "de", "label": "German" },
+      "automaticallyGenerated": false,
+      "captionPath": "/lazy-static/video-captions/de.vtt",
+      "fileUrl": "https://video.blender.org/object-storage/captions/de.vtt"
+    },
+    {
+      "language": { "id": "en", "label": "English" },
+      "automaticallyGenerated": false,
+      "captionPath": "/lazy-static/video-captions/en.vtt",
+      "fileUrl": "https://video.blender.org/object-storage/captions/en.vtt"
+    },
+    {
+      "language": { "id": "es", "label": "Spanish (Spain)" },
+      "automaticallyGenerated": false,
+      "captionPath": "/lazy-static/video-captions/es.vtt",
+      "fileUrl": "https://video.blender.org/object-storage/captions/es.vtt"
+    },
+    {
+      "language": { "id": "it", "label": "Italian" },
+      "automaticallyGenerated": false,
+      "captionPath": "/lazy-static/video-captions/it.vtt",
+      "fileUrl": "https://video.blender.org/object-storage/captions/it.vtt"
+    }
+  ]
+}
