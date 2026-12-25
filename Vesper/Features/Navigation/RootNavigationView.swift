@@ -3,23 +3,44 @@ import SwiftUI
 
 // MARK: - Navigation model
 
-struct TitleRoute: Hashable {
-    let title: Title
+enum AppRoute: Hashable {
+    case title(Title)
+    case sources
+    case settings
 }
 
 enum AppDestination: String, CaseIterable, Identifiable, Hashable {
     case home
+    case picks
     case search
     case library
     case downloads
     case sources
     case settings
 
+    /// The Picks page lands in a later task. Keep its slot out of the bar until
+    /// then so an empty page never ships.
+    static let showsPicksInBar = false
+
+    /// Text tabs shown in the glass top bar, left to right. Search is the icon
+    /// button at the leading end and is handled separately.
+    static var barTabs: [AppDestination] {
+        [.home] + (showsPicksInBar ? [.picks] : []) + [.library, .downloads]
+    }
+
     var id: String { rawValue }
+
+    var isTab: Bool {
+        switch self {
+        case .home, .picks, .search, .library, .downloads: return true
+        case .sources, .settings: return false
+        }
+    }
 
     var title: String {
         switch self {
         case .home: return "Home"
+        case .picks: return "Picks"
         case .search: return "Search"
         case .library: return "Library"
         case .downloads: return "Downloads"
@@ -31,6 +52,7 @@ enum AppDestination: String, CaseIterable, Identifiable, Hashable {
     var systemImage: String {
         switch self {
         case .home: return "house.fill"
+        case .picks: return "sparkles"
         case .search: return "magnifyingglass"
         case .library: return "rectangle.stack.fill"
         case .downloads: return "arrow.down.circle.fill"
@@ -44,19 +66,57 @@ enum AppDestination: String, CaseIterable, Identifiable, Hashable {
 @Observable
 final class AppRouter {
     var selection: AppDestination = .home
-    var path: [TitleRoute] = []
+    var path: [AppRoute] = []
+    /// Tapping the active tab bumps this so that page scrolls back to the top.
+    private(set) var scrollToTopSignal = 0
 
     // @inline(never): see BackgroundDownloadKeepAlive.init for why.
     @inline(never)
     init() {}
 
+    /// Switches tab, or pushes Sources/Settings as full pages with a back
+    /// button. Tapping the active tab scrolls it to the top.
     func open(_ destination: AppDestination) {
-        path.removeAll()
-        selection = destination
+        switch destination {
+        case .sources:
+            path.append(.sources)
+        case .settings:
+            path.append(.settings)
+        case .picks:
+            guard AppDestination.showsPicksInBar else { return }
+            selectTab(.picks)
+        default:
+            selectTab(destination)
+        }
     }
 
     func push(_ title: Title) {
-        path.append(TitleRoute(title: title))
+        path.append(.title(title))
+    }
+
+    func goBack() {
+        guard !path.isEmpty else { return }
+        path.removeLast()
+    }
+
+    var currentTitleRoute: Title? {
+        if case .title(let title) = path.last { return title }
+        return nil
+    }
+
+    /// The glass bar and profile button show only on the root tabs. Pushed
+    /// Title pages and Sources/Settings use their back button instead.
+    var showsTopBar: Bool {
+        path.isEmpty && selection.isTab
+    }
+
+    private func selectTab(_ destination: AppDestination) {
+        if selection == destination, path.isEmpty {
+            scrollToTopSignal += 1
+            return
+        }
+        path.removeAll()
+        selection = destination
     }
 }
 
@@ -65,168 +125,165 @@ final class AppRouter {
 struct RootNavigationView: View {
     @Environment(AppContainer.self) private var container
     @State private var router = AppRouter()
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var showProfileSwitcher = false
+    @State private var showAccountMenu = false
+    @State private var vpnSnapshot = P2PNetworkSnapshot()
 
     var body: some View {
         @Bindable var router = router
-        ZStack {
-            VesperTheme.canvas.ignoresSafeArea()
+        GeometryReader { proxy in
+            let layout = VesperLayoutClass(width: proxy.size.width)
+            ZStack(alignment: .top) {
+                VesperTheme.pageBackground.ignoresSafeArea()
 
-            if container.bootstrapError != nil && !container.profileManager.isBootstrapped {
-                bootstrapErrorView
-            } else if !container.profileManager.isBootstrapped {
-                loadingView
-            } else {
-                NavigationSplitView(columnVisibility: $columnVisibility) {
-                    sidebar
-                        .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 300)
-                } detail: {
+                if container.bootstrapError != nil && !container.profileManager.isBootstrapped {
+                    bootstrapErrorView
+                } else if !container.profileManager.isBootstrapped {
+                    loadingView
+                } else {
                     NavigationStack(path: $router.path) {
                         destinationView(for: router.selection)
-                            .navigationDestination(for: TitleRoute.self) { route in
-                                TitleDetailView(title: route.title)
+                            .toolbar(.hidden, for: .navigationBar)
+                            .navigationDestination(for: AppRoute.self) { route in
+                                switch route {
+                                case .title(let title):
+                                    TitleDetailView(title: title)
+                                        .toolbar(.hidden, for: .navigationBar)
+                                case .sources:
+                                    SourcesView()
+                                        .toolbar(.visible, for: .navigationBar)
+                                case .settings:
+                                    SettingsView()
+                                        .toolbar(.visible, for: .navigationBar)
+                                }
                             }
                     }
-                    .environment(router)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            profileToolbarButton
+
+                    if router.showsTopBar {
+                        RootTopBarView()
+                            .padding(.top, VesperLayout.topBarTop)
+                    }
+
+                    if showAccountMenu {
+                        Color.black.opacity(0.35)
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture { closeAccountMenu() }
+                            .transition(.opacity)
+                            .zIndex(1)
+                    }
+
+                    if router.showsTopBar, container.profileManager.activeProfile != nil {
+                        profileButton
+                            .padding(.top, 26)
+                            .padding(.trailing, layout == .compact ? 16 : 32)
+                            .zIndex(2)
+                    }
+
+                    if let title = router.currentTitleRoute {
+                        VesperBackButton {
+                            router.goBack()
                         }
+                        .padding(.top, 26)
+                        .padding(.leading, 32)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .zIndex(3)
+                        .accessibilityIdentifier("TitleBackButton")
+                        .help(title.name)
+                    }
+
+                    if showAccountMenu {
+                        accountMenu(width: min(VesperLayout.menuWidth, max(296, proxy.size.width - 32)), layout: layout)
+                            .padding(.top, 84)
+                            .padding(.trailing, layout == .compact ? 16 : 32)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .transition(.opacity)
+                            .zIndex(4)
                     }
                 }
-                .navigationSplitViewStyle(.balanced)
-                .tint(VesperTheme.accent)
-                .environment(router)
-                .sheet(isPresented: $showProfileSwitcher) {
-                    ProfileSwitcherSheet()
-                }
-                .onChange(of: router.selection) { _, _ in
-                    router.path.removeAll()
-                }
             }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .environment(router)
+        }
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .sheet(isPresented: $showProfileSwitcher) {
+            ProfileSwitcherSheet()
+        }
+        .onChange(of: showAccountMenu) { _, isOpen in
+            if isOpen {
+                vpnSnapshot = container.p2pGuard.currentSnapshot()
+            }
+        }
+        .task(id: showAccountMenu) {
+            guard showAccountMenu else { return }
+            while !Task.isCancelled {
+                vpnSnapshot = container.p2pGuard.currentSnapshot()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+        .onChange(of: router.selection) { _, _ in
+            showAccountMenu = false
         }
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - Sidebar
+    // MARK: - Top chrome
 
-    private var selectionBinding: Binding<AppDestination?> {
-        Binding(
-            get: { router.selection },
-            set: { newValue in
-                if let newValue {
-                    router.selection = newValue
-                }
+    private var profileButton: some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.16)) {
+                showAccountMenu.toggle()
+            }
+        } label: {
+            VesperProfileAvatar(profile: container.profileManager.activeProfile, size: 44)
+                .overlay(
+                    Circle().strokeBorder(
+                        Color.white.opacity(showAccountMenu ? 1 : 0.85),
+                        lineWidth: showAccountMenu ? 3 : 2
+                    )
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .frame(minWidth: 44, minHeight: 44)
+        .accessibilityLabel("Profile, sources and settings")
+        .accessibilityValue(container.profileManager.activeProfile?.name ?? "")
+        .accessibilityIdentifier("AccountMenuButton")
+    }
+
+    private func closeAccountMenu() {
+        withAnimation(.easeOut(duration: 0.16)) {
+            showAccountMenu = false
+        }
+    }
+
+    private func accountMenu(width: CGFloat, layout: VesperLayoutClass) -> some View {
+        let manager = container.profileManager
+        let model = AccountMenuModel(
+            profiles: manager.profiles,
+            activeProfileID: manager.activeProfileID,
+            addons: manager.addons,
+            plugins: manager.plugins,
+            vpnSnapshot: vpnSnapshot
+        )
+        return AccountMenuView(
+            model: model,
+            width: width,
+            onClose: { closeAccountMenu() },
+            onShowProfiles: {
+                closeAccountMenu()
+                showProfileSwitcher = true
+            },
+            onOpenSources: {
+                closeAccountMenu()
+                router.open(.sources)
+            },
+            onOpenSettings: {
+                closeAccountMenu()
+                router.open(.settings)
             }
         )
-    }
-
-    private var sidebar: some View {
-        List(selection: selectionBinding) {
-            Section {
-                ForEach(AppDestination.allCases) { destination in
-                    Label(destination.title, systemImage: destination.systemImage)
-                        .font(VesperFont.headline)
-                        .foregroundStyle(
-                            router.selection == destination
-                                ? VesperTheme.textPrimary
-                                : VesperTheme.textSecondary
-                        )
-                        .tag(destination)
-                }
-            } header: {
-                Text("Browse")
-                    .font(VesperFont.micro)
-                    .foregroundStyle(VesperTheme.textTertiary)
-            }
-        }
-        .listStyle(.sidebar)
-        .scrollContentBackground(.hidden)
-        .background(VesperTheme.canvas)
-        .navigationTitle("Vesper")
-        .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom) {
-            sidebarProfileButton
-        }
-    }
-
-    private var sidebarProfileButton: some View {
-        Button {
-            showProfileSwitcher = true
-        } label: {
-            HStack(spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(VesperTheme.surfaceElevated)
-                    Image(systemName: activeProfileSymbol)
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(VesperTheme.accent)
-                }
-                .frame(width: 38, height: 38)
-                .overlay(Circle().strokeBorder(VesperTheme.border, lineWidth: 1))
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(activeProfileName)
-                        .font(VesperFont.headline)
-                        .foregroundStyle(VesperTheme.textPrimary)
-                        .lineLimit(1)
-                    Text("Switch Profile")
-                        .font(VesperFont.caption)
-                        .foregroundStyle(VesperTheme.textTertiary)
-                }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(VesperTheme.textTertiary)
-            }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(VesperTheme.surface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(VesperTheme.border, lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-        .padding(12)
-    }
-
-    private var profileToolbarButton: some View {
-        Button {
-            showProfileSwitcher = true
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: activeProfileSymbol)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(VesperTheme.accent)
-                Text(activeProfileName)
-                    .font(VesperFont.caption)
-                    .foregroundStyle(VesperTheme.textPrimary)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(VesperTheme.surfaceElevated)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(VesperTheme.border, lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var activeProfileName: String {
-        container.profileManager.activeProfile?.name ?? "Profile"
-    }
-
-    private var activeProfileSymbol: String {
-        container.profileManager.activeProfile?.avatarSymbol ?? "person.crop.circle"
     }
 
     // MARK: - Destinations
@@ -246,6 +303,10 @@ struct RootNavigationView: View {
             SourcesView()
         case .settings:
             SettingsView()
+        case .picks:
+            // Picks is hidden behind AppDestination.showsPicksInBar until its
+            // page lands in a later task.
+            HomeView()
         }
     }
 
@@ -259,6 +320,7 @@ struct RootNavigationView: View {
                 .font(VesperFont.callout)
                 .foregroundStyle(VesperTheme.textSecondary)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var bootstrapErrorView: some View {
@@ -278,8 +340,79 @@ struct RootNavigationView: View {
             Button("Try Again") {
                 Task { await container.bootstrap() }
             }
-            .buttonStyle(VesperPrimaryButtonStyle())
+            .buttonStyle(VesperWhitePillButtonStyle())
         }
         .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+}
+
+// MARK: - Glass top bar
+
+private struct RootTopBarView: View {
+    @Environment(AppRouter.self) private var router
+
+    var body: some View {
+        HStack(spacing: 2) {
+            searchButton
+            ForEach(AppDestination.barTabs) { destination in
+                tabButton(destination)
+            }
+        }
+        .padding(4)
+        .vesperGlass(in: Capsule(style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Navigation")
+    }
+
+    private var searchButton: some View {
+        let isActive = router.selection == .search
+        return Button {
+            router.open(.search)
+        } label: {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(isActive ? Color.black : Color.white)
+                .frame(width: 48, height: 44)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isActive ? Color.white : Color.clear)
+                )
+                .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Search")
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+    }
+
+    private func tabButton(_ destination: AppDestination) -> some View {
+        let isActive = router.selection == destination
+        return Button {
+            router.open(destination)
+        } label: {
+            Text(destination.title)
+                .font(VesperFont.navLabel)
+                .foregroundStyle(isActive ? Color.black : Color.white)
+                .padding(.horizontal, 20)
+                .frame(height: 44)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isActive ? Color.white : Color.clear)
+                )
+                .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(destination.title)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+    }
+}
+
+#Preview("Top bar") {
+    ZStack(alignment: .top) {
+        VesperTheme.pageBackground.ignoresSafeArea()
+        RootTopBarView()
+            .environment(AppRouter())
+            .padding(.top, 22)
+    }
+    .frame(width: 900, height: 140)
 }

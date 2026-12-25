@@ -24,6 +24,7 @@ enum VesperTheme {
     // Fills
     static let glassFill = Color(red: 38 / 255, green: 40 / 255, blue: 46 / 255).opacity(0.72)
     static let menuFill = Color(red: 44 / 255, green: 46 / 255, blue: 54 / 255).opacity(0.92)
+    static let accountMenuFill = Color(red: 30 / 255, green: 32 / 255, blue: 38 / 255).opacity(0.96)
     static let fieldFill = Color.white.opacity(0.10)
     static let chipFill = Color.white.opacity(0.10)
     static let secondaryFill = Color.white.opacity(0.16)
