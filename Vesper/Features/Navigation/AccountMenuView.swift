@@ -91,6 +91,8 @@ struct AccountMenuView: View {
     let model: AccountMenuModel
     let width: CGFloat
     let onClose: () -> Void
+    /// After another profile took over: its Home, not the last one's page.
+    let onSwitched: () -> Void
     let onShowProfiles: () -> Void
     let onOpenSources: () -> Void
     let onOpenSettings: () -> Void
@@ -255,7 +257,7 @@ struct AccountMenuView: View {
             do {
                 try await container.profileManager.switchProfile(to: item.id)
                 errorMessage = nil
-                onClose()
+                onSwitched()
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -295,6 +297,7 @@ struct AccountMenuView: View {
             model: model,
             width: 368,
             onClose: {},
+            onSwitched: {},
             onShowProfiles: {},
             onOpenSources: {},
             onOpenSettings: {},

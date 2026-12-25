@@ -211,6 +211,10 @@ struct RootNavigationView: View {
                                 activeName: container.profileManager.activeProfile?.name ?? "",
                                 picture: container.profileManager.activeProfile.map(container.profileManager.picture(for:)),
                                 onProfile: {
+                                    // The keyboard from Search would cover the menu's lower half.
+                                    UIApplication.shared.sendAction(
+                                        #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil
+                                    )
                                     withAnimation(.easeOut(duration: 0.16)) {
                                         showAccountMenu.toggle()
                                     }
@@ -303,6 +307,11 @@ struct RootNavigationView: View {
             model: model,
             width: width,
             onClose: { closeAccountMenu() },
+            onSwitched: {
+                closeAccountMenu()
+                router.path.removeAll()
+                router.open(.home)
+            },
             onShowProfiles: {
                 closeAccountMenu()
                 router.path.append(.profiles)
