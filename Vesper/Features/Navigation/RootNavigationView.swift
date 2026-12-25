@@ -154,7 +154,13 @@ struct RootNavigationView: View {
                                 switch route {
                                 case .title(let title):
                                     TitleDetailView(title: title)
-                                        .toolbar(.hidden, for: .navigationBar)
+                                        .overlay(alignment: .topLeading) {
+                                            VesperBackButton { router.goBack() }
+                                                .padding(.top, 26)
+                                                .padding(.leading, 32)
+                                                .accessibilityIdentifier("TitleBackButton")
+                                        }
+                                        .hidesNavigationBarKeepingSwipeBack()
                                 case .sources:
                                     SourcesView()
                                         .toolbar(.visible, for: .navigationBar)
@@ -188,18 +194,6 @@ struct RootNavigationView: View {
                             .onTapGesture { closeAccountMenu() }
                             .transition(.opacity)
                             .zIndex(1)
-                    }
-
-                    if let title = router.currentTitleRoute {
-                        VesperBackButton {
-                            router.goBack()
-                        }
-                        .padding(.top, 26)
-                        .padding(.leading, 32)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .zIndex(3)
-                        .accessibilityIdentifier("TitleBackButton")
-                        .help(title.name)
                     }
 
                     if showAccountMenu {
