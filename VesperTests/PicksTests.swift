@@ -272,6 +272,16 @@ final class PicksTests: XCTestCase {
                        ["You finish videos about people building a life.", "You come back to Casey Neistat."])
     }
 
+    func testAVideoStoppedThisWeekIsNotCalledDropped() {
+        var state = PicksState()
+        for id in ["a", "b", "c"] { state.record(.stopped, video(id), secondsWatched: 60, now: now) }
+        XCTAssertEqual(PicksWords.workedOut(state, now: now), [])
+        XCTAssertEqual(
+            PicksWords.workedOut(state, now: now.addingTimeInterval(8 * 86_400)),
+            ["You often drop videos about people building a life."]
+        )
+    }
+
     func testLengthsInWords() {
         XCTAssertEqual(PickLength.text(547), "9 min")
         XCTAssertEqual(PickLength.text(69 * 60), "1 h 9 min")

@@ -70,7 +70,7 @@ enum PicksWords {
     }
 
     /// "What it has worked out". Empty until there is enough to go on.
-    static func workedOut(_ state: PicksState, calendar: Calendar = .current) -> [String] {
+    static func workedOut(_ state: PicksState, now: Date = Date(), calendar: Calendar = .current) -> [String] {
         var lines: [String] = []
         let finished = state.events.filter { $0.kind == .finished }
         let byTheme = Dictionary(grouping: finished.filter { !$0.video.isOutside }, by: \.video.theme).mapValues(\.count)
@@ -81,10 +81,13 @@ enum PicksWords {
         if let best = byChannel.max(by: { ($0.value, $1.key) < ($1.value, $0.key) }), best.value >= 2 {
             lines.append("You come back to \(best.key).")
         }
-        let dropped = state.events.filter { $0.kind == .stopped || $0.kind == .notForMe }
+        // Something stopped this week may still be finished.
+        let dropped = state.events.filter {
+            $0.kind == .notForMe || ($0.kind == .stopped && now.timeIntervalSince($0.date) > 7 * 86_400)
+        }
         let droppedThemes = Dictionary(grouping: dropped.filter { !$0.video.isOutside }, by: \.video.theme).mapValues(\.count)
         if let worst = droppedThemes.max(by: { ($0.value, $1.key.rawValue) < ($1.value, $0.key.rawValue) }),
-           worst.value >= 2, worst.value > byTheme[worst.key, default: 0] {
+           worst.value >= 3, worst.value > byTheme[worst.key, default: 0] {
             lines.append("You often drop \(worst.key.plural).")
         }
         let weeknights = finished.filter { !calendar.isDateInWeekend($0.date) }.compactMap(\.video.seconds).sorted()

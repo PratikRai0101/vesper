@@ -23,7 +23,7 @@ struct PicksKnowledgeView: View {
                     .padding(.bottom, 30)
                 if layout == .landscape {
                     HStack(alignment: .top, spacing: 92) {
-                        list.frame(maxWidth: 620, alignment: .leading)
+                        list.frame(maxWidth: 620, alignment: .leading).layoutPriority(1)
                         VStack(alignment: .leading, spacing: 48) { workedOut; youTube }
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
