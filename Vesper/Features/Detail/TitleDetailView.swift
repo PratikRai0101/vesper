@@ -130,8 +130,18 @@ struct TitleDetailView: View {
         return raw
     }
 
+    private var blenderFilm: BlenderStudioFilm? {
+        BlenderStudioCatalog.film(matching: currentTitle)
+    }
+
+    private var blenderEnabled: Bool {
+        container.profileManager.settings.blenderStudioEnabled
+    }
+
     private var moreFromTarget: MoreFromTarget? {
-        TitleDetailCopy.moreFromTarget(title: currentTitle, details: details)
+        // A Blender Studio film gets the shelf built from the catalogue.
+        if blenderFilm != nil, blenderEnabled { return nil }
+        return TitleDetailCopy.moreFromTarget(title: currentTitle, details: details)
     }
 
     private var playbackSummary: TitlePlaybackSummary {
@@ -401,7 +411,16 @@ struct TitleDetailView: View {
                 onOpenAll: { router.openMore(.moreLike(currentTitle)) }
             )
 
-            if let target = moreFromTarget {
+            if let film = blenderFilm, blenderEnabled {
+                StudioLandscapeShelf(
+                    title: "More from Blender Studio",
+                    items: BlenderStudioCatalog.moreFromItems(excluding: film),
+                    layout: layout,
+                    showsArrow: true,
+                    onHeadingTap: { router.openStudio() },
+                    onSelect: { item in openBlenderShelfItem(item) }
+                )
+            } else if let target = moreFromTarget {
                 TitleMoreFromShelfView(
                     name: target.name,
                     items: moreFromItems,
@@ -413,11 +432,7 @@ struct TitleDetailView: View {
 
             if currentTitle.kind == .movie {
                 let who = TitleDetailCopy.whoMadeItRows(details: details)
-                let good = TitleDetailCopy.goodToKnowRows(
-                    title: currentTitle,
-                    details: details,
-                    ranked: streamsLoader?.ranked ?? []
-                )
+                let good = goodToKnowRows()
                 if !who.isEmpty || !good.isEmpty {
                     TitleFactsColumnsView(
                         whoRows: who,
@@ -427,6 +442,18 @@ struct TitleDetailView: View {
                 }
             }
         }
+    }
+
+    private func goodToKnowRows() -> [TitleFactRow] {
+        var rows = TitleDetailCopy.goodToKnowRows(
+            title: currentTitle,
+            details: details,
+            ranked: streamsLoader?.ranked ?? []
+        )
+        if let film = blenderFilm, blenderEnabled {
+            rows.append(TitleFactRow(label: "Credit", value: film.credit))
+        }
+        return rows
     }
 
     private var seriesEmptyMessage: String? {
@@ -817,6 +844,11 @@ struct TitleDetailView: View {
     }
 
     private func openDownloadPicker() {
+        if let film = blenderFilm, blenderEnabled,
+           container.blenderStudioSource.immediateFileList(for: film)?.downloadEnabled == false {
+            noticeMessage = "This one is play only. There’s no download for it."
+            return
+        }
         if currentTitle.kind == .series {
             guard let episode = mainEpisode else {
                 playPrimary()
@@ -977,6 +1009,15 @@ struct TitleDetailView: View {
         await listLoader.loadFirstIfNeeded()
         guard !Task.isCancelled else { return }
         moreFromItems = listLoader.items.filter { $0.id != currentTitle.id }
+    }
+
+    private func openBlenderShelfItem(_ item: BlenderStudioShelfItem) {
+        switch item.destination {
+        case .film(let film):
+            router.push(BlenderStudioCatalog.title(for: film))
+        case .series(let series):
+            router.openStudioSeries(series.id)
+        }
     }
 
     private static func deduplicatedRanked(_ ranked: [RankedStream]) -> [RankedStream] {

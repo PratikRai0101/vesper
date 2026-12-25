@@ -227,7 +227,7 @@ struct WelcomeView: View {
                 WelcomeHeading(
                     step: 2,
                     title: "Where should Vesper look?",
-                    text: "Vesper plays what your sources find. Bring the ones you already use."
+                    text: "Vesper plays what your sources find. Bring the ones you already use. Blender Studio’s free films are already in."
                 )
                 SourceWays(flow: sources, spacing: 18).padding(.top, 36)
                 if let added = addedText {

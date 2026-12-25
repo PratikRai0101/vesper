@@ -184,7 +184,7 @@ Found a security problem? Please report it privately, as described in [SECURITY.
 - Torrent engine powered by [`librqbit`](https://github.com/ikatson/rqbit).
 - Media playback powered by [`KSPlayer`](https://github.com/kingslay/KSPlayer), vendored at `Vendor/KSPlayer` (2.3.4) with a small seek-reliability patch described in `Vendor/KSPlayer/VESPER_PATCHES.md` (note: review upstream GPL/LGPL terms if redistributing compiled binaries).
 - Inspired by [Nuvio](https://github.com/tapframe/NuvioStreaming) and the [Stremio Addon SDK](https://github.com/Stremio/stremio-addon-sdk).
-- Welcome artwork and the built-in profile faces come from [Blender Studio](https://studio.blender.org)'s open films (*Spring*, *Sprite Fright*, *Charge*, *Sintel*, *Cosmos Laundromat*, *Caminandes*, *Big Buck Bunny*, *Elephants Dream*), © Blender Foundation, licensed under [CC BY](https://creativecommons.org/licenses/by/4.0/); cropped and resized.
+- Blender Studio's open films come built into Vesper: *Charge*, *Sprite Fright*, *Coffee Run*, *Spring*, *The Daily Dweebs*, *Caminandes* (*Llama Drama*, *Gran Dillama*, *Llamigos*), *Cosmos Laundromat*, *Glass Half*, *Tears of Steel*, *Sintel*, *Big Buck Bunny*, *Elephants Dream*, *Agent 327: Operation Barbershop*, *HERO*, *Wing It!* and *Singularity*. Welcome artwork and the built-in profile faces come from the same films. © Blender Foundation | studio.blender.org, CC BY ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); *Singularity* is CC BY-SA; *Caminandes 1: Llama Drama* is CC BY 3.0); artwork cropped and resized.
 
 ## License
 

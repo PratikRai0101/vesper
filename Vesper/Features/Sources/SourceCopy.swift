@@ -2,6 +2,8 @@ import Foundation
 
 /// The words Sources uses for what each one brings.
 enum SourceCopy {
+    static let blenderStudioGives = "Short films, free to watch"
+
     static func gives(_ addon: Addon) -> String {
         let resources = Set(addon.resources.map { $0.lowercased() })
         let hasStreams = resources.contains("stream")

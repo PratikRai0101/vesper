@@ -11,6 +11,8 @@ enum AppRoute: Hashable {
     case profiles
     /// `nil` starts a new Profile.
     case editProfile(UUID?)
+    case studio
+    case studioSeries(String)
 }
 
 enum AppDestination: String, CaseIterable, Identifiable, Hashable {
@@ -112,6 +114,14 @@ final class AppRouter {
         path.append(.more(source))
     }
 
+    func openStudio() {
+        path.append(.studio)
+    }
+
+    func openStudioSeries(_ id: String) {
+        path.append(.studioSeries(id))
+    }
+
     func goBack() {
         guard !path.isEmpty else { return }
         path.removeLast()
@@ -191,6 +201,12 @@ struct RootNavigationView: View {
                                         .hidesNavigationBarKeepingSwipeBack()
                                 case .editProfile(let id):
                                     ProfileEditView(profileID: id)
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .studio:
+                                    StudioView()
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .studioSeries(let id):
+                                    StudioSeriesView(seriesID: id)
                                         .hidesNavigationBarKeepingSwipeBack()
                                 }
                             }
