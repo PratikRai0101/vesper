@@ -418,32 +418,17 @@ extension DownloadManager {
             return
         }
 
-        let sameStream = DownloadManager.isSameDirectStream(
-            previousSource,
-            providerID: resolved.providerID,
-            streamTitle: resolved.streamTitle,
-            quality: resolved.quality,
-            url: resolved.url
-        )
+        // Resume data carries the expired URL inside it, so continuing from it
+        // would only be refused again. The fresh link has to start over.
         storeDirectSource(resolved, for: itemID)
+        directStore.removeResumeData(for: itemID)
         directTransport.unregisterDestination(itemID: itemID)
-        if sameStream {
-            let resumeData = directStore.resumeData(for: itemID)
-            await launchDirectTask(
-                itemID: itemID,
-                source: resolved,
-                resumeData: resumeData,
-                resetDownloadedBytes: resumeData == nil
-            )
-        } else {
-            directStore.removeResumeData(for: itemID)
-            await launchDirectTask(
-                itemID: itemID,
-                source: resolved,
-                resumeData: nil,
-                resetDownloadedBytes: true
-            )
-        }
+        await launchDirectTask(
+            itemID: itemID,
+            source: resolved,
+            resumeData: nil,
+            resetDownloadedBytes: true
+        )
         await scheduleQueue()
     }
 

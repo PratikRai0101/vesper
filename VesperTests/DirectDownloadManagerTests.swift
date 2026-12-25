@@ -303,6 +303,47 @@ final class DirectDownloadManagerTests: XCTestCase {
         XCTAssertTrue(completed)
     }
 
+    func testExpiredLinkAfterPauseStartsOverWithTheFreshLink() async throws {
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: try await makeProfileManager(),
+            downloadsDirectory: try makeDirectory("downloads"),
+            transport: transport
+        )
+        let stream = { (link: String) in
+            Stream(
+                id: link,
+                title: "Movie 1080p",
+                source: .direct(url: URL(string: link)!),
+                providerID: "addon",
+                quality: "1080p"
+            )
+        }
+        let item = try await manager.enqueueDirectDownload(
+            stream: stream("https://cdn.example.com/old-signed"),
+            titleID: "tmdb:14",
+            displayName: "Movie"
+        )
+        transport.pauseHandler = { _, _ in
+            DirectDownloadPauseOutcome(resumeData: Data("old-url".utf8), downloadedBytes: 500, totalBytes: 1_000)
+        }
+        try await manager.pause(id: item.id)
+        try await manager.resume(id: item.id)
+        XCTAssertEqual(transport.startCalls.last?.resumeData, Data("old-url".utf8))
+
+        manager.streamResolver = { item, previous in
+            var fresh = previous
+            fresh?.url = URL(string: "https://cdn.example.com/new-signed")!
+            return fresh
+        }
+        await transport.fail(itemID: item.id, reason: .wire(.expiredLink(403)), wasResume: true)
+        let restarted = await waitUntil { transport.startCalls.count == 3 }
+        XCTAssertTrue(restarted)
+        let call = try XCTUnwrap(transport.startCalls.last)
+        XCTAssertEqual(call.request.url?.absoluteString, "https://cdn.example.com/new-signed")
+        XCTAssertNil(call.resumeData, "Resume data still points at the expired link")
+    }
+
     func testExpiredLinkNotFoundFailsAndTryAgainLooksAgain() async throws {
         let profileManager = try await makeProfileManager()
         let downloadsDirectory = try makeDirectory("downloads")
