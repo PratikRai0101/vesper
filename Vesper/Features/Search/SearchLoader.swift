@@ -29,6 +29,9 @@ final class SearchLoader {
     private(set) var isShowingCinemeta = false
     /// True when the last failure looks like the device has no internet.
     private(set) var failureIsOffline = false
+    /// True when TMDB did not answer and Cinemeta was used instead, so an
+    /// empty answer is "TMDB unreachable", not "nothing found".
+    private(set) var tmdbUnavailable = false
     /// True once at least one source has answered the current query, even when
     /// that answer was an empty result list.
     private(set) var hasCompleted = false
@@ -99,6 +102,7 @@ final class SearchLoader {
         errorMessage = nil
         isShowingCinemeta = false
         failureIsOffline = false
+        tmdbUnavailable = false
         hasCompleted = false
         completedQuery = ""
     }
@@ -129,6 +133,7 @@ final class SearchLoader {
         }
         errorMessage = nil
         failureIsOffline = false
+        tmdbUnavailable = false
         isSearching = true
 
         searchTask = Task { @MainActor [weak self] in
@@ -272,7 +277,11 @@ final class SearchLoader {
                     offline: tmdbOffline || cinemetaOffline
                 )
             } else {
-                await self.markCompleted(query: query, generation: gen)
+                await self.markCompleted(
+                    query: query,
+                    generation: gen,
+                    tmdbFailed: tmdbFailure != nil
+                )
             }
         }
     }
@@ -296,12 +305,14 @@ final class SearchLoader {
         completedQuery = query
         errorMessage = nil
         failureIsOffline = false
+        tmdbUnavailable = false
     }
 
-    private func markCompleted(query: String, generation gen: Int) {
+    private func markCompleted(query: String, generation gen: Int, tmdbFailed: Bool) {
         guard gen == generation else { return }
         hasCompleted = true
         completedQuery = query
+        tmdbUnavailable = tmdbFailed
     }
 
     private func applyError(
@@ -317,6 +328,7 @@ final class SearchLoader {
         completedQuery = query
         errorMessage = message
         failureIsOffline = offline
+        tmdbUnavailable = false
     }
 
     /// Best-effort check for a missing connection across URLSession and

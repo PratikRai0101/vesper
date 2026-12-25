@@ -266,24 +266,60 @@ enum SearchThreePlanner {
         state: ProfileState,
         limit: Int = 3
     ) -> [RankedTitle] {
+        let filters = exclusionFilters(state: state)
+        var seen = Set<String>()
+        var picks: [RankedTitle] = []
+        for ranked in rankedPool {
+            let identity = ranked.identity
+            guard isAllowed(identity, filters: filters),
+                  seen.insert(identity.key).inserted else { continue }
+            picks.append(ranked)
+            if picks.count >= limit { break }
+        }
+        return picks
+    }
+
+    /// Same rules for plain Titles (cold-start recommender suggestions).
+    static func threeYouHaventSeen(
+        from titles: [Title],
+        state: ProfileState,
+        limit: Int = 3
+    ) -> [Title] {
+        let filters = exclusionFilters(state: state)
+        var seen = Set<String>()
+        var picks: [Title] = []
+        for title in titles {
+            let identity = TitleIdentity(title: title)
+            guard isAllowed(identity, filters: filters),
+                  seen.insert(identity.key).inserted else { continue }
+            picks.append(title)
+            if picks.count >= limit { break }
+        }
+        return picks
+    }
+
+    private struct ExclusionFilters {
+        let exclusions: RecommendationExclusions
+        let watchedTitles: IdentitySet
+    }
+
+    private static func exclusionFilters(state: ProfileState) -> ExclusionFilters {
         let exclusions = TasteSignalBuilder.exclusions(from: state)
         var watchedTitles = IdentitySet()
         for title in state.watchedTitles {
             watchedTitles.insert(TitleIdentity(title: title))
         }
-        var seen = Set<String>()
-        var picks: [RankedTitle] = []
-        for ranked in rankedPool {
-            let identity = ranked.identity
-            guard !exclusions.watchedOrInProgress.contains(identity),
-                  !watchedTitles.contains(identity),
-                  !exclusions.library.contains(identity),
-                  !exclusions.dismissed.contains(identity),
-                  !exclusions.disliked.contains(identity) else { continue }
-            guard seen.insert(identity.key).inserted else { continue }
-            picks.append(ranked)
-            if picks.count >= limit { break }
-        }
-        return picks
+        return ExclusionFilters(exclusions: exclusions, watchedTitles: watchedTitles)
+    }
+
+    private static func isAllowed(
+        _ identity: TitleIdentity,
+        filters: ExclusionFilters
+    ) -> Bool {
+        !filters.exclusions.watchedOrInProgress.contains(identity)
+            && !filters.watchedTitles.contains(identity)
+            && !filters.exclusions.library.contains(identity)
+            && !filters.exclusions.dismissed.contains(identity)
+            && !filters.exclusions.disliked.contains(identity)
     }
 }

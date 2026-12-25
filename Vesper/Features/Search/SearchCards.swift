@@ -30,9 +30,12 @@ enum SearchCopy {
     }
 
     static func wideItem(_ ranked: RankedTitle) -> VesperWideCardItem {
-        let title = ranked.title
-        return VesperWideCardItem(
-            id: ranked.identity.key,
+        wideItem(ranked.title, id: ranked.identity.key)
+    }
+
+    static func wideItem(_ title: Title, id: String? = nil) -> VesperWideCardItem {
+        VesperWideCardItem(
+            id: id ?? TitleIdentity(title: title).key,
             imageURL: TMDBImageURL.backdrop(title.backdropPath, size: "w780")
                 ?? TMDBImageURL.poster(title.posterPath, size: "w500"),
             eyebrow: kindLabel(title),

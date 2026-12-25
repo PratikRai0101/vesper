@@ -39,10 +39,16 @@ struct SearchView: View {
 
     private var recents: [String] { manager.recentSearches }
 
-    private var threePicks: [RankedTitle] {
-        SearchThreePlanner.threeYouHaventSeen(
+    private var threePicks: [Title] {
+        let state = manager.activeProfileState
+        let ranked = SearchThreePlanner.threeYouHaventSeen(
             from: recommendations.rankedPool,
-            state: manager.activeProfileState
+            state: state
+        )
+        if !ranked.isEmpty { return ranked.map(\.title) }
+        return SearchThreePlanner.threeYouHaventSeen(
+            from: recommendations.pickerSuggestions,
+            state: state
         )
     }
 
@@ -190,21 +196,22 @@ struct SearchView: View {
     private func idleContent(layout: VesperLayoutClass) -> some View {
         if !recents.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .center, spacing: 8) {
-                    VesperSectionHeading(title: "You searched for")
-                    Spacer(minLength: 8)
-                    Button {
-                        Task { try? await manager.clearRecentSearches() }
-                    } label: {
-                        Text("Clear all")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(VesperTheme.textSecondary)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                VesperSectionHeading(title: "You searched for")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .overlay(alignment: .trailing) {
+                        Button {
+                            Task { try? await manager.clearRecentSearches() }
+                        } label: {
+                            Text("Clear all")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(VesperTheme.textSecondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear all recent searches")
+                        .padding(.trailing, -4)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear all recent searches")
-                }
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
@@ -264,8 +271,8 @@ struct SearchView: View {
                     layout: layout,
                     imageAspectRatio: 16.0 / 9.0
                 ) { item in
-                    if let ranked = picks.first(where: { $0.identity.key == item.id }) {
-                        router.push(ranked.title)
+                    if let title = picks.first(where: { TitleIdentity(title: $0).key == item.id }) {
+                        router.push(title)
                     }
                 }
             }
@@ -303,10 +310,19 @@ struct SearchView: View {
             .padding(.top, 36)
             .accessibilityElement(children: .combine)
         } else if loader.hasCompleted {
-            emptySection(layout: layout)
+            if loader.tmdbUnavailable {
+                unavailableSection(
+                    layout: layout,
+                    errorMessage: "TMDB did not answer",
+                    isOffline: loader.failureIsOffline
+                )
                 .padding(.top, layout == .landscape ? 48 : 52)
-            threeSection(layout: layout)
-                .padding(.top, layout == .landscape ? 100 : 96)
+            } else {
+                emptySection(layout: layout)
+                    .padding(.top, layout == .landscape ? 48 : 52)
+                threeSection(layout: layout)
+                    .padding(.top, layout == .landscape ? 94 : 90)
+            }
         }
     }
 
@@ -428,11 +444,24 @@ struct SearchView: View {
 
     @ViewBuilder
     private func errorSection(layout: VesperLayoutClass, errorMessage: String) -> some View {
+        unavailableSection(
+            layout: layout,
+            errorMessage: errorMessage,
+            isOffline: loader.failureIsOffline
+        )
+    }
+
+    @ViewBuilder
+    private func unavailableSection(
+        layout: VesperLayoutClass,
+        errorMessage: String,
+        isOffline: Bool
+    ) -> some View {
         if let copy = SearchEmptyStateBuilder.copy(
             query: trimmedQuery,
             filter: filter,
             totalResultCount: 0,
-            isOffline: loader.failureIsOffline,
+            isOffline: isOffline,
             errorMessage: errorMessage,
             suggestion: nil
         ) {

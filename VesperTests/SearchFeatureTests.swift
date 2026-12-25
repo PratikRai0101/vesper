@@ -205,6 +205,62 @@ final class SearchFeatureTests: XCTestCase {
         XCTAssertEqual(copy?.style, .unreachable)
     }
 
+    func testTMDBFailureWithEmptyCinemetaAnswerIsUnreachableNotNothingFound() async {
+        let loader = SearchLoader(
+            tmdbKeyProvider: { "key" },
+            tmdbSearch: { _ in throw URLError(.cannotConnectToHost) },
+            cinemetaSearch: { _ in [] },
+            debounceDelay: 0,
+            cinemetaDelay: 0.01
+        )
+        loader.submit("cosmos")
+        let deadline = Date().addingTimeInterval(2)
+        while loader.isSearching, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(loader.hasCompleted)
+        XCTAssertNil(loader.errorMessage)
+        XCTAssertTrue(loader.tmdbUnavailable)
+        XCTAssertTrue(loader.results.isEmpty)
+        let copy = SearchEmptyStateBuilder.copy(
+            query: "cosmos",
+            filter: .all,
+            totalResultCount: 0,
+            isOffline: loader.failureIsOffline,
+            errorMessage: loader.tmdbUnavailable ? "TMDB did not answer" : nil,
+            suggestion: nil
+        )
+        XCTAssertEqual(copy?.style, .unreachable)
+        XCTAssertNotEqual(copy?.title, "Nothing called “cosmos”")
+    }
+
+    func testSuccessfulEmptySearchIsNothingFound() async {
+        let loader = SearchLoader(
+            tmdbKeyProvider: { "key" },
+            tmdbSearch: { _ in [] },
+            cinemetaSearch: { _ in [] },
+            debounceDelay: 0,
+            cinemetaDelay: 0.01
+        )
+        loader.submit("zzzqqq")
+        let deadline = Date().addingTimeInterval(2)
+        while loader.isSearching, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(loader.hasCompleted)
+        XCTAssertFalse(loader.tmdbUnavailable)
+        let copy = SearchEmptyStateBuilder.copy(
+            query: "zzzqqq",
+            filter: .all,
+            totalResultCount: 0,
+            isOffline: loader.failureIsOffline,
+            errorMessage: loader.tmdbUnavailable ? "TMDB did not answer" : nil,
+            suggestion: nil
+        )
+        XCTAssertEqual(copy?.style, .nothingFound)
+        XCTAssertEqual(copy?.title, "Nothing called “zzzqqq”")
+    }
+
     // MARK: - Three you haven't seen
 
     func testThreeYouHaventSeenSkipsLibraryWatchedStartedAndDuplicates() {
