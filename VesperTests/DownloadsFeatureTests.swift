@@ -406,8 +406,10 @@ final class DownloadsFeatureTests: XCTestCase {
             "coffee": metadata(coffee),
             "spring": metadata(spring)
         ]
-        let model = DownloadsModel(
-            driver: driver,
+        let driving: DownloadsDriving = driver
+        let model = DownloadsModel()
+        model.configure(
+            driver: driving,
             resolveMetadata: { item in metadataByID[item.id] ?? .fallback(for: item) },
             progressProvider: { [] },
             cacheProvider: { (2_100_000_000, 5_000_000_000) },

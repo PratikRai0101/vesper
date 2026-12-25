@@ -167,7 +167,8 @@ struct DownloadsView: View {
 
     private func makeModel() -> DownloadsModel {
         let container = self.container
-        return DownloadsModel(
+        let model = DownloadsModel()
+        model.configure(
             driver: container.downloadManager,
             resolveMetadata: { item in
                 let resolved = await container.resolveTitleAndEpisode(for: item)
@@ -186,6 +187,7 @@ struct DownloadsView: View {
                 DirectDownloadRules.availableDiskBytes(at: container.streamCacheManager.cacheDirectory)
             }
         )
+        return model
     }
 
     // MARK: - Content

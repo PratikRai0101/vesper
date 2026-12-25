@@ -130,11 +130,11 @@ final class DownloadsModel {
     private(set) var finishedPublishes = 0
     private(set) var readyPublishes = 0
 
-    @ObservationIgnored private let driver: DownloadsDriving
-    @ObservationIgnored private let resolveMetadata: (DownloadItem) async -> DownloadMetadata
-    @ObservationIgnored private let progressProvider: () -> [WatchProgress]
-    @ObservationIgnored private let cacheProvider: () -> (bytes: Int64, limit: Int64)
-    @ObservationIgnored private let freeBytesProvider: () -> Int64?
+    @ObservationIgnored private var driver: DownloadsDriving!
+    @ObservationIgnored private var resolveMetadata: (@MainActor @Sendable (DownloadItem) async -> DownloadMetadata)?
+    @ObservationIgnored private var progressProvider: @Sendable () -> [WatchProgress] = { [] }
+    @ObservationIgnored private var cacheProvider: @Sendable () -> (bytes: Int64, limit: Int64) = { (0, 0) }
+    @ObservationIgnored private var freeBytesProvider: @Sendable () -> Int64? = { nil }
 
     @ObservationIgnored private var rowsByID: [String: DownloadRowModel] = [:]
     @ObservationIgnored private var metadataByKey: [String: DownloadMetadata] = [:]
@@ -151,12 +151,17 @@ final class DownloadsModel {
 
     // @inline(never): see BackgroundDownloadKeepAlive.init for why.
     @inline(never)
-    init(
+    init() {}
+
+    /// Wires the model to the Download manager and the Profile/space
+    /// providers after construction. Kept out of `init` so the Release
+    /// optimizer never clones the @Observable initializer at the call site.
+    func configure(
         driver: DownloadsDriving,
-        resolveMetadata: @escaping (DownloadItem) async -> DownloadMetadata,
-        progressProvider: @escaping () -> [WatchProgress],
-        cacheProvider: @escaping () -> (bytes: Int64, limit: Int64),
-        freeBytesProvider: @escaping () -> Int64?
+        resolveMetadata: @escaping @MainActor @Sendable (DownloadItem) async -> DownloadMetadata,
+        progressProvider: @escaping @Sendable () -> [WatchProgress],
+        cacheProvider: @escaping @Sendable () -> (bytes: Int64, limit: Int64),
+        freeBytesProvider: @escaping @Sendable () -> Int64?
     ) {
         self.driver = driver
         self.resolveMetadata = resolveMetadata
@@ -170,6 +175,7 @@ final class DownloadsModel {
 
     /// Runs until cancelled. Re-registers after every change.
     func run() async {
+        guard let driver else { return }
         latestProgress = progressProvider()
         refreshSpace()
         consume(downloads: driver.downloads, stats: driver.liveTransferStats)
@@ -349,8 +355,14 @@ final class DownloadsModel {
             let key = metadataKey(item)
             guard metadataByKey[key] == nil, metadataTasks[key] == nil else { continue }
             let itemForLookup = item
+            let resolver = resolveMetadata
             metadataTasks[key] = Task { [weak self] in
-                let meta = await resolveMetadata(itemForLookup)
+                let meta: DownloadMetadata
+                if let resolver {
+                    meta = await resolver(itemForLookup)
+                } else {
+                    meta = .fallback(for: itemForLookup)
+                }
                 guard !Task.isCancelled, let self else { return }
                 self.metadataTasks[key] = nil
                 guard self.metadataByKey[key] == nil else { return }
