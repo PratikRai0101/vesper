@@ -605,6 +605,16 @@ prepare_local_ipa() {
   IPA_PATH="$LOCAL_IPA"
 }
 
+# True when the iPad has a build installed with --ipa whose number is at least
+# the latest release's, so an automatic run must not put the older one back.
+local_install_is_newer() {
+  local release="${TAG#build-}"
+  case "$STATE_TAG" in local-*) ;; *) return 1 ;; esac
+  case "$release" in ''|*[!0-9]*) return 1 ;; esac
+  case "$STATE_BUILD" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$release" -le "$STATE_BUILD" ]
+}
+
 # Check the iPad is reachable; logs one line and exits 0 when it is not.
 # Note: `device info details` can return HTTP-like success for an unreachable
 # device (properties.connection.state = "unavailable"), so the JSON connection
@@ -1271,6 +1281,9 @@ NEED_INSTALL=0
 if [ "$FORCE" = "1" ]; then
   NEED_INSTALL=1
   log "forced update requested"
+elif [ -z "$LOCAL_IPA" ] && local_install_is_newer; then
+  # A build installed with --ipa stays until a newer release appears.
+  exit 0
 elif [ "$STATE_TAG" != "$TAG" ]; then
   NEED_INSTALL=1
   log "new release: installed tag is '${STATE_TAG:-none}', latest is '$TAG'"

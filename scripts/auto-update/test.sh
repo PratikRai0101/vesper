@@ -469,6 +469,27 @@ test_new_release_installs() {
   report_case
 }
 
+test_local_build_is_not_downgraded() {
+  new_case "a newer local build is not replaced by an older release"
+  write_state "local-13" "13" "$(iso_in $((6 * 86400)))"
+  write_profile $((NOW + 7 * 86400))
+  local out rc=0
+  out="$(run_updater 2>&1)" || rc=$?
+  expect_eq "0" "$rc" "exit code"
+  expect_eq "local-13" "$(state_field tag)" "state tag unchanged"
+  expect_not_exists "$CURRENT_STATE/xcrun.log" "no device access"
+  report_case
+
+  new_case "a newer release replaces a local build"
+  write_state "local-11" "11" "$(iso_in $((6 * 86400)))"
+  write_profile $((NOW + 7 * 86400))
+  rc=0
+  out="$(run_updater 2>&1)" || rc=$?
+  expect_eq "0" "$rc" "exit code"
+  expect_eq "build-12" "$(state_field tag)" "state tag"
+  report_case
+}
+
 test_unreachable_device() {
   new_case "unreachable device changes nothing"
   write_state "build-11" "11" "$(iso_in $((6 * 86400)))"
@@ -776,6 +797,7 @@ test_status() {
 
 test_nothing_to_do
 test_new_release_installs
+test_local_build_is_not_downgraded
 test_unreachable_device
 test_running_unlocked_postpones
 test_bad_checksum
