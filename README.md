@@ -13,6 +13,7 @@
   </p>
 
   <p>
+    <a href="https://www.pratikrai.dev/work/vesper">Case study</a> ·
     <a href="#install">Install</a> ·
     <a href="#what-it-does">Features</a> ·
     <a href="#architecture">Architecture</a> ·
