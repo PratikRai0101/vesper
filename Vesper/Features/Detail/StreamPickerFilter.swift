@@ -6,8 +6,8 @@ enum StreamPickerFilter: String, CaseIterable, Identifiable, Hashable, Sendable 
     case fourK
     case hd1080
     case hd720
-    case p2p
     case direct
+    case p2p
     case downloaded
 
     var id: String { rawValue }
