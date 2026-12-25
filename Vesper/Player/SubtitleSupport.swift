@@ -466,6 +466,28 @@ private extension Data {
     }
 }
 
+extension SubtitleStyle {
+    private static let savedStyleKey = "vesper.subtitleStyle"
+
+    /// The size and look chosen last time. Timing belongs to one video, so it
+    /// always starts at zero.
+    static func saved(in defaults: UserDefaults = .standard) -> SubtitleStyle {
+        guard let data = defaults.data(forKey: savedStyleKey),
+              var style = try? JSONDecoder().decode(SubtitleStyle.self, from: data) else {
+            return SubtitleStyle()
+        }
+        style.delaySeconds = 0
+        return style
+    }
+
+    func save(in defaults: UserDefaults = .standard) {
+        var style = self
+        style.delaySeconds = 0
+        guard let data = try? JSONEncoder().encode(style) else { return }
+        defaults.set(data, forKey: Self.savedStyleKey)
+    }
+}
+
 /// An audio or subtitle track exposed by the player: either embedded in the
 /// media container or fetched from an external subtitle URL.
 public struct PlayerTrack: Codable, Sendable, Equatable, Hashable, Identifiable {
