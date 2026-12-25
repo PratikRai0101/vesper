@@ -309,6 +309,11 @@ enum TonightThreePlanner {
             initial.append(newToYouPick(for: title, reason: reasonsByKey[key]))
         }
 
+        // With nothing else to offer, they may fill the row.
+        while initial.count < 3, !skipped.isEmpty {
+            initial.append(newToYouPick(for: skipped.removeFirst(), reason: nil))
+        }
+
         let others = (skipped + pool).map { title in
             newToYouPick(for: title, reason: reasonsByKey[TitleIdentity(title: title).key])
         }

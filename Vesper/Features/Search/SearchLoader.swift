@@ -307,7 +307,7 @@ final class SearchLoader {
         generation gen: Int
     ) {
         guard gen == generation else { return }
-        results = mergeLocal(localSearch(query), with: titles)
+        results = BlenderStudioCatalog.merge(localSearch(query), into: titles, query: query)
         isShowingCinemeta = source == .cinemeta
         hasCompleted = true
         completedQuery = query
@@ -329,24 +329,6 @@ final class SearchLoader {
         failureIsOffline = false
         tmdbUnavailable = false
         return true
-    }
-
-    private func mergeLocal(_ local: [Title], with remote: [Title]) -> [Title] {
-        guard !local.isEmpty else { return remote }
-        return local + remote.filter { candidate in
-            !local.contains { builtIn in
-                Self.sameTitle(builtIn, candidate)
-            }
-        }
-    }
-
-    private static func sameTitle(_ lhs: Title, _ rhs: Title) -> Bool {
-        if lhs.tmdbID > 0, rhs.tmdbID > 0, lhs.tmdbID == rhs.tmdbID { return true }
-        if let left = lhs.externalIDs.imdbID, let right = rhs.externalIDs.imdbID,
-           !left.isEmpty, left.caseInsensitiveCompare(right) == .orderedSame {
-            return true
-        }
-        return lhs.id == rhs.id
     }
 
     private func markCompleted(query: String, generation gen: Int, tmdbFailed: Bool) {

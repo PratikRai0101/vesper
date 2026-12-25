@@ -38,8 +38,8 @@ struct TonightThreeDeck: Equatable, Sendable {
             }
             fresh.append(pick)
         }
+        while fresh.count < 3, !skipped.isEmpty { fresh.append(skipped.removeFirst()) }
         remaining.insert(contentsOf: skipped, at: 0)
-        guard !fresh.isEmpty else { return false }
         current = fresh
         seenIDs.formUnion(fresh.map(\.id))
         isFirstPage = false

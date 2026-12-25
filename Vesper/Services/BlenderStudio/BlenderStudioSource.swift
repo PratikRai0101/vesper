@@ -47,6 +47,8 @@ struct BlenderStudioFileList: Codable, Sendable, Hashable {
     var files: [BlenderStudioFile]
     var captions: [BlenderStudioCaption]
     var downloadEnabled: Bool
+    /// When the site gave this answer; nil for the bundled copy.
+    var fetchedAt: Date?
 
     init(files: [BlenderStudioFile], captions: [BlenderStudioCaption] = [], downloadEnabled: Bool = true) {
         self.files = files
@@ -55,7 +57,7 @@ struct BlenderStudioFileList: Codable, Sendable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case files, captions, downloadEnabled
+        case files, captions, downloadEnabled, fetchedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -63,6 +65,7 @@ struct BlenderStudioFileList: Codable, Sendable, Hashable {
         files = try container.decodeIfPresent([BlenderStudioFile].self, forKey: .files) ?? []
         captions = try container.decodeIfPresent([BlenderStudioCaption].self, forKey: .captions) ?? []
         downloadEnabled = try container.decodeIfPresent(Bool.self, forKey: .downloadEnabled) ?? true
+        fetchedAt = try container.decodeIfPresent(Date.self, forKey: .fetchedAt)
     }
 }
 
@@ -263,7 +266,7 @@ final class BlenderStudioSource: @unchecked Sendable {
         baseURL: URL = BlenderStudioSource.defaultBaseURL,
         cache: BlenderStudioFileCache? = nil,
         bundled: [String: BlenderStudioFileList]? = nil,
-        timeout: TimeInterval = 8
+        timeout: TimeInterval = 5
     ) {
         self.session = session
         self.baseURL = baseURL
@@ -277,24 +280,24 @@ final class BlenderStudioSource: @unchecked Sendable {
         cache.list(for: film.fileKey) ?? bundled[film.fileKey]
     }
 
-    /// Remembered if we have it; otherwise asks the site once and remembers
-    /// the answer. Falls back to the bundled copy when the site doesn't answer.
+    /// Remembered if we have it, asked again in the background after a week;
+    /// otherwise asks the site and falls back to the bundled copy.
     func fileList(for film: BlenderStudioFilm) async -> BlenderStudioFileList? {
-        if let remembered = cache.list(for: film.fileKey) { return remembered }
-        if let fetched = await fetchFromSite(film) {
-            cache.save(fetched, for: film.fileKey)
-            return fetched
+        if let remembered = cache.list(for: film.fileKey) {
+            if Date().timeIntervalSince(remembered.fetchedAt ?? .distantPast) > 7 * 86_400 {
+                Task { await self.refresh(film) }
+            }
+            return remembered
         }
-        return bundled[film.fileKey]
+        return await refresh(film) ?? bundled[film.fileKey]
     }
 
-    /// Asks the site again, keeping the remembered or bundled copy on failure.
-    func refreshFileList(for film: BlenderStudioFilm) async -> BlenderStudioFileList? {
-        if let fetched = await fetchFromSite(film) {
-            cache.save(fetched, for: film.fileKey)
-            return fetched
-        }
-        return cache.list(for: film.fileKey) ?? bundled[film.fileKey]
+    @discardableResult
+    private func refresh(_ film: BlenderStudioFilm) async -> BlenderStudioFileList? {
+        guard var fetched = await fetchFromSite(film) else { return nil }
+        fetched.fetchedAt = Date()
+        cache.save(fetched, for: film.fileKey)
+        return fetched
     }
 
     func streams(for film: BlenderStudioFilm) async -> [Stream] {
@@ -325,7 +328,8 @@ final class BlenderStudioSource: @unchecked Sendable {
     private func requestList(uuid: String) async -> BlenderStudioFileList? {
         let videoURL = baseURL.appendingPathComponent(uuid)
         guard let videoData = await fetchData(from: videoURL),
-              let video = try? BlenderStudioParser.parseVideo(videoData) else {
+              let video = try? BlenderStudioParser.parseVideo(videoData),
+              !video.files.isEmpty else {
             return nil
         }
         var captions: [BlenderStudioCaption] = []
@@ -422,10 +426,12 @@ enum BlenderStudioDownloads {
 
     static func plan(
         films: [BlenderStudioFilm] = BlenderStudioCatalog.films,
-        files: [String: BlenderStudioFileList]
+        files: [String: BlenderStudioFileList],
+        downloadedTitleIDs: Set<String> = []
     ) -> [BlenderStudioDownloadPick] {
         films.compactMap { film in
-            guard let list = files[film.fileKey], list.downloadEnabled else { return nil }
+            guard !downloadedTitleIDs.contains(BlenderStudioCatalog.title(for: film).id),
+                  let list = files[film.fileKey], list.downloadEnabled else { return nil }
             guard let file = pick(from: list.files) else { return nil }
             let stream = BlenderStudioStreamMapper.stream(for: film, file: file, list: list)
             return BlenderStudioDownloadPick(film: film, file: file, stream: stream)
@@ -454,15 +460,14 @@ enum BlenderStudioDownloadCopy {
         if let freeBytes, totalBytes > freeBytes {
             return Prompt(
                 title: "Not enough space",
-                message: "Downloading all of Blender Studio needs \(size), and this iPad has \(BlenderStudioDownloads.sizeText(freeBytes)) free. Free up some space first.",
+                message: "\(count == 1 ? "This film needs" : "These \(count) films need") \(size), and this iPad has \(BlenderStudioDownloads.sizeText(freeBytes)) free. Free up some space first.",
                 confirmTitle: nil
             )
         }
-        let noun = count == 1 ? "film" : "films"
         return Prompt(
-            title: "Download all of Blender Studio?",
-            message: "\(count) \(noun), the best version of each, \(size) in total. They’ll be saved to Downloads.",
-            confirmTitle: "Download all"
+            title: count == 1 ? "Download this film?" : "Download \(count) films?",
+            message: "The best version up to 1080p, \(size) in total. You’ll find \(count == 1 ? "it" : "them") in Downloads.",
+            confirmTitle: "Download"
         )
     }
 }

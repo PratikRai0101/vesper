@@ -19,11 +19,18 @@ struct StudioView: View {
     private var enabled: Bool { settings.blenderStudioEnabled }
 
     private var downloadPlan: [BlenderStudioDownloadPick] {
-        BlenderStudioDownloads.plan(files: files)
+        BlenderStudioDownloads.plan(
+            files: files,
+            downloadedTitleIDs: Set(container.downloadManager.downloads.map(\.titleID))
+        )
     }
 
-    private var downloadSizeText: String {
-        BlenderStudioDownloads.sizeText(BlenderStudioDownloads.totalBytes(downloadPlan))
+    private var downloadLabel: String {
+        let plan = downloadPlan
+        guard !plan.isEmpty else { return "All in Downloads" }
+        let size = BlenderStudioDownloads.sizeText(BlenderStudioDownloads.totalBytes(plan))
+        let isEverything = plan.count == BlenderStudioDownloads.plan(files: files).count
+        return isEverything ? "Download all, \(size)" : "Download the rest, \(size)"
     }
 
     var body: some View {
@@ -193,12 +200,12 @@ struct StudioView: View {
 
     private var downloadAllButton: some View {
         Button(action: askToDownloadAll) {
-            Text("Download all, \(downloadSizeText)")
+            Text(downloadLabel)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
         .buttonStyle(VesperGlassPillButtonStyle())
-        .accessibilityLabel("Download all, \(downloadSizeText)")
+        .disabled(downloadPlan.isEmpty)
     }
 
     // MARK: - Poster grid

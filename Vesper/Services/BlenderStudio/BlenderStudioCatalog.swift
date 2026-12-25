@@ -105,7 +105,12 @@ struct BlenderStudioShelfItem: Identifiable, Hashable, Sendable {
 /// The fixed Blender Studio catalogue: 15 short films and Caminandes.
 enum BlenderStudioCatalog {
     /// The attribution the licence asks for.
-    static let attribution = "© Blender Foundation | studio.blender.org, CC BY"
+    static let attribution = "© Blender Foundation | studio.blender.org, CC BY; "
+        + "Singularity is CC BY-SA and Agent 327 is CC BY-ND"
+
+    static func credit(licence: String) -> String {
+        "© Blender Foundation | studio.blender.org, \(licence)"
+    }
 
     // MARK: - Films
 
@@ -339,7 +344,7 @@ enum BlenderStudioCatalog {
             releaseDate: "2017-05-15",
             genres: ["Action"],
             uuid: "264ff760-803e-430e-8d81-15648e904183",
-            licence: "CC BY"
+            licence: "CC BY-ND"
         ),
         film(
             id: "hero",
@@ -419,7 +424,7 @@ enum BlenderStudioCatalog {
             genres: genres,
             uuid: uuid,
             licence: licence,
-            credit: attribution,
+            credit: credit(licence: licence),
             seriesID: seriesID,
             episodeNumber: episodeNumber
         )
@@ -597,23 +602,70 @@ enum BlenderStudioCatalog {
 
     // MARK: - Search
 
-    /// Matches the query words against titles, genres, years and overviews.
+    /// Every word typed so far starts a word of the title, or the query is
+    /// the studio's own name.
     static func search(_ query: String, enabled: Bool = true) -> [Title] {
         guard enabled else { return [] }
-        let tokens = query
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
-            .filter { !$0.isEmpty }
-        guard !tokens.isEmpty else { return [] }
-        return films.compactMap { film in
-            let haystack = [
-                film.title, film.overview, film.genres.joined(separator: " "),
-                String(film.year), "Blender Studio"
-            ]
-            .joined(separator: " ")
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            return tokens.allSatisfy { haystack.contains($0) } ? title(for: film) : nil
+        let typed = words(query)
+        guard !typed.isEmpty else { return [] }
+        let phrase = typed.joined(separator: " ")
+        if phrase.count >= 4, "blender studio".hasPrefix(phrase) {
+            return films.map(title(for:))
         }
+        return films.filter { film in
+            let names = words(film.title)
+            return typed.allSatisfy { word in names.contains { $0.hasPrefix(word) } }
+        }
+        .map(title(for:))
+    }
+
+    /// Built-in films among what the internet found: the same film keeps its
+    /// place, one it missed comes first when it is exactly what was typed and
+    /// otherwise after the best four.
+    static func merge(_ builtIn: [Title], into found: [Title], query: String) -> [Title] {
+        var merged = found
+        var exact: [Title] = []
+        var others: [Title] = []
+        for title in builtIn {
+            if let same = merged.firstIndex(where: { isSame($0, title) }) {
+                merged[same] = title
+            } else if words(title.name) == words(query) {
+                exact.append(title)
+            } else {
+                others.append(title)
+            }
+        }
+        let firstIsExact = merged.first.map { words($0.name) == words(query) } ?? false
+        merged.insert(contentsOf: exact, at: firstIsExact ? 1 : 0)
+        merged.insert(contentsOf: others, at: min(4, merged.count))
+        return merged
+    }
+
+    private static func isSame(_ lhs: Title, _ rhs: Title) -> Bool {
+        if lhs.id == rhs.id { return true }
+        guard let left = film(matching: lhs), let right = film(matching: rhs) else { return false }
+        return left.id == right.id
+    }
+
+    private static func words(_ text: String) -> [String] {
+        text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+            .split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+    }
+
+    // MARK: - Home
+
+    /// What Home chooses "Three for tonight" from: every third day one of
+    /// these films is third in line, otherwise they wait behind the rest.
+    static func mixed(into found: [Title], finishedTitleIDs: Set<String>, day: Int) -> [Title] {
+        let all = films.map(title(for:))
+        let unfinished = all.filter { !finishedTitleIDs.contains($0.id) }
+        let pool = unfinished.isEmpty ? all : unfinished
+        let start = day % pool.count
+        let turned = Array(pool[start...] + pool[..<start])
+        guard day % 3 == 0, found.count > 2 else { return found + turned }
+        var mixed = found
+        mixed.insert(turned[0], at: 2)
+        return mixed + turned.dropFirst()
     }
 }

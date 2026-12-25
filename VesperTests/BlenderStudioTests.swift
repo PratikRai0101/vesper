@@ -79,7 +79,7 @@ final class BlenderStudioTests: XCTestCase {
             XCTAssertNotNil(film.imdbID, film.title)
             XCTAssertNotNil(film.posterPath, film.title)
             XCTAssertNotNil(film.backdropPath, film.title)
-            XCTAssertEqual(film.credit, "© Blender Foundation | studio.blender.org, CC BY")
+            XCTAssertEqual(film.credit, "© Blender Foundation | studio.blender.org, \(film.licence)")
             XCTAssertFalse(film.licence.isEmpty, film.title)
         }
 
@@ -203,6 +203,69 @@ final class BlenderStudioTests: XCTestCase {
         XCTAssertEqual(first?.captions.count, 4)
         XCTAssertEqual(second, first)
         XCTAssertEqual(MockURLProtocol.requestCount, 2)
+    }
+
+    @MainActor
+    func testAnEmptyAnswerFromTheSiteNeverReplacesTheBundledFiles() async throws {
+        let film = try XCTUnwrap(BlenderStudioCatalog.film(id: "sintel"))
+        let bundledList = try fixtureVideoList()
+        MockURLProtocol.setHandler { _ in .json("{\"files\":[],\"streamingPlaylists\":[]}") }
+        let source = BlenderStudioSource(
+            session: MockURLProtocol.makeSession(),
+            bundled: [film.fileKey: bundledList],
+            timeout: 1
+        )
+        let list = await source.fileList(for: film)
+        XCTAssertEqual(list, bundledList)
+        XCTAssertNil(source.cache.list(for: film.fileKey))
+    }
+
+    // MARK: - Where they show up
+
+    func testSearchMatchesTitleWordsOnly() {
+        func names(_ query: String) -> [String] { BlenderStudioCatalog.search(query).map(\.name) }
+        XCTAssertEqual(names("st"), ["Tears of Steel"])
+        XCTAssertEqual(names("comedy"), [])
+        XCTAssertEqual(names("big bun"), ["Big Buck Bunny"])
+        XCTAssertEqual(names("wing it"), ["Wing It!"])
+        XCTAssertEqual(names("caminandes").count, 3)
+        XCTAssertEqual(names("Blender").count, 18)
+        XCTAssertEqual(names("  "), [])
+    }
+
+    func testBuiltInFilmsDoNotPushAheadInSearch() throws {
+        let found = (1...6).map { Title(tmdbID: 9000 + $0, name: "Spring \($0)", kind: .movie) }
+        let spring = BlenderStudioCatalog.search("spring")
+        XCTAssertEqual(BlenderStudioCatalog.merge(spring, into: found, query: "spring").first?.name, "Spring")
+        XCTAssertEqual(BlenderStudioCatalog.merge(spring, into: found, query: "spr")[4].name, "Spring")
+
+        let sameName = [Title(tmdbID: 9100, name: "Hero", kind: .movie)] + found
+        let hero = BlenderStudioCatalog.search("hero")
+        XCTAssertEqual(
+            BlenderStudioCatalog.merge(hero, into: sameName, query: "hero").prefix(2).map(\.name),
+            ["Hero", "HERO"]
+        )
+    }
+
+    func testHomeOffersOneFilmEveryThirdDayAndNeverFirst() {
+        let found = (1...8).map { Title(tmdbID: 9000 + $0, name: "Film \($0)", kind: .movie) }
+        func builtInPlaces(day: Int) -> [Int] {
+            BlenderStudioCatalog.mixed(into: found, finishedTitleIDs: [], day: day)
+                .enumerated().filter { BlenderStudioCatalog.isBuiltIn($0.element) }.map(\.offset)
+        }
+        XCTAssertEqual(builtInPlaces(day: 3).prefix(2), [2, 9])
+        XCTAssertEqual(builtInPlaces(day: 4).first, 8)
+    }
+
+    func testBuiltInFilmsFillTheRowWhenThereIsNothingElse() {
+        let titles = BlenderStudioCatalog.mixed(into: [], finishedTitleIDs: [], day: 0)
+        let plan = TonightThreePlanner.plan(
+            TonightThreeInput(recommendations: [], discovery: titles, now: Date())
+        )
+        XCTAssertEqual(plan.initial.count, 3)
+        var deck = TonightThreeDeck(plan: plan)
+        XCTAssertTrue(deck.showThreeOthers())
+        XCTAssertEqual(deck.current.count, 3)
     }
 
     // MARK: - Switch off
@@ -409,7 +472,8 @@ final class BlenderStudioTests: XCTestCase {
 
         var deck = TonightThreeDeck(plan: plan)
         XCTAssertTrue(deck.showThreeOthers())
-        XCTAssertLessThanOrEqual(deck.current.filter { BlenderStudioCatalog.isBuiltIn($0.title) }.count, 1)
+        // Only the two skipped films are left, so they may share the row.
+        XCTAssertEqual(deck.current.map(\.title.id), [spring.id, charge.id])
     }
 
     private func ranked(_ title: Title) -> RankedTitle {
@@ -463,9 +527,16 @@ final class BlenderStudioTests: XCTestCase {
             totalBytes: BlenderStudioDownloads.totalBytes(plan),
             freeBytes: 5_000_000_000
         )
-        XCTAssertEqual(roomy.confirmTitle, "Download all")
-        XCTAssertEqual(roomy.title, "Download all of Blender Studio?")
-        XCTAssertTrue(roomy.message.contains("2 films"))
+        XCTAssertEqual(roomy.confirmTitle, "Download")
+        XCTAssertEqual(roomy.title, "Download 2 films?")
+        XCTAssertTrue(roomy.message.contains("208 MB"))
+
+        let rest = BlenderStudioDownloads.plan(
+            films: films,
+            files: mapped,
+            downloadedTitleIDs: [BlenderStudioCatalog.title(for: films[0]).id]
+        )
+        XCTAssertFalse(rest.contains { $0.film.id == "full" })
     }
 
     private func filmForDownload(id: String, key: String) -> BlenderStudioFilm {

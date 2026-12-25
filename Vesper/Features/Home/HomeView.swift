@@ -101,30 +101,11 @@ struct HomeView: View {
         }
         regular.append(contentsOf: feedLoader.heroTitles)
         guard manager.settings.blenderStudioEnabled else { return regular }
-        let blender = tonightBlenderTitles
-        guard let candidate = blender.first else { return regular }
-        // One Blender film is offered near the front of discovery; the rest
-        // wait behind it so they never crowd out everything else.
-        return [candidate] + regular + blender.dropFirst()
-    }
-
-    /// One unfinished Blender Studio film, turning over by day, then the rest.
-    var tonightBlenderTitles: [Title] {
-        let finished = Set(
-            manager.watchProgress
-                .filter(\.isCompleted)
-                .map(\.target.titleID)
+        return BlenderStudioCatalog.mixed(
+            into: regular,
+            finishedTitleIDs: Set(manager.watchProgress.filter(\.isCompleted).map(\.target.titleID)),
+            day: Int(Date().timeIntervalSince1970 / 86_400)
         )
-        let unfinished = BlenderStudioCatalog.films.filter {
-            !finished.contains(BlenderStudioCatalog.title(for: $0).id)
-        }
-        let pool = unfinished.isEmpty ? BlenderStudioCatalog.films : unfinished
-        guard !pool.isEmpty else { return [] }
-        let day = Int(Date().timeIntervalSince1970 / 86_400)
-        let pick = pool[day % pool.count]
-        let rest = BlenderStudioCatalog.films.filter { $0.id != pick.id }
-        return [pick].map(BlenderStudioCatalog.title(for:))
-            + rest.map(BlenderStudioCatalog.title(for:))
     }
 
     var discoveryShelves: [HomeShelf] {
