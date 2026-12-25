@@ -147,7 +147,7 @@ extension HomeView {
     func showThreeOthers() {
         guard var updated = deck, updated.showThreeOthers() else { return }
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.45)) {
-            deck = updated
+            router.tonight.deck = updated
             selectedPickID = updated.current.first?.id
         }
     }

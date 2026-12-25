@@ -11,7 +11,7 @@ struct HomeView: View {
     @State var stremioResolvingID: String?
     @State var stremioAlertMessage: String?
     @State var continueItems: [ContinueWatchingEntry] = []
-    @State var deck: TonightThreeDeck?
+    @State var waitedLongEnough = false
     @State var offlinePicks: [TonightPick] = []
     @State var offlineWaiting: [ContinueWatchingEntry] = []
     @State var selectedPickID: String?
@@ -28,6 +28,7 @@ struct HomeView: View {
     @State var continueLoadedOnce = false
 
     var manager: ProfileManager { container.profileManager }
+    var deck: TonightThreeDeck? { router.tonight.deck }
     var feedLoader: HomeFeedLoader { container.homeFeedLoader }
 
     // MARK: - Reload keys
@@ -83,6 +84,8 @@ struct HomeView: View {
         }.joined(separator: ",")
         return [
             manager.activeProfileID?.uuidString ?? "none",
+            hasLoadedEverything ? "all" : "some",
+            recommendations.cached?.dayStamp ?? "no day",
             progress, library, feedback, pool, nextUp, discovery, downloads, continueTitles
         ].joined(separator: "¶")
     }
@@ -130,13 +133,17 @@ struct HomeView: View {
         return offlinePicks.first
     }
 
+    var hasLoadedEverything: Bool {
+        recommendations.hasLoaded && homeFeedLoadedOnce && continueLoadedOnce
+    }
+
+    /// Waits for the whole choice, so the three don't change while they are
+    /// being looked at. A slow network shows what there is after a moment.
     var isInitialLoading: Bool {
-        if !isConnected { return false }
-        if selectedPick != nil { return false }
-        if !recommendations.hasLoaded || !homeFeedLoadedOnce || !continueLoadedOnce {
-            return true
-        }
-        return false
+        guard isConnected, !hasLoadedEverything,
+              !router.tonight.hasSettledDeck(profileID: manager.activeProfileID)
+        else { return false }
+        return selectedPick == nil || !waitedLongEnough
     }
 
     var showsEmptyState: Bool {
@@ -229,6 +236,10 @@ struct HomeView: View {
         }
         .task {
             await monitorConnectivity()
+        }
+        .task {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            waitedLongEnough = true
         }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }

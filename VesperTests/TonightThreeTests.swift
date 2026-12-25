@@ -292,6 +292,100 @@ final class TonightThreeTests: XCTestCase {
 
     // MARK: - Offline choice
 
+    private func newPick(_ id: Int) -> TonightPick {
+        TonightPick(id: "new:\(id)", kind: .newToYou, title: movie(id, "New \(id)"))
+    }
+
+    private func finishPick(_ id: Int) -> TonightPick {
+        TonightPick(id: "finish:\(id)", kind: .finish, title: movie(id, "Film \(id)"))
+    }
+
+    private func key(_ id: Int) -> String {
+        TitleIdentity(title: movie(id, "New \(id)")).key
+    }
+
+    func testRefreshKeepsANewPickThatWasAddedToTheLibrary() {
+        var deck = TonightThreeDeck(plan: TonightThreePlan(
+            initial: [finishPick(1), newPick(2), newPick(3)], others: [newPick(4), newPick(5)]
+        ))
+        // The planner leaves out Library Titles, so 2 is gone from the new plan.
+        deck.refresh(
+            with: TonightThreePlan(initial: [finishPick(1), newPick(3), newPick(4)], others: [newPick(5)]),
+            finishedKeys: []
+        )
+        XCTAssertEqual(deck.current.map(\.id), ["finish:1", "new:2", "new:3"])
+        XCTAssertEqual(deck.remaining.map(\.id), ["new:4", "new:5"])
+    }
+
+    func testRefreshKeepsTheThreeOthersOnScreen() {
+        var deck = TonightThreeDeck(plan: TonightThreePlan(
+            initial: [finishPick(1), newPick(2), newPick(3)],
+            others: [newPick(4), newPick(5), newPick(6), newPick(7)]
+        ))
+        deck.showThreeOthers()
+        deck.refresh(
+            with: TonightThreePlan(
+                initial: [finishPick(1), newPick(2), newPick(3)],
+                others: [newPick(4), newPick(5), newPick(6), newPick(7)]
+            ),
+            finishedKeys: []
+        )
+        XCTAssertEqual(deck.current.map(\.id), ["new:4", "new:5", "new:6"])
+        XCTAssertEqual(deck.remaining.map(\.id), ["new:7"])
+    }
+
+    func testRefreshFollowsWatchProgressAndFillsTheGap() {
+        var deck = TonightThreeDeck(plan: TonightThreePlan(
+            initial: [finishPick(1), newPick(2), newPick(3)], others: [newPick(4)]
+        ))
+        // 1 was finished, 2 was started and is what to finish now.
+        deck.refresh(
+            with: TonightThreePlan(initial: [finishPick(2), newPick(3), newPick(4)], others: []),
+            finishedKeys: [key(1), key(2)]
+        )
+        XCTAssertEqual(deck.current.map(\.id), ["finish:2", "new:3", "new:4"])
+        XCTAssertFalse(deck.canShowOthers)
+    }
+
+    func testSessionIgnoresHalfLoadedPlansAndStartsOverOnANewDay() {
+        let profile = UUID()
+        var session = TonightThreeSession()
+        func update(_ ids: [Int], day: String = "1", profile id: UUID, complete: Bool = true) {
+            session.update(
+                plan: TonightThreePlan(initial: ids.map(newPick), others: []),
+                finishedKeys: [], profileID: id, day: day, isComplete: complete
+            )
+        }
+        func shown() -> [String] { session.deck?.current.map(\.id) ?? [] }
+
+        update([1], profile: profile, complete: false)
+        XCTAssertFalse(session.hasSettledDeck(profileID: profile))
+        update([2, 3, 4], profile: profile)
+        XCTAssertEqual(shown(), ["new:2", "new:3", "new:4"])
+
+        // Back on Home from another tab, with only a part loaded.
+        update([9], profile: profile, complete: false)
+        XCTAssertEqual(shown(), ["new:2", "new:3", "new:4"])
+        update([5, 6, 7], profile: profile)
+        XCTAssertEqual(shown(), ["new:2", "new:3", "new:4"])
+
+        update([5, 6, 7], day: "2", profile: profile)
+        XCTAssertEqual(shown(), ["new:5", "new:6", "new:7"])
+        session.startOver()
+        update([1, 2, 3], day: "2", profile: profile)
+        XCTAssertEqual(shown(), ["new:1", "new:2", "new:3"])
+        update([4], day: "2", profile: UUID(), complete: false)
+        XCTAssertEqual(shown(), ["new:4"])
+    }
+
+    func testFirstSentenceDoesNotStopAtAnAbbreviation() {
+        XCTAssertEqual(
+            TonightPick.firstSentence("Dr. Stone wakes up in a world without people. He starts over."),
+            "Dr. Stone wakes up in a world without people."
+        )
+        XCTAssertEqual(TonightPick.firstSentence("Only one here"), "Only one here")
+    }
+
     func testOfflinePicksFinishNextEpisodeAndNotStartedFromCompletedDownloads() {
         let spring = movie(70, "Spring", genre: "Animation", year: "2019", runtime: 8)
         let caminandes = series(71, "Caminandes")

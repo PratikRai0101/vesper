@@ -71,6 +71,10 @@ final class AppRouter {
     private(set) var scrollToTopSignal = 0
     /// True while Home's long-press menu covers the page so the chrome dims.
     var modalOverlayActive = false
+    /// Home is rebuilt on every tab change; its three picks are not.
+    var tonight = TonightThreeSession()
+    /// Set once the network state is known, so Home trusts "offline" at once.
+    @ObservationIgnored var hasCheckedConnection = false
 
     // @inline(never): see BackgroundDownloadKeepAlive.init for why.
     @inline(never)

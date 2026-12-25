@@ -182,55 +182,19 @@ struct TonightPick: Identifiable, Hashable, Sendable {
         return Int(prefix) != nil ? prefix : nil
     }
 
+    /// The first sentence, skipping stops that only end an abbreviation
+    /// such as "Dr." or "Mr.".
     static func firstSentence(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let range = trimmed.range(of: ". ") {
-            return String(trimmed[..<range.lowerBound]) + "."
-        }
-        if let range = trimmed.range(of: "! ") {
-            return String(trimmed[..<range.lowerBound]) + "!"
-        }
-        if let range = trimmed.range(of: "? ") {
-            return String(trimmed[..<range.lowerBound]) + "?"
+        var search = trimmed.startIndex..<trimmed.endIndex
+        while let stop = trimmed.range(of: "[.!?] ", options: .regularExpression, range: search) {
+            let sentence = String(trimmed[..<trimmed.index(before: stop.upperBound)])
+            let lastWord = sentence.split(separator: " ").last ?? ""
+            if sentence.count >= 25, lastWord.count > 3 { return sentence }
+            search = stop.upperBound..<trimmed.endIndex
         }
         return trimmed
-    }
-}
-
-/// The first three picks and the remaining unseen pool for "Show three others".
-struct TonightThreePlan: Equatable, Sendable {
-    let initial: [TonightPick]
-    let others: [TonightPick]
-}
-
-/// Paginates a `TonightThreePlan` in batches of three without repeating a
-/// pick until the pool runs out.
-struct TonightThreeDeck: Equatable, Sendable {
-    private(set) var current: [TonightPick]
-    private(set) var remaining: [TonightPick]
-    private(set) var seenIDs: Set<String>
-
-    init(plan: TonightThreePlan) {
-        current = plan.initial
-        remaining = plan.others
-        seenIDs = Set(plan.initial.map(\.id))
-    }
-
-    var canShowOthers: Bool { !remaining.isEmpty }
-
-    @discardableResult
-    mutating func showThreeOthers() -> Bool {
-        guard !remaining.isEmpty else { return false }
-        let fresh = remaining.prefix(3).filter { !seenIDs.contains($0.id) }
-        guard !fresh.isEmpty else {
-            remaining.removeAll()
-            return false
-        }
-        remaining.removeFirst(min(3, remaining.count))
-        current = Array(fresh)
-        seenIDs.formUnion(fresh.map(\.id))
-        return true
     }
 }
 
@@ -339,6 +303,18 @@ enum TonightThreePlanner {
             newToYouPick(for: title, reason: reasonsByKey[TitleIdentity(title: title).key])
         }
         return TonightThreePlan(initial: initial, others: others)
+    }
+
+    /// Titles that are no longer "new": started, watched or judged.
+    static func finishedKeys(_ input: TonightThreeInput) -> Set<String> {
+        let lookup = titleLookup(input)
+        var keys = Set(input.profileState.recommendations.feedback.map(\.identity.key))
+        for progress in input.profileState.watchProgress {
+            if let title = lookup[progress.target.titleID] {
+                keys.insert(TitleIdentity(title: title).key)
+            }
+        }
+        return keys
     }
 
     // MARK: - Offline plan

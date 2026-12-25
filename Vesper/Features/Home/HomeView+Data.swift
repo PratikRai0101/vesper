@@ -32,10 +32,21 @@ extension HomeView {
         await stremioLoader.load(addons: manager.addons, client: container.stremioClient)
         await loadRecommendations(force: true)
         await loadContinueWatching()
+        guard !Task.isCancelled else { return }
+        router.tonight.startOver()
+        rebuildPlan()
     }
 
     func monitorConnectivity() async {
         isConnected = container.p2pGuard.currentSnapshot().isConnected
+        if !isConnected, !router.hasCheckedConnection {
+            // Right after launch the network may not have reported yet.
+            isConnected = true
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            isConnected = container.p2pGuard.currentSnapshot().isConnected
+        }
+        router.hasCheckedConnection = true
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled else { return }
@@ -143,8 +154,14 @@ extension HomeView {
         )
 
         let plan = TonightThreePlanner.plan(input)
-        let newDeck = TonightThreeDeck(plan: plan)
-        deck = newDeck
+        router.tonight.update(
+            plan: plan,
+            finishedKeys: TonightThreePlanner.finishedKeys(input),
+            profileID: manager.activeProfileID,
+            day: recommendations.cached?.dayStamp,
+            isComplete: hasLoadedEverything
+        )
+        let newDeck = deck ?? TonightThreeDeck(plan: plan)
         if let selectedPickID,
            newDeck.current.contains(where: { $0.id == selectedPickID }) {
             // Keep the selected card across data refreshes.
