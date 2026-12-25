@@ -59,9 +59,16 @@ public struct CinemetaFallbackClient: Sendable {
         kind: TitleKind,
         catalogID: String,
         genre: String? = nil,
-        limit: Int = 20
+        limit: Int = 20,
+        skip: Int = 0
     ) async throws -> [Title] {
-        try await catalogEntries(kind: kind, catalogID: catalogID, genre: genre, limit: limit).map(\.title)
+        try await catalogEntries(
+            kind: kind,
+            catalogID: catalogID,
+            genre: genre,
+            limit: limit,
+            skip: skip
+        ).map(\.title)
     }
 
     /// Catalog Titles together with the cast and directors listed for them.
@@ -69,12 +76,16 @@ public struct CinemetaFallbackClient: Sendable {
         kind: TitleKind,
         catalogID: String,
         genre: String? = nil,
-        limit: Int = 20
+        limit: Int = 20,
+        skip: Int = 0
     ) async throws -> [(title: Title, people: [String])] {
         let type = kind == .movie ? "movie" : "series"
         var extra: [String: String] = [:]
         if let genre = genre?.trimmingCharacters(in: .whitespacesAndNewlines), !genre.isEmpty {
             extra["genre"] = genre
+        }
+        if skip > 0 {
+            extra["skip"] = String(skip)
         }
         let previews = try await stremioClient.fetchCatalog(
             addon: Self.addon,

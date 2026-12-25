@@ -6,6 +6,8 @@ struct HomePosterRail: View {
     let title: String
     let items: [VesperPosterItem]
     let layout: VesperLayoutClass
+    var showsArrow: Bool = false
+    var onHeadingTap: (() -> Void)? = nil
     let onSelect: (VesperPosterItem) -> Void
 
     private var posterWidth: CGFloat {
@@ -31,6 +33,8 @@ struct HomePosterRail: View {
             posterWidth: posterWidth,
             spacing: spacing,
             showsCaption: false,
+            showsArrow: showsArrow,
+            onHeadingTap: onHeadingTap,
             onSelect: onSelect
         )
     }

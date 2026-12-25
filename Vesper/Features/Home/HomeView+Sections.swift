@@ -65,7 +65,13 @@ extension HomeView {
                             title: title.name
                         )
                     }
-                    HomePosterRail(title: shelf.title, items: items, layout: layout) { item in
+                    HomePosterRail(
+                        title: shelf.title,
+                        items: items,
+                        layout: layout,
+                        showsArrow: true,
+                        onHeadingTap: { router.openMore(.homeShelf(id: shelf.id, title: shelf.title)) }
+                    ) { item in
                         if let title = shelf.titles.first(where: { $0.id == item.id }) {
                             router.push(title)
                         }

@@ -5,6 +5,7 @@ import SwiftUI
 
 enum AppRoute: Hashable {
     case title(Title)
+    case more(MoreListSource)
     case sources
     case settings
 }
@@ -100,6 +101,10 @@ final class AppRouter {
         path.append(.title(title))
     }
 
+    func openMore(_ source: MoreListSource) {
+        path.append(.more(source))
+    }
+
     func goBack() {
         guard !path.isEmpty else { return }
         path.removeLast()
@@ -160,6 +165,9 @@ struct RootNavigationView: View {
                                                 .padding(.leading, 32)
                                                 .accessibilityIdentifier("TitleBackButton")
                                         }
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .more(let source):
+                                    MoreListView(source: source)
                                         .hidesNavigationBarKeepingSwipeBack()
                                 case .sources:
                                     SourcesView()

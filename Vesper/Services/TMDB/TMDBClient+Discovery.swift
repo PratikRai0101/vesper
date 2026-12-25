@@ -113,6 +113,7 @@ extension TMDBClient {
         genreIDs: [Int] = [],
         keywordIDs: [Int] = [],
         personIDs: [Int] = [],
+        companyIDs: [Int] = [],
         sortBy: String = "popularity.desc",
         voteCountMinimum: Int = 50,
         page: Int = 1
@@ -132,8 +133,18 @@ extension TMDBClient {
         if !personIDs.isEmpty {
             items.append(URLQueryItem(name: "with_people", value: personIDs.map(String.init).joined(separator: ",")))
         }
+        if !companyIDs.isEmpty {
+            items.append(URLQueryItem(name: "with_companies", value: companyIDs.map(String.init).joined(separator: ",")))
+        }
         let json = try await request(path: "discover/\(Self.pathSegment(for: kind))", queryItems: items)
         return Self.listEntries(from: json, defaultKind: kind)
+    }
+
+    /// Parts of a TMDB collection, in release order.
+    public func collectionTitles(collectionID: Int) async throws -> [TMDBListEntry] {
+        let json = try await request(path: "collection/\(collectionID)", queryItems: [])
+        let parts = Self.dictionaryArray(json["parts"])
+        return Self.listEntries(from: ["results": parts], defaultKind: .movie)
     }
 
     /// Full taste metadata for a Title: genres, keywords, directors, cast,
