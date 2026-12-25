@@ -65,6 +65,11 @@ public final class ProfileManager {
         activeProfileState.library
     }
 
+    /// Recent search queries for the active Profile, newest first.
+    public var recentSearches: [String] {
+        activeProfileState.recentSearches
+    }
+
     public var settings: AppSettings { sharedState.settings }
     public var addons: [Addon] { sharedState.addons }
     public var plugins: [Plugin] { sharedState.plugins }
@@ -355,6 +360,56 @@ public final class ProfileManager {
 
     public func library(for profileID: UUID) -> [LibraryItem] {
         profileStates[profileID]?.library ?? []
+    }
+
+    // MARK: - Per-Profile Recent Searches
+
+    /// Remembers a query for the active Profile, newest first, without
+    /// duplicates (case-insensitive). Stored locally and never sent anywhere.
+    public func recordRecentSearch(_ rawQuery: String) async throws {
+        try await ensureBootstrapped()
+        guard let profileID = activeProfileID else {
+            throw ProfileManagerError.noActiveProfile
+        }
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        try await mutateProfileState(profileID: profileID) { state in
+            state.recentSearches.removeAll {
+                $0.caseInsensitiveCompare(query) == .orderedSame
+            }
+            state.recentSearches.insert(query, at: 0)
+            if state.recentSearches.count > ProfileState.recentSearchLimit {
+                state.recentSearches.removeLast(
+                    state.recentSearches.count - ProfileState.recentSearchLimit
+                )
+            }
+        }
+    }
+
+    /// Removes one recent search from the active Profile.
+    public func removeRecentSearch(_ rawQuery: String) async throws {
+        try await ensureBootstrapped()
+        guard let profileID = activeProfileID else {
+            throw ProfileManagerError.noActiveProfile
+        }
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        try await mutateProfileState(profileID: profileID) { state in
+            state.recentSearches.removeAll {
+                $0.caseInsensitiveCompare(query) == .orderedSame
+            }
+        }
+    }
+
+    /// Removes every recent search from the active Profile.
+    public func clearRecentSearches() async throws {
+        try await ensureBootstrapped()
+        guard let profileID = activeProfileID else {
+            throw ProfileManagerError.noActiveProfile
+        }
+        try await mutateProfileState(profileID: profileID) { state in
+            state.recentSearches.removeAll()
+        }
     }
 
     // MARK: - Per-Profile Recommendations
