@@ -3,27 +3,33 @@ import SwiftUI
 struct LibraryView: View {
     @Environment(AppContainer.self) private var container
     @Environment(AppRouter.self) private var router
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var kindFilter: LibraryFilter = .all
     @State private var statusFilter: LibraryStatusFilter = .all
-    @State private var sort: LibrarySort = .bestMatch
+    @State private var sort: LibrarySort = .recentlyAdded
     @State private var genreFilter: String?
     @State private var searchText = ""
+    @State private var showsSearchField = false
+    @State private var showsFilterSheet = false
+    @FocusState private var landscapeSearchFocused: Bool
 
     @State private var summaries: [LibraryItemSummary] = []
     @State private var displayed: [LibraryItemSummary] = []
     @State private var genreOptions: [String] = []
     @State private var isLoading = true
     @State private var loadGeneration = 0
+    @State private var threeSession = LibraryThreeSession()
+    @State private var recommendations = HomeRecommendationsLoader()
 
-    private var profileManager: ProfileManager { container.profileManager }
+    private var manager: ProfileManager { container.profileManager }
 
     // MARK: - Reload keys
 
     private var reloadSignature: String {
-        guard let profileID = profileManager.activeProfileID else { return "none" }
-        let state = profileManager.activeProfileState
-        let settings = profileManager.settings
+        guard let profileID = manager.activeProfileID else { return "none" }
+        let state = manager.activeProfileState
+        let settings = manager.settings
         let addedMax = state.library.map(\.addedAt.timeIntervalSinceReferenceDate).max() ?? 0
         let openedMax = state.library.compactMap(\.lastOpenedAt?.timeIntervalSinceReferenceDate).max() ?? 0
         let progressMax = state.watchProgress.map(\.updatedAt.timeIntervalSinceReferenceDate).max() ?? 0
@@ -55,262 +61,31 @@ struct LibraryView: View {
         ].joined(separator: "|")
     }
 
-    // MARK: - Body
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                controls
-
-                if isLoading && summaries.isEmpty {
-                    loadingState
-                } else if displayed.isEmpty {
-                    if summaries.isEmpty {
-                        VesperEmptyState(
-                            systemImage: "rectangle.stack",
-                            title: "Your Library is empty",
-                            message: "Add Titles to your Library from any Title detail page. Each Profile keeps its own Library, Watch Progress, and playback preferences.",
-                            actionTitle: "Find Titles in Search",
-                            action: { router.open(.search) }
-                        )
-                        .padding(.top, 24)
-                    } else {
-                        VesperEmptyState(
-                            systemImage: "line.3.horizontal.decrease.circle",
-                            title: "No Titles match your filters",
-                            message: "Your Library has \(summaries.count) \(summaries.count == 1 ? "Title" : "Titles") saved. Clear the filters or try a different search.",
-                            actionTitle: "Reset Filters",
-                            action: resetFilters
-                        )
-                        .padding(.top, 24)
-                    }
-                } else {
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 156), spacing: 18, alignment: .top)],
-                        alignment: .leading,
-                        spacing: 24
-                    ) {
-                        ForEach(displayed) { summary in
-                            Button {
-                                router.push(summary.item.title)
-                            } label: {
-                                LibraryPosterCard(summary: summary)
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button {
-                                    router.push(summary.item.title)
-                                } label: {
-                                    Label("Open Title", systemImage: "info.circle")
-                                }
-                                if summary.status != .watched {
-                                    Button {
-                                        markWatched(summary.item.title)
-                                    } label: {
-                                        Label("Mark Watched", systemImage: "checkmark.circle")
-                                    }
-                                }
-                                Button(role: .destructive) {
-                                    removeFromLibrary(summary.item)
-                                } label: {
-                                    Label("Remove from Library", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(24)
-        }
-        .scrollIndicators(.hidden)
-        .background(VesperTheme.canvas.ignoresSafeArea())
-        .navigationTitle("Library")
-        .navigationBarTitleDisplayMode(.inline)
-        .task(id: reloadSignature) {
-            await loadLibrary()
-        }
-        .task(id: displaySignature) {
-            refreshDisplayed()
-        }
+    private var recommendationKey: String {
+        guard let profileID = manager.activeProfileID else { return "none" }
+        let settings = manager.settings
+        return [
+            profileID.uuidString,
+            RecommendationFingerprint.make(profileID: profileID, state: manager.activeProfileState),
+            settings.tmdbAPIKey,
+            settings.tmdbBaseURL
+        ].joined(separator: "|")
     }
 
-    // MARK: - Controls
-
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                searchField
-                    .frame(maxWidth: 420)
-
-                Spacer(minLength: 8)
-
-                Button {
-                    surpriseMe()
-                } label: {
-                    Label("Surprise Me", systemImage: "shuffle")
-                }
-                .buttonStyle(VesperSecondaryButtonStyle(tint: VesperTheme.accent))
-                .disabled(summaries.filter { $0.status != .watched }.isEmpty)
-                .accessibilityLabel("Surprise Me, pick a random unwatched Title")
-            }
-
-            HStack(alignment: .center, spacing: 12) {
-                Picker("Kind", selection: $kindFilter) {
-                    ForEach(LibraryFilter.allCases) { option in
-                        Text(option.title).tag(option)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 260)
-                .tint(VesperTheme.accent)
-                .accessibilityLabel("Filter by kind")
-
-                Spacer(minLength: 8)
-
-                Text("\(displayed.count) \(displayed.count == 1 ? "Title" : "Titles")")
-                    .font(VesperFont.caption)
-                    .foregroundStyle(VesperTheme.textTertiary)
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(LibraryStatusFilter.allCases) { option in
-                        VesperFilterChip(
-                            title: option.title,
-                            isSelected: statusFilter == option
-                        ) {
-                            statusFilter = option
-                        }
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-            .accessibilityLabel("Filter by watch status")
-
-            HStack(alignment: .center, spacing: 10) {
-                genreMenu
-                sortMenu
-
-                if hasActiveFilters {
-                    Button("Reset Filters") {
-                        resetFilters()
-                    }
-                    .font(VesperFont.caption)
-                    .foregroundStyle(VesperTheme.accent)
-                    .buttonStyle(.plain)
-                }
-
-                Spacer(minLength: 0)
-            }
-        }
+    private var isLibraryEmpty: Bool {
+        manager.activeProfileState.library.isEmpty
     }
 
-    private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(VesperTheme.textTertiary)
-            TextField("Search your Library", text: $searchText)
-                .font(VesperFont.body)
-                .foregroundStyle(VesperTheme.textPrimary)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .accessibilityLabel("Search your Library")
-            if !searchText.isEmpty {
-                Button {
-                    searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(VesperTheme.textTertiary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(VesperTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(VesperTheme.border, lineWidth: 1)
+    private var startPicks: [Title] {
+        LibraryThreePlanner.threeToStartWith(
+            rankedPool: recommendations.rankedPool,
+            pickerSuggestions: recommendations.pickerSuggestions,
+            state: manager.activeProfileState
         )
     }
 
-    private var genreMenu: some View {
-        Menu {
-            Button {
-                genreFilter = nil
-            } label: {
-                if genreFilter == nil {
-                    Label("All Genres", systemImage: "checkmark")
-                } else {
-                    Text("All Genres")
-                }
-            }
-            if !genreOptions.isEmpty {
-                Divider()
-                ForEach(genreOptions, id: \.self) { genre in
-                    Button {
-                        genreFilter = genre
-                    } label: {
-                        if genreFilter == genre {
-                            Label(genre, systemImage: "checkmark")
-                        } else {
-                            Text(genre)
-                        }
-                    }
-                }
-            }
-        } label: {
-            controlPill(
-                systemImage: "tag",
-                title: genreFilter ?? "All Genres"
-            )
-        }
-        .accessibilityLabel("Filter by genre")
-    }
-
-    private var sortMenu: some View {
-        Menu {
-            ForEach(LibrarySort.allCases) { option in
-                Button {
-                    sort = option
-                } label: {
-                    Label(
-                        option.title,
-                        systemImage: sort == option ? "checkmark" : option.systemImage
-                    )
-                }
-            }
-        } label: {
-            controlPill(systemImage: "arrow.up.arrow.down", title: sort.shortTitle)
-        }
-        .accessibilityLabel("Sort Library, currently \(sort.title)")
-    }
-
-    private func controlPill(systemImage: String, title: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: systemImage)
-                .font(.system(size: 11, weight: .semibold))
-            Text(title)
-                .font(VesperFont.callout)
-                .lineLimit(1)
-        }
-        .foregroundStyle(VesperTheme.textPrimary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(VesperTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(VesperTheme.border, lineWidth: 1)
-        )
+    private var canSurprise: Bool {
+        summaries.contains { $0.status != .watched }
     }
 
     private var hasActiveFilters: Bool {
@@ -320,21 +95,229 @@ struct LibraryView: View {
             || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var loadingState: some View {
-        VStack(spacing: 12) {
-            ProgressView().tint(VesperTheme.accent)
-            Text("Loading your Library…")
-                .font(VesperFont.callout)
-                .foregroundStyle(VesperTheme.textSecondary)
+    // MARK: - Body
+
+    var body: some View {
+        GeometryReader { proxy in
+            let layout = VesperLayoutClass(width: proxy.size.width)
+            let margin = layout.horizontalMargin
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("library-top")
+
+                        if isLibraryEmpty {
+                            LibraryEmptyState(layout: layout, startPicks: startPicks) { title in
+                                router.push(title)
+                            }
+                        } else {
+                            libraryContent(
+                                layout: layout,
+                                contentWidth: proxy.size.width - margin * 2
+                            )
+                        }
+
+                        Color.clear.frame(height: 48)
+                    }
+                    .padding(.horizontal, margin)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollIndicators(.hidden)
+                .background(VesperTheme.pageBackground.ignoresSafeArea())
+                .onChange(of: router.scrollToTopSignal) { _, _ in
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                        scrollProxy.scrollTo("library-top", anchor: .top)
+                    }
+                }
+            }
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 48)
+        .task(id: reloadSignature) {
+            await loadLibrary()
+        }
+        .task(id: displaySignature) {
+            refreshDisplayed()
+        }
+        .onChange(of: reloadSignature, initial: true) { _, _ in
+            refreshThree()
+        }
+        .task(id: recommendationKey) {
+            let settings = manager.settings
+            await recommendations.load(
+                profileID: manager.activeProfileID,
+                state: manager.activeProfileState,
+                service: container.recommendationService,
+                tmdbKey: settings.tmdbAPIKey,
+                tmdbBaseURL: container.tmdbClient.baseURL.absoluteString
+            )
+        }
+        .sheet(isPresented: $showsFilterSheet) {
+            LibraryFilterSheet(
+                statusFilter: $statusFilter,
+                genreFilter: $genreFilter,
+                sort: $sort,
+                searchText: $searchText,
+                genreOptions: genreOptions,
+                onReset: { resetFilters() },
+                onClose: { showsFilterSheet = false }
+            )
+        }
+    }
+
+    // MARK: - Content
+
+    @ViewBuilder
+    private func libraryContent(layout: VesperLayoutClass, contentWidth: CGFloat) -> some View {
+        threeSection(layout: layout)
+            .padding(.top, layout == .compact ? 104 : 112)
+
+        if layout == .compact {
+            LibraryPortraitBar(
+                kindFilter: $kindFilter,
+                hasActiveFilters: hasActiveFilters,
+                canSurprise: canSurprise,
+                onOpenFilters: { showsFilterSheet = true },
+                onSurprise: { surpriseMe() }
+            )
+            .padding(.top, 28)
+        } else if layout == .landscape {
+            if showsSearchField {
+                LibrarySearchField(text: $searchText, isFocused: $landscapeSearchFocused)
+                    .frame(maxWidth: 420)
+                    .padding(.top, 20)
+                    .onAppear { landscapeSearchFocused = true }
+            }
+            LibraryLandscapeBar(
+                kindFilter: $kindFilter,
+                statusFilter: $statusFilter,
+                genreFilter: $genreFilter,
+                sort: $sort,
+                genreOptions: genreOptions,
+                hasActiveFilters: hasActiveFilters,
+                showsSearchField: showsSearchField,
+                canSurprise: canSurprise,
+                onToggleSearch: {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        showsSearchField.toggle()
+                    }
+                    if !showsSearchField {
+                        landscapeSearchFocused = false
+                    }
+                },
+                onReset: { resetFilters() },
+                onSurprise: { surpriseMe() }
+            )
+            .padding(.top, showsSearchField ? 12 : 46)
+        } else {
+            LibraryPortraitBar(
+                kindFilter: $kindFilter,
+                hasActiveFilters: hasActiveFilters,
+                canSurprise: canSurprise,
+                onOpenFilters: { showsFilterSheet = true },
+                onSurprise: { surpriseMe() }
+            )
+            .padding(.top, 58)
+        }
+
+        posterGrid(layout: layout, contentWidth: contentWidth)
+            .padding(.top, 28)
+    }
+
+    @ViewBuilder
+    private func threeSection(layout: VesperLayoutClass) -> some View {
+        let picks = threeSession.picks
+        if !picks.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                VesperSectionHeading(title: "Three you saved for later")
+                VesperWideCardRow(
+                    items: picks.map { LibraryThreeCopy.item($0) },
+                    layout: layout,
+                    imageAspectRatio: layout == .landscape ? 352.0 / 180.0 : 16.0 / 9.0
+                ) { item in
+                    if let pick = picks.first(where: { $0.identityKey == item.id }) {
+                        router.push(pick.title)
+                    }
+                }
+            }
+        }
+    }
+
+    private func gridSizing(layout: VesperLayoutClass, contentWidth: CGFloat) -> (columns: Int, gap: CGFloat) {
+        switch layout {
+        case .landscape: return (6, 22.8)
+        case .portrait: return (4, 22)
+        case .compact: return (max(2, min(5, Int((contentWidth + 14) / 164))), 14)
+        }
+    }
+
+    @ViewBuilder
+    private func posterGrid(layout: VesperLayoutClass, contentWidth: CGFloat) -> some View {
+        let sizing = gridSizing(layout: layout, contentWidth: contentWidth)
+        let columnCount = sizing.columns
+        let gap = sizing.gap
+
+        if isLoading && summaries.isEmpty {
+            HStack(spacing: 10) {
+                ProgressView().tint(VesperTheme.accent)
+                Text("Loading your Library…")
+                    .font(.system(size: 15))
+                    .foregroundStyle(VesperTheme.onDarkSecondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 44)
+        } else if displayed.isEmpty {
+            VStack(spacing: 12) {
+                VesperEmptyState(
+                    systemImage: "line.3.horizontal.decrease.circle",
+                    title: "No Titles match your filters",
+                    message: "Your Library has \(summaries.count) \(summaries.count == 1 ? "Title" : "Titles") saved. Clear the filters or try a different search.",
+                    actionTitle: "Reset filters",
+                    action: { resetFilters() }
+                )
+            }
+            .padding(.top, 20)
+        } else {
+            let columns = Array(
+                repeating: GridItem(.flexible(), spacing: gap, alignment: .top),
+                count: columnCount
+            )
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 30) {
+                ForEach(displayed) { summary in
+                    Button {
+                        open(summary)
+                    } label: {
+                        LibraryPosterCard(summary: summary)
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            router.push(summary.item.title)
+                        } label: {
+                            Label("Details", systemImage: "info.circle")
+                        }
+                        if summary.status != .watched {
+                            Button {
+                                markWatched(summary.item.title)
+                            } label: {
+                                Label("Mark watched", systemImage: "checkmark.circle")
+                            }
+                        }
+                        Button(role: .destructive) {
+                            removeFromLibrary(summary.item)
+                        } label: {
+                            Label("Remove from Library", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Loading
 
     private func loadLibrary() async {
-        guard let profileID = profileManager.activeProfileID else {
+        guard let profileID = manager.activeProfileID else {
             summaries = []
             displayed = []
             genreOptions = []
@@ -343,7 +326,7 @@ struct LibraryView: View {
         }
         loadGeneration += 1
         let generation = loadGeneration
-        let state = profileManager.activeProfileState
+        let state = manager.activeProfileState
         let items = state.library
         let now = Date()
 
@@ -465,7 +448,23 @@ struct LibraryView: View {
             .map(\.title)
     }
 
+    // MARK: - Three session
+
+    private func refreshThree() {
+        let state = manager.activeProfileState
+        let fresh = LibraryThreePlanner.plan(state: state)
+        threeSession.update(
+            fresh: fresh,
+            libraryIdentities: Set(state.library.map { TitleIdentity(title: $0.title).key }),
+            profileID: manager.activeProfileID
+        )
+    }
+
     // MARK: - Actions
+
+    private func open(_ summary: LibraryItemSummary) {
+        router.push(summary.item.title)
+    }
 
     private func surpriseMe() {
         guard let pick = LibraryIntelligence.surprisePick(
@@ -481,114 +480,19 @@ struct LibraryView: View {
         kindFilter = .all
         statusFilter = .all
         genreFilter = nil
+        sort = .recentlyAdded
         searchText = ""
     }
 
     private func markWatched(_ title: Title) {
         Task {
-            _ = try? await profileManager.setRecommendationFeedback(.watched, for: title)
+            _ = try? await manager.setRecommendationFeedback(.watched, for: title)
         }
     }
 
     private func removeFromLibrary(_ item: LibraryItem) {
         Task {
-            try? await profileManager.removeFromLibrary(titleID: item.title.id)
+            try? await manager.removeFromLibrary(titleID: item.title.id)
         }
-    }
-}
-
-// MARK: - Library poster card
-
-private struct LibraryPosterCard: View {
-    let summary: LibraryItemSummary
-
-    private var title: Title { summary.item.title }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ZStack {
-                AsyncPosterImage(path: title.posterPath, size: "w342", cornerRadius: 12)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    if let newEpisodeText = summary.newEpisodeText {
-                        VesperBadge(text: newEpisodeText, tint: VesperTheme.info, onArtwork: true)
-                    }
-                    if let upcomingText = summary.upcomingText {
-                        VesperBadge(text: upcomingText, systemImage: "calendar", tint: VesperTheme.warning, onArtwork: true)
-                    }
-                }
-                .padding(6)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-
-                if let progress = summary.progressFraction {
-                    VStack {
-                        Spacer()
-                        VesperProgressBar(value: progress, height: 4)
-                            .padding(.horizontal, 8)
-                            .padding(.bottom, 8)
-                    }
-                }
-            }
-
-            Text(title.name)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(VesperTheme.textPrimary)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 6, height: 6)
-                Text(summary.status.title)
-                    .font(VesperFont.caption)
-                    .foregroundStyle(statusColor)
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                if let rating = title.rating, rating > 0 {
-                    HStack(spacing: 3) {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 8, weight: .bold))
-                        Text(String(format: "%.1f", rating))
-                            .font(VesperFont.caption.monospacedDigit())
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(VesperTheme.warning)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityText)
-    }
-
-    private var statusColor: Color {
-        switch summary.status {
-        case .watching: return VesperTheme.accent
-        case .watched: return VesperTheme.success
-        case .notStarted: return VesperTheme.textTertiary
-        }
-    }
-
-    private var accessibilityText: String {
-        var parts: [String] = [
-            title.name,
-            title.kind == .movie ? "Movie" : "Series",
-            summary.status.title
-        ]
-        if let newEpisodeText = summary.newEpisodeText {
-            parts.append(newEpisodeText)
-        }
-        if let upcomingText = summary.upcomingText {
-            parts.append(upcomingText)
-        }
-        if let progress = summary.progressFraction {
-            parts.append("\(Int((progress * 100).rounded())) percent watched")
-        }
-        if let year = VesperFormat.year(from: title.releaseDate) {
-            parts.append(year)
-        }
-        return parts.joined(separator: ", ")
     }
 }

@@ -23,8 +23,11 @@ public struct ProfileState: Codable, Sendable, Equatable {
     public var watchedTitles: [Title]
     /// Streams that were watched, oldest first.
     public var rememberedStreams: [RememberedStream]
+    /// Recent search queries, newest first. Kept on this iPad only, per Profile.
+    public var recentSearches: [String]
 
     static let watchedTitleLimit = 300
+    static let recentSearchLimit = 8
 
     mutating func remember(_ stream: RememberedStream) {
         rememberedStreams.removeAll {
@@ -75,13 +78,15 @@ public struct ProfileState: Codable, Sendable, Equatable {
         library: [LibraryItem] = [],
         recommendations: ProfileRecommendationState = ProfileRecommendationState(),
         watchedTitles: [Title] = [],
-        rememberedStreams: [RememberedStream] = []
+        rememberedStreams: [RememberedStream] = [],
+        recentSearches: [String] = []
     ) {
         self.watchProgress = watchProgress
         self.library = library
         self.recommendations = recommendations
         self.watchedTitles = watchedTitles
         self.rememberedStreams = rememberedStreams
+        self.recentSearches = recentSearches
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -90,6 +95,7 @@ public struct ProfileState: Codable, Sendable, Equatable {
         case recommendations
         case watchedTitles
         case rememberedStreams
+        case recentSearches
     }
 
     /// Backward-compatible decoding: `state.json` files and backups written
@@ -110,6 +116,10 @@ public struct ProfileState: Codable, Sendable, Equatable {
             [RememberedStream].self,
             forKey: .rememberedStreams
         )) ?? []
+        self.recentSearches = (try? container.decodeIfPresent(
+            [String].self,
+            forKey: .recentSearches
+        )) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -119,6 +129,7 @@ public struct ProfileState: Codable, Sendable, Equatable {
         try container.encode(recommendations, forKey: .recommendations)
         try container.encode(watchedTitles, forKey: .watchedTitles)
         try container.encode(rememberedStreams, forKey: .rememberedStreams)
+        try container.encode(recentSearches, forKey: .recentSearches)
     }
 }
 

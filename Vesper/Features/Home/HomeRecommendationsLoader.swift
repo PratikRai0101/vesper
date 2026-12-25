@@ -10,6 +10,8 @@ final class HomeRecommendationsLoader {
     private(set) var shelves: [ForYouShelf] = []
     private(set) var nextUp: [NextUpItem] = []
     private(set) var rankedPool: [RankedTitle] = []
+    /// Recommender picks for a cold-start Profile (no shelves yet).
+    private(set) var pickerSuggestions: [Title] = []
     private(set) var isLoading = false
     private(set) var hasLoaded = false
 
@@ -26,6 +28,7 @@ final class HomeRecommendationsLoader {
         shelves = []
         nextUp = []
         rankedPool = []
+        pickerSuggestions = []
         isLoading = false
         hasLoaded = false
         loadedProfileID = nil
@@ -51,6 +54,7 @@ final class HomeRecommendationsLoader {
             shelves = []
             nextUp = []
             rankedPool = []
+            pickerSuggestions = []
             loadedProfileID = profileID
         }
         guard state.recommendations.onboarding.isEnabled else {
@@ -58,6 +62,7 @@ final class HomeRecommendationsLoader {
             shelves = []
             nextUp = []
             rankedPool = []
+            pickerSuggestions = []
             isLoading = false
             hasLoaded = true
             return
@@ -113,6 +118,7 @@ final class HomeRecommendationsLoader {
             shelves = []
             nextUp = []
             rankedPool = []
+            pickerSuggestions = []
         }
         isLoading = false
         hasLoaded = true
@@ -146,5 +152,10 @@ final class HomeRecommendationsLoader {
             }
         }
         rankedPool = pool
+        pickerSuggestions = cached.pickerSuggestions.filter { title in
+            let identity = TitleIdentity(title: title)
+            return !exclusions.isExcludedFromRecommendations(identity)
+                && !exclusions.library.contains(identity)
+        }
     }
 }
