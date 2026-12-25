@@ -129,6 +129,40 @@ final class LoopbackDirectDownloadTests: XCTestCase {
         XCTAssertTrue(cancelling.hasCreatedSession)
     }
 
+
+    func testFinishedFileIsSavedWhenDestinationWasMissing() async throws {
+        let body = patternBytes(32_768)
+        let server = try makeServer { _ in
+            StreamingTestServer.Route(
+                headers: ["Content-Type": "video/x-matroska"],
+                body: body,
+                chunkSize: 4_096,
+                chunkDelay: 0.03
+            )
+        }
+        let transport = makeTransport()
+        let downloadsDirectory = try makeDirectory("downloads-missing-destination")
+        let (_, manager) = try await makeManager(
+            transport: transport,
+            downloadsDirectory: downloadsDirectory
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: server.baseURL.appendingPathComponent("download/no-extension"),
+            titleID: "tmdb:140",
+            displayName: "Restored Movie"
+        )
+        transport.unregisterDestination(itemID: item.id)
+        let completed = await waitUntil(timeout: 6) {
+            manager.downloads.first(where: { $0.id == item.id })?.state == .completed
+        }
+        XCTAssertTrue(completed, "A finished file must never be lost for lack of a destination")
+        let final = try XCTUnwrap(manager.downloads.first(where: { $0.id == item.id }))
+        let expectedDirectory = manager.downloadDirectory(forID: item.id).path
+        XCTAssertTrue(final.outputPath.hasPrefix(expectedDirectory))
+        XCTAssertTrue(final.outputPath.hasSuffix(".mkv"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: final.outputPath)), body)
+    }
+
     func testRealProgressStreamsToCompletionWithMissingExtension() async throws {
         let body = patternBytes(120_000)
         let server = try makeServer { _ in

@@ -11,6 +11,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
     private var session: URLSession?
 
     private var destinations: [String: DirectDownloadDestination] = [:]
+    private var destinationResolver: (@Sendable (String) -> DirectDownloadDestination?)?
     private var taskItemIDs: [Int: String] = [:]
     private var pausingTaskIDs: Set<Int> = []
     private var cancelledTaskIDs: Set<Int> = []
@@ -112,6 +113,14 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
     public func unregisterDestination(itemID: String) {
         lock.lock()
         destinations.removeValue(forKey: itemID)
+        lock.unlock()
+    }
+
+    public func setDestinationResolver(
+        _ resolver: @escaping @Sendable (String) -> DirectDownloadDestination?
+    ) {
+        lock.lock()
+        destinationResolver = resolver
         lock.unlock()
     }
 
@@ -341,7 +350,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         lock.unlock()
         if ignored { return }
 
-        guard let destination = destination(for: itemID) else {
+        guard let destination = destination(for: itemID) ?? resolveDestination(for: itemID) else {
             markFailed(taskID: taskID)
             emit(.failed(
                 itemID: itemID,
@@ -532,6 +541,19 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         lock.lock()
         defer { lock.unlock() }
         return destinations[itemID]
+    }
+
+    private func resolveDestination(for itemID: String) -> DirectDownloadDestination? {
+        lock.lock()
+        let resolver = destinationResolver
+        let existing = destinations[itemID]
+        lock.unlock()
+        if let existing { return existing }
+        guard let resolver, let resolved = resolver(itemID) else { return nil }
+        lock.lock()
+        destinations[itemID] = resolved
+        lock.unlock()
+        return resolved
     }
 
     static func isTransient(_ error: Error) -> Bool {

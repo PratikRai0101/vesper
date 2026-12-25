@@ -185,6 +185,13 @@ public final class DownloadManager {
         if self.directSources.isEmpty == false {
             self.registerDestinations(for: self.directSources)
         }
+        let downloadsDirectoryForResolver = resolvedDirectory
+        self.directTransport.setDestinationResolver { itemID in
+            DownloadManager.fallbackDestination(
+                itemID: itemID,
+                downloadsDirectory: downloadsDirectoryForResolver
+            )
+        }
         self.directTransport.eventHandler = { [weak self] event in
             await self?.handleDirectEvent(event)
         }
@@ -1094,24 +1101,27 @@ public final class DownloadManager {
         }
     }
 
-    func downloadDirectory(forID id: String) -> URL {
-        downloadsDirectory.appendingPathComponent(sanitizedFileName(id), isDirectory: true)
+    nonisolated static func fallbackDestination(
+        itemID: String,
+        downloadsDirectory: URL
+    ) -> DirectDownloadDestination {
+        let directory = downloadsDirectory.appendingPathComponent(
+            sanitizedName(itemID),
+            isDirectory: true
+        )
+        let parts = itemID.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        let rawName = parts.count >= 3 ? String(parts[2]) : (parts.last.map(String.init) ?? itemID)
+        let trimmedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = trimmedName.isEmpty ? "Download" : trimmedName
+        return DirectDownloadDestination(
+            itemID: itemID,
+            directory: directory,
+            displayName: displayName,
+            originalURL: URL(string: "https://download.invalid")!
+        )
     }
 
-    func fileURL(in directory: URL, relativePath: String) -> URL {
-        let trimmed = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let components = trimmed.split(separator: "/").map(String.init)
-        var url = directory
-        for component in components where !component.isEmpty && component != "." && component != ".." {
-            url = url.appendingPathComponent(component)
-        }
-        if components.isEmpty {
-            url = directory.appendingPathComponent("video")
-        }
-        return url
-    }
-
-    func sanitizedFileName(_ raw: String) -> String {
+    nonisolated static func sanitizedName(_ raw: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._"))
         var result = ""
         for scalar in raw.unicodeScalars {
@@ -1130,5 +1140,26 @@ public final class DownloadManager {
             result = String(result.prefix(120))
         }
         return result
+    }
+
+    func downloadDirectory(forID id: String) -> URL {
+        downloadsDirectory.appendingPathComponent(Self.sanitizedName(id), isDirectory: true)
+    }
+
+    func fileURL(in directory: URL, relativePath: String) -> URL {
+        let trimmed = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let components = trimmed.split(separator: "/").map(String.init)
+        var url = directory
+        for component in components where !component.isEmpty && component != "." && component != ".." {
+            url = url.appendingPathComponent(component)
+        }
+        if components.isEmpty {
+            url = directory.appendingPathComponent("video")
+        }
+        return url
+    }
+
+    func sanitizedFileName(_ raw: String) -> String {
+        Self.sanitizedName(raw)
     }
 }

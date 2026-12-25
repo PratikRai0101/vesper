@@ -138,10 +138,12 @@ public protocol DirectDownloadTransport: AnyObject {
     func pause(itemID: String) async -> DirectDownloadPauseOutcome
     func cancel(itemID: String) async
     func activeTasks() async -> [DirectDownloadActiveTask]
+    func setDestinationResolver(_ resolver: @escaping @Sendable (String) -> DirectDownloadDestination?)
     func invalidate()
 }
 
 public extension DirectDownloadTransport {
+    func setDestinationResolver(_ resolver: @escaping @Sendable (String) -> DirectDownloadDestination?) {}
     func invalidate() {}
 }
 

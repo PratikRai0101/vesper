@@ -1413,6 +1413,25 @@ final class DirectDownloadManagerTests: XCTestCase {
         XCTAssertEqual(store.loadSources(), .unreadable)
     }
 
+
+    func testFallbackDestinationUsesTheItemDownloadDirectory() throws {
+        let downloadsDirectory = try makeDirectory("downloads-fallback")
+        let itemID = "tmdb:141:Old Movie: Extra"
+        let destination = DownloadManager.fallbackDestination(
+            itemID: itemID,
+            downloadsDirectory: downloadsDirectory
+        )
+        XCTAssertEqual(
+            destination.directory,
+            downloadsDirectory.appendingPathComponent(
+                DownloadManager.sanitizedName(itemID),
+                isDirectory: true
+            )
+        )
+        XCTAssertEqual(destination.displayName, "Old Movie: Extra")
+        XCTAssertEqual(destination.itemID, itemID)
+    }
+
     func testProgressAndPersistIntervalsDefaultToTwiceASecondAndEveryFewSeconds() async throws {
         let profileManager = try await makeProfileManager()
         let downloadsDirectory = try makeDirectory("downloads")
