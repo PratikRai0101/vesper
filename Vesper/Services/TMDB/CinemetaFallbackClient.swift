@@ -169,6 +169,9 @@ public struct CinemetaFallbackClient: Sendable {
         ) else {
             return nil
         }
+        // For a film it does not know, Cinemeta answers with nothing but the
+        // ID. That must not replace the name and pictures already known.
+        guard !meta.name.isEmpty, meta.name != meta.id else { return nil }
         return titleDetails(from: meta, kindHint: kind, explicitIMDbID: trimmed)
     }
 
