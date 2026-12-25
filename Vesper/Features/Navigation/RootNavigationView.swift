@@ -213,6 +213,7 @@ struct RootNavigationView: View {
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
+        .presentsPlayer(router: router)
         .sheet(isPresented: $showProfileSwitcher) {
             ProfileSwitcherSheet()
         }

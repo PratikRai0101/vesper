@@ -24,33 +24,6 @@ struct VesperApp: App {
                     guard phase == .active else { return }
                     Task { await container.handleAppBecameActive() }
                 }
-                .fullScreenCover(isPresented: playerPresentedBinding) {
-                    if let controller = container.activePlayerController {
-                        VesperPlayerView(
-                            controller: controller,
-                            onClose: {
-                                Task { await container.dismissActivePlayer() }
-                            },
-                            onPlayNextEpisode: { _ in
-                                Task { await container.playNextEpisode(from: controller) }
-                            }
-                        )
-                        .id(ObjectIdentifier(controller))
-                        .statusBarHidden(true)
-                        .persistentSystemOverlays(.hidden)
-                    }
-                }
         }
-    }
-
-    private var playerPresentedBinding: Binding<Bool> {
-        Binding(
-            get: { container.activePlayerController != nil },
-            set: { isPresented in
-                if !isPresented {
-                    Task { await container.dismissActivePlayer() }
-                }
-            }
-        )
     }
 }

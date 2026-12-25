@@ -7,9 +7,10 @@ struct SubtitleOverlayView: View {
     let controller: PlayerController
     let size: CGSize
     let showsControls: Bool
-
-    private static let textInsetWithControls: CGFloat = 168
-    private static let imageLiftWithControls: CGFloat = 150
+    /// Room the title and the bar take at the bottom while they are visible.
+    var controlsInset: CGFloat = 168
+    /// Width covered by an open panel, so subtitles stay beside it.
+    var trailingInset: CGFloat = 0
 
     var body: some View {
         ZStack {
@@ -28,7 +29,7 @@ struct SubtitleOverlayView: View {
     private func textBubble(_ text: String) -> some View {
         let style = controller.subtitleStyle
         let bottomInset = showsControls
-            ? max(style.bottomMargin, Self.textInsetWithControls)
+            ? max(style.bottomMargin, controlsInset)
             : style.bottomMargin
         return VStack {
             Spacer(minLength: 0)
@@ -50,12 +51,13 @@ struct SubtitleOverlayView: View {
                 .padding(.horizontal, 48)
                 .padding(.bottom, bottomInset)
         }
+        .padding(.trailing, trailingInset)
         .animation(.easeInOut(duration: 0.15), value: showsControls)
     }
 
     private func imageLayer(_ images: [EmbeddedSubtitleImage]) -> some View {
         GeometryReader { geo in
-            let lift = showsControls ? Self.imageLiftWithControls : 0
+            let lift = showsControls ? controlsInset : 0
             ZStack(alignment: .topLeading) {
                 ForEach(Array(images.enumerated()), id: \.offset) { _, item in
                     let rect = imageRect(for: item, in: geo.size)
@@ -106,7 +108,7 @@ struct SubtitleOverlayView: View {
         let scale = min(maxWidth / imageSize.width, maxHeight / imageSize.height, 1)
         let width = imageSize.width * scale
         let height = imageSize.height * scale
-        let inset = controller.subtitleStyle.bottomMargin + (showsControls ? Self.imageLiftWithControls : 0)
+        let inset = controller.subtitleStyle.bottomMargin + (showsControls ? controlsInset : 0)
         return CGRect(
             x: (available.width - width) / 2,
             y: max(0, available.height - height - inset),

@@ -842,8 +842,10 @@ final class AppContainer {
 
     /// Plays the next Episode of the current series Title with the same Stream,
     /// or with the highest-ranked allowed one when that has no such Episode.
-    func playNextEpisode(from controller: PlayerController) async {
-        guard let upcoming = controller.nextEpisode else { return }
+    /// Returns false when no Stream was found.
+    @discardableResult
+    func playNextEpisode(from controller: PlayerController) async -> Bool {
+        guard let upcoming = controller.nextEpisode else { return false }
         let title = controller.title
         let start = await prepareStreamStart(
             title: title,
@@ -851,10 +853,10 @@ final class AppContainer {
             watching: controller.playedStream,
             mode: .autoPlay
         )
-        guard case .autoPlay(let stream, let available) = start.outcome else { return }
+        guard case .autoPlay(let stream, let available) = start.outcome else { return false }
         let following = await followingEpisode(after: upcoming, in: title)
         // The viewer may have closed the player during the search.
-        guard activePlayerController === controller else { return }
+        guard activePlayerController === controller else { return true }
         await startPlayback(
             title: title,
             episode: upcoming,
@@ -864,6 +866,7 @@ final class AppContainer {
             initialSubtitleChoice: controller.manualSubtitleChoice,
             search: start.search
         )
+        return true
     }
 
     private func followingEpisode(after episode: Episode, in title: Title) async -> Episode? {
