@@ -162,14 +162,13 @@ struct VesperLandscapeCard: View {
     var titleLines: Int? = nil
     var isSelected: Bool = false
     var cornerRadius: CGFloat = VesperRadius.card
-    var artworkAspectRatio: CGFloat = VesperTheme.backdropAspectRatio
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .bottom) {
                 VesperArtworkView(url: imageURL, cornerRadius: cornerRadius, placeholderIcon: "photo")
-                    .aspectRatio(artworkAspectRatio, contentMode: .fit)
-                    .frame(width: width, height: width.map { $0 / artworkAspectRatio })
+                    .aspectRatio(VesperTheme.backdropAspectRatio, contentMode: .fit)
+                    .frame(width: width, height: width.map { $0 / VesperTheme.backdropAspectRatio })
                 if let progress {
                     VesperProgressBar(value: progress, height: VesperLayout.progressHeight)
                         .padding(.horizontal, 12)
@@ -271,9 +270,6 @@ struct VesperThreeRow: View {
     var layout: VesperLayoutClass = .landscape
     var showsOthersButton: Bool = true
     var showsEmptyTitleOnly: Bool = false
-    /// The wide, low cards of the landscape boards trim film stills a little.
-    /// Video thumbnails carry text up to their edges and are shown whole.
-    var showsWholePicture: Bool = false
     let onSelect: (VesperThreeItem) -> Void
     var onShowOthers: (() -> Void)? = nil
 
@@ -331,10 +327,7 @@ struct VesperThreeRow: View {
                     width: nil,
                     titleSize: 17,
                     titleWeight: .bold,
-                    isSelected: item.isSelected,
-                    artworkAspectRatio: layout == .landscape && !showsWholePicture
-                        ? 352.0 / 152.0
-                        : VesperTheme.backdropAspectRatio
+                    isSelected: item.isSelected
                 )
                 .overlay(alignment: .topLeading) {
                     if let label = item.accessibilityLabel {

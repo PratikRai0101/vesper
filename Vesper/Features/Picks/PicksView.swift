@@ -115,7 +115,6 @@ struct PicksView: View {
             },
             layout: layout,
             showsOthersButton: pageCount > 1,
-            showsWholePicture: true,
             onSelect: { selectedID = $0.id },
             onShowOthers: {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {

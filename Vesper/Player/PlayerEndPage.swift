@@ -204,9 +204,7 @@ struct PlayerEndPage: View {
                     width: cardWidth,
                     titleSize: 17,
                     titleWeight: .bold,
-                    titleLines: 2,
-                    artworkAspectRatio: metrics.layout == .landscape && !hasVideo
-                        ? 352.0 / 170.0 : 16.0 / 9.0
+                    titleLines: 2
                 )
                 .overlay(alignment: .top) {
                     if openingID == item.id {
