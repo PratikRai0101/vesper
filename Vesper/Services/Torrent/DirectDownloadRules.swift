@@ -220,11 +220,21 @@ public enum DirectDownloadRules {
     // MARK: - Free space
 
     public static func availableDiskBytes(at directory: URL) -> Int64? {
-        let values = try? directory.resourceValues(
-            forKeys: [.volumeAvailableCapacityForImportantUsageKey]
+        // The folder may not exist yet (nothing streamed or downloaded so
+        // far); its nearest existing parent is on the same volume.
+        var folder = directory.standardizedFileURL
+        while !FileManager.default.fileExists(atPath: folder.path), folder.pathComponents.count > 1 {
+            folder.deleteLastPathComponent()
+        }
+        let values = try? folder.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
         )
-        let available = values?.volumeAvailableCapacityForImportantUsage
-        return available.map { Int64(clamping: $0) }
+        // The first figure counts space iPadOS can clear by itself, but it
+        // reads 0 where the system doesn't work it out.
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        return values?.volumeAvailableCapacity.map(Int64.init)
     }
 
     public static func spaceFailureMessage(requiredBytes: Int64, availableBytes: Int64) -> String? {
