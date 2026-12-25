@@ -295,8 +295,16 @@ public struct TMDBClient: Sendable {
 
         let cast = Self.castMembers(from: json["credits"])
         let logoPath = Self.bestLogoPath(from: json["images"])
-        let trailerKey = Self.bestTrailerKey(from: json["videos"])
+        let videos = Self.titleVideos(from: json["videos"])
+        let trailerKey = TrailerPicker.pick(from: videos)?.key
         let seasons = Self.seasonSummaries(from: json["seasons"])
+        let directors = Self.directors(from: json)
+        let writers = Self.writers(from: json["credits"])
+        let collection = Self.collection(from: json["belongs_to_collection"])
+        let companies = Self.creditPeople(from: json["production_companies"])
+        let countries = Self.namedList(from: json["production_countries"], key: "name")
+        let languages = Self.languages(from: json)
+        let lastAirDate = Self.nonEmptyString(json["last_air_date"])
 
         title.logoPath = logoPath
         title.trailerYouTubeKey = trailerKey
@@ -306,7 +314,15 @@ public struct TMDBClient: Sendable {
             cast: cast,
             logoPath: logoPath,
             trailerYouTubeKey: trailerKey,
-            seasons: seasons
+            seasons: seasons,
+            directors: directors,
+            writers: writers,
+            videos: videos,
+            collection: collection,
+            productionCompanies: companies,
+            countries: countries,
+            languages: languages,
+            lastAirDate: lastAirDate
         )
     }
 
@@ -1057,25 +1073,88 @@ public struct TMDBClient: Sendable {
         return sorted.lazy.compactMap { nonEmptyString($0.element["file_path"]) }.first
     }
 
-    private static func bestTrailerKey(from value: Any?) -> String? {
-        guard let videos = value as? [String: Any] else { return nil }
-        let results = dictionaryArray(videos["results"]).filter { video in
-            let site = (video["site"] as? String)?.lowercased()
-            return site == "youtube" && nonEmptyString(video["key"]) != nil
+    private static func titleVideos(from value: Any?) -> [TitleVideo] {
+        guard let videos = value as? [String: Any] else { return [] }
+        return dictionaryArray(videos["results"]).compactMap { video in
+            guard let key = nonEmptyString(video["key"]),
+                  let site = nonEmptyString(video["site"]),
+                  let type = nonEmptyString(video["type"]) else { return nil }
+            return TitleVideo(
+                key: key,
+                name: nonEmptyString(video["name"]),
+                site: site,
+                type: type,
+                official: (video["official"] as? Bool) ?? false,
+                publishedAt: nonEmptyString(video["published_at"])
+            )
         }
-        guard !results.isEmpty else { return nil }
+    }
 
-        let trailers = results.filter {
-            (($0["type"] as? String)?.lowercased()) == "trailer"
+    private static func directors(from json: [String: Any]) -> [CreditPerson] {
+        var people: [CreditPerson] = []
+        for creator in dictionaryArray(json["created_by"]) {
+            guard let name = nonEmptyString(creator["name"]) else { continue }
+            people.append(CreditPerson(id: int(creator["id"]), name: name))
         }
-        let teasers = results.filter {
-            (($0["type"] as? String)?.lowercased()) == "teaser"
+        if people.isEmpty,
+           let credits = json["credits"] as? [String: Any] {
+            for member in dictionaryArray(credits["crew"])
+            where (member["job"] as? String)?.caseInsensitiveCompare("Director") == .orderedSame {
+                guard let name = nonEmptyString(member["name"]) else { continue }
+                people.append(CreditPerson(id: int(member["id"]), name: name))
+            }
         }
-        let preferred = trailers.first(where: { ($0["official"] as? Bool) == true })
-            ?? trailers.first
-            ?? teasers.first
-            ?? results.first
-        return preferred.flatMap { nonEmptyString($0["key"]) }
+        return uniqueCredits(people)
+    }
+
+    private static func writers(from value: Any?) -> [CreditPerson] {
+        guard let credits = value as? [String: Any] else { return [] }
+        let jobs = ["writer", "screenplay", "story", "teleplay", "creator"]
+        let people = dictionaryArray(credits["crew"]).compactMap { member -> CreditPerson? in
+            guard let job = (member["job"] as? String)?.lowercased(), jobs.contains(job),
+                  let name = nonEmptyString(member["name"]) else { return nil }
+            return CreditPerson(id: int(member["id"]), name: name)
+        }
+        return uniqueCredits(people)
+    }
+
+    private static func uniqueCredits(_ people: [CreditPerson]) -> [CreditPerson] {
+        var seen = Set<String>()
+        return people.filter { seen.insert($0.name.lowercased()).inserted }
+    }
+
+    private static func collection(from value: Any?) -> TitleCollection? {
+        guard let dictionary = value as? [String: Any],
+              let id = int(dictionary["id"]),
+              let name = nonEmptyString(dictionary["name"]) else { return nil }
+        return TitleCollection(id: id, name: name)
+    }
+
+    private static func creditPeople(from value: Any?) -> [CreditPerson] {
+        dictionaryArray(value).compactMap { item in
+            guard let name = nonEmptyString(item["name"]) else { return nil }
+            return CreditPerson(id: int(item["id"]), name: name)
+        }
+    }
+
+    private static func namedList(from value: Any?, key: String) -> [String] {
+        dictionaryArray(value).compactMap { nonEmptyString($0[key]) }
+    }
+
+    private static func languages(from json: [String: Any]) -> [String] {
+        let names = dictionaryArray(json["spoken_languages"]).compactMap { language -> String? in
+            nonEmptyString(language["english_name"])
+                ?? nonEmptyString(language["name"])
+        }
+        if !names.isEmpty { return names }
+        if let code = nonEmptyString(json["original_language"]) {
+            let locale = Locale(identifier: "en_US")
+            if let name = locale.localizedString(forLanguageCode: code), !name.isEmpty {
+                return [name.capitalized]
+            }
+            return [code.uppercased()]
+        }
+        return []
     }
 
     private static func seasonSummaries(from value: Any?) -> [SeasonSummary] {

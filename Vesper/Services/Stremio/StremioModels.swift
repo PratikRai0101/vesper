@@ -109,6 +109,9 @@ public struct StremioMeta: Codable, Sendable, Hashable, Identifiable {
     public var cast: [String]
     public var director: [String]
     public var videos: [StremioVideo]
+    public var writer: [String]?
+    public var country: String?
+    public var language: String?
 
     public init(
         id: String,
@@ -124,7 +127,10 @@ public struct StremioMeta: Codable, Sendable, Hashable, Identifiable {
         runtime: String? = nil,
         cast: [String] = [],
         director: [String] = [],
-        videos: [StremioVideo] = []
+        videos: [StremioVideo] = [],
+        writer: [String]? = nil,
+        country: String? = nil,
+        language: String? = nil
     ) {
         self.id = id
         self.type = type
@@ -140,5 +146,8 @@ public struct StremioMeta: Codable, Sendable, Hashable, Identifiable {
         self.cast = cast
         self.director = director
         self.videos = videos
+        self.writer = writer
+        self.country = country
+        self.language = language
     }
 }

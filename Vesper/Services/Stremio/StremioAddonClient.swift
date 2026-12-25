@@ -492,7 +492,10 @@ public struct StremioAddonClient: Sendable {
             runtime: nonEmptyString(dict["runtime"]),
             cast: stringArray(dict["cast"]),
             director: stringArray(dict["director"]),
-            videos: videos
+            videos: videos,
+            writer: stringArray(dict["writer"]).isEmpty ? nil : stringArray(dict["writer"]),
+            country: nonEmptyString(dict["country"]),
+            language: nonEmptyString(dict["language"])
         )
     }
 

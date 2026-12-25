@@ -268,6 +268,10 @@ public struct CinemetaFallbackClient: Sendable {
         let cast = meta.cast.enumerated().map { index, name in
             CastMember(id: index, name: name, order: index)
         }
+        let directors = meta.director.map { CreditPerson(name: $0) }
+        let writers = (meta.writer ?? []).map { CreditPerson(name: $0) }
+        let countries = Self.splitList(meta.country)
+        let languages = Self.splitList(meta.language)
 
         let seasonCounts = Dictionary(
             grouping: meta.videos.compactMap { video -> Int? in
@@ -294,8 +298,22 @@ public struct CinemetaFallbackClient: Sendable {
             cast: cast,
             logoPath: meta.logo?.absoluteString,
             trailerYouTubeKey: nil,
-            seasons: seasons
+            seasons: seasons,
+            directors: directors,
+            writers: writers,
+            countries: countries,
+            languages: languages
         )
+    }
+
+    private static func splitList(_ raw: String?) -> [String] {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return []
+        }
+        return raw
+            .split(whereSeparator: { $0 == "," || $0 == "/" || $0 == "|" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 
     public func episodes(

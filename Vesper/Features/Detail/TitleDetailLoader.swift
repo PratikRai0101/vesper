@@ -328,7 +328,15 @@ final class TitleDetailLoader {
             cast: loaded.cast,
             logoPath: loaded.logoPath,
             trailerYouTubeKey: loaded.trailerYouTubeKey,
-            seasons: loaded.seasons
+            seasons: loaded.seasons,
+            directors: loaded.directors,
+            writers: loaded.writers,
+            videos: loaded.videos,
+            collection: loaded.collection,
+            productionCompanies: loaded.productionCompanies,
+            countries: loaded.countries,
+            languages: loaded.languages,
+            lastAirDate: loaded.lastAirDate
         )
         let changed = details != merged
         details = merged
