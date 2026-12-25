@@ -209,23 +209,40 @@ public final class DownloadManager {
         didMutateDownloads = true
 
         let itemID = "\(titleID):\(episodeID ?? displayName)"
-        if let existing = downloads.first(where: { $0.id == itemID }) {
-            if existing.state == .completed || existing.state == .downloading || existing.state == .queued {
-                return existing
-            }
-            try await resume(id: itemID)
-            let latest = downloads.first(where: { $0.id == itemID }) ?? existing
-            if latest.state == .failed {
-                throw DownloadManagerError.torrentEngineFailure(
-                    latest.errorMessage ?? "Torrent engine error."
-                )
-            }
-            return latest
-        }
-
         let resolvedHash = StreamCacheManager.normalizedInfoHash(infoHash)
             ?? StreamCacheManager.infoHash(fromMagnet: magnetURI)
             ?? "unknown-\(UUID().uuidString.lowercased())"
+        if let existing = downloads.first(where: { $0.id == itemID }) {
+            if existing.state == .completed {
+                return existing
+            }
+            if existing.magnetURI == nil {
+                // Choosing a torrent instead of an unfinished direct Download:
+                // stop the direct transfer and drop its partial files.
+                await clearDirectTransferState(for: itemID, cancelTransport: true)
+                directStore.removeEverything(for: itemID, from: &directSources)
+                wipeDownloadDirectory(forID: itemID)
+                liveTransferStats.removeValue(forKey: itemID)
+            } else if existing.state == .downloading || existing.state == .queued {
+                return existing
+            } else {
+                let sameTorrent = StreamCacheManager.normalizedInfoHash(existing.infoHash) == resolvedHash
+                    && (fileIndex == nil || existing.fileIndex == fileIndex)
+                if sameTorrent {
+                    try await resume(id: itemID)
+                    let latest = downloads.first(where: { $0.id == itemID }) ?? existing
+                    if latest.state == .failed {
+                        throw DownloadManagerError.torrentEngineFailure(
+                            latest.errorMessage ?? "Torrent engine error."
+                        )
+                    }
+                    return latest
+                }
+                await removeTorrentForReplacement(item: existing)
+                wipeDownloadDirectory(forID: itemID)
+            }
+        }
+
         let outputDirectory = downloadDirectory(forID: itemID)
         try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
 

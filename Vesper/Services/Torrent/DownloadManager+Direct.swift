@@ -69,60 +69,109 @@ extension DownloadManager {
         await ensureLoaded()
         didMutateDownloads = true
         let itemID = "\(titleID):\(episodeID ?? displayName)"
+        let newSource = DirectDownloadSource(
+            itemID: itemID,
+            url: url,
+            headers: headers,
+            displayName: displayName,
+            streamTitle: streamTitle,
+            providerID: providerID,
+            quality: quality,
+            expectedSizeBytes: expectedSizeBytes,
+            remembered: remembered
+        )
 
         if let existing = downloads.first(where: { $0.id == itemID }) {
-            switch existing.state {
-            case .completed, .downloading, .queued:
+            if existing.state == .completed {
                 return existing
-            case .paused, .failed:
-                directResolvedAttempts.remove(itemID)
-                directRestartedFresh.remove(itemID)
-                var item = existing
-                item.state = .queued
-                item.errorMessage = nil
-                item.waitingReason = nil
-                item.completedAt = nil
-                if let index = downloads.firstIndex(where: { $0.id == itemID }) {
-                    downloads[index] = item
-                }
-                enqueuingIDs.insert(itemID)
-                do {
-                    try await persist(item)
-                } catch {
-                    enqueuingIDs.remove(itemID)
-                    throw error
-                }
-                enqueuingIDs.remove(itemID)
-                await scheduleQueue()
-                let latest = downloads.first(where: { $0.id == itemID }) ?? item
-                if latest.state == .failed {
-                    throw DownloadManagerError.directDownloadRejected(
-                        latest.errorMessage ?? "Direct Download failed. Try again."
-                    )
-                }
-                return latest
             }
+            if existing.magnetURI == nil,
+               existing.state == .downloading || existing.state == .queued {
+                return existing
+            }
+
+            let existingSource = existing.magnetURI == nil
+                ? (directSources[itemID] ?? storedDirectSource(for: itemID))
+                : nil
+            let sameStream = existing.magnetURI == nil
+                && Self.isSameDirectStream(existingSource, providerID: providerID, streamTitle: streamTitle, quality: quality, url: url)
+            let alreadyDownloaded = sameStream ? existing.downloadedBytes : 0
+            try preflightDirectChoice(
+                url: url,
+                expectedSizeBytes: expectedSizeBytes,
+                alreadyDownloaded: alreadyDownloaded
+            )
+            return try await replaceWithDirectDownload(
+                existing: existing,
+                source: newSource,
+                sameStream: sameStream,
+                displayName: displayName,
+                expectedSizeBytes: expectedSizeBytes
+            )
         }
 
+        try preflightDirectChoice(url: url, expectedSizeBytes: expectedSizeBytes, alreadyDownloaded: 0)
+        return try await createDirectDownload(
+            itemID: itemID,
+            titleID: titleID,
+            episodeID: episodeID,
+            displayName: displayName,
+            source: newSource,
+            expectedSizeBytes: expectedSizeBytes
+        )
+    }
+
+    private func preflightDirectChoice(
+        url: URL,
+        expectedSizeBytes: Int64?,
+        alreadyDownloaded: Int64
+    ) throws {
         if let failure = DirectDownloadRules.preflightError(for: url) {
             throw DownloadManagerError.directDownloadRejected(failure.message)
         }
-        if let expected = expectedSizeBytes, expected > 0,
-           let available = availableDiskSpace(),
+        guard let expected = expectedSizeBytes, expected > 0 else { return }
+        let remaining = max(0, expected - min(max(0, alreadyDownloaded), expected))
+        if let available = availableDiskSpace(),
            let message = DirectDownloadRules.spaceFailureMessage(
-               requiredBytes: expected,
+               requiredBytes: remaining,
                availableBytes: available
            ) {
             throw DownloadManagerError.directDownloadRejected(message)
         }
+    }
 
+    private static func isSameDirectStream(
+        _ source: DirectDownloadSource?,
+        providerID: String?,
+        streamTitle: String?,
+        quality: String?,
+        url: URL
+    ) -> Bool {
+        guard let source else { return false }
+        let sameIdentity = source.providerID == providerID
+            && source.streamTitle == streamTitle
+            && source.quality == quality
+        let hasIdentity = providerID != nil || streamTitle != nil || quality != nil
+        let samePath = source.url.host?.lowercased() == url.host?.lowercased()
+            && source.url.path == url.path
+        return sameIdentity && (hasIdentity || samePath)
+    }
+
+    private func createDirectDownload(
+        itemID: String,
+        titleID: String,
+        episodeID: String?,
+        displayName: String,
+        source: DirectDownloadSource,
+        expectedSizeBytes: Int64?
+    ) async throws -> DownloadItem {
         let directory = downloadDirectory(forID: itemID)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let initialName = DirectDownloadRules.resolvedFileName(
             response: nil,
-            url: url,
+            url: source.url,
             displayName: displayName,
-            streamTitle: streamTitle
+            streamTitle: source.streamTitle
         )
         let item = DownloadItem(
             id: itemID,
@@ -137,17 +186,6 @@ extension DownloadManager {
             downloadedBytes: 0,
             state: .queued,
             createdAt: now()
-        )
-        let source = DirectDownloadSource(
-            itemID: itemID,
-            url: url,
-            headers: headers,
-            displayName: displayName,
-            streamTitle: streamTitle,
-            providerID: providerID,
-            quality: quality,
-            expectedSizeBytes: expectedSizeBytes,
-            remembered: remembered
         )
         directSources[itemID] = source
         directStore.saveSources(directSources)
@@ -171,6 +209,116 @@ extension DownloadManager {
             )
         }
         return latest
+    }
+
+    private func replaceWithDirectDownload(
+        existing: DownloadItem,
+        source: DirectDownloadSource,
+        sameStream: Bool,
+        displayName: String,
+        expectedSizeBytes: Int64?
+    ) async throws -> DownloadItem {
+        let itemID = existing.id
+        if existing.magnetURI != nil {
+            await removeTorrentForReplacement(item: existing)
+            wipeDownloadDirectory(forID: itemID)
+        } else if !sameStream {
+            await clearDirectTransferState(for: itemID, cancelTransport: true)
+            directStore.removeEverything(for: itemID, from: &directSources)
+            wipeDownloadDirectory(forID: itemID)
+        } else {
+            await clearDirectTransferState(for: itemID, cancelTransport: true)
+        }
+        let directory = downloadDirectory(forID: itemID)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let initialName = DirectDownloadRules.resolvedFileName(
+            response: nil,
+            url: source.url,
+            displayName: displayName,
+            streamTitle: source.streamTitle
+        )
+        var item = existing
+        item.displayName = displayName
+        item.infoHash = nil
+        item.magnetURI = nil
+        item.fileIndex = nil
+        item.outputPath = directory.appendingPathComponent(initialName).path
+        if !sameStream || existing.magnetURI != nil {
+            item.downloadedBytes = 0
+            item.totalBytes = expectedSizeBytes ?? 0
+            directStore.removeResumeData(for: itemID)
+        } else if let expected = expectedSizeBytes {
+            item.totalBytes = expected
+        }
+        item.state = .queued
+        item.errorMessage = nil
+        item.waitingReason = nil
+        item.completedAt = nil
+        directSources[itemID] = source
+        directStore.saveSources(directSources)
+        directResolvedAttempts.remove(itemID)
+        directRestartedFresh.remove(itemID)
+        directTransport.registerDestination(destination(for: source, itemID: itemID))
+        enqueuingIDs.insert(itemID)
+        do {
+            try await persist(item)
+        } catch {
+            enqueuingIDs.remove(itemID)
+            throw error
+        }
+        enqueuingIDs.remove(itemID)
+        await scheduleQueue()
+        let latest = downloads.first(where: { $0.id == itemID }) ?? item
+        if latest.state == .failed {
+            throw DownloadManagerError.directDownloadRejected(
+                latest.errorMessage ?? "Direct Download failed. Try again."
+            )
+        }
+        return latest
+    }
+
+    func storedDirectSource(for itemID: String) -> DirectDownloadSource? {
+        directStore.loadSources()[itemID]
+    }
+
+    func wipeDownloadDirectory(forID itemID: String) {
+        let directory = downloadDirectory(forID: itemID)
+        if FileManager.default.fileExists(atPath: directory.path) {
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    func clearDirectTransferState(for itemID: String, cancelTransport: Bool) async {
+        directActiveIDs.remove(itemID)
+        cancelDirectProgressTasks(itemID)
+        directPendingProgress.removeValue(forKey: itemID)
+        directSpeedSamples.removeValue(forKey: itemID)
+        directSpaceCheckedTotals.removeValue(forKey: itemID)
+        liveTransferStats.removeValue(forKey: itemID)
+        directResolvedAttempts.remove(itemID)
+        directRestartedFresh.remove(itemID)
+        if cancelTransport {
+            await directTransport.cancel(itemID: itemID)
+            directTransport.unregisterDestination(itemID: itemID)
+        }
+    }
+
+    func removeTorrentForReplacement(item: DownloadItem) async {
+        let itemID = item.id
+        if let torrentID = torrentIDsByDownloadID[itemID] {
+            try? await torrentEngine.remove(torrentID: torrentID, deleteFiles: true)
+            torrentIDsByDownloadID.removeValue(forKey: itemID)
+            downloadIDsByTorrentID.removeValue(forKey: torrentID)
+            liveTransferStats.removeValue(forKey: itemID)
+        } else if let hash = StreamCacheManager.normalizedInfoHash(item.infoHash),
+                  let managed = try? await torrentEngine.list() {
+            for existing in managed where
+                existing.infoHash.lowercased() == hash
+                    && matchesDownloadFolder(existing.outputFolder, item: item, id: itemID) {
+                try? await torrentEngine.remove(torrentID: existing.id, deleteFiles: true)
+            }
+        }
+        liveTransferStats.removeValue(forKey: itemID)
     }
 
     // MARK: - Starting and resuming
