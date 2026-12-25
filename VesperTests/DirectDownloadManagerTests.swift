@@ -104,18 +104,17 @@ final class DirectDownloadManagerTests: XCTestCase {
             titleID: "tmdb:10",
             displayName: "Movie"
         )
-        await transport.emitProgress(
-            itemID: item.id,
-            downloadedBytes: 1_000,
-            totalBytes: 10_000,
-            timestamp: Date()
-        )
-        await transport.emitProgress(
-            itemID: item.id,
-            downloadedBytes: 4_000,
-            totalBytes: 10_000,
-            timestamp: Date().addingTimeInterval(0.05)
-        )
+        let start = Date()
+        // 4,000 bytes in two seconds, with a report 50 ms after the first that
+        // must not be read as 40,000 bytes a second.
+        for (bytes, seconds) in [(Int64(1_000), 0.0), (3_000, 0.05), (4_000, 2.0)] {
+            await transport.emitProgress(
+                itemID: item.id,
+                downloadedBytes: bytes,
+                totalBytes: 10_000,
+                timestamp: start.addingTimeInterval(seconds)
+            )
+        }
         let progressed = await waitUntil {
             manager.downloads.first(where: { $0.id == item.id })?.downloadedBytes == 4_000
         }
@@ -123,7 +122,8 @@ final class DirectDownloadManagerTests: XCTestCase {
         let live = try XCTUnwrap(manager.downloads.first(where: { $0.id == item.id }))
         XCTAssertEqual(live.totalBytes, 10_000)
         XCTAssertNotNil(manager.liveTransferStats[item.id])
-        XCTAssertGreaterThan(manager.liveTransferStats[item.id]?.downloadSpeedBps ?? 0, 0)
+        let speed = try XCTUnwrap(manager.liveTransferStats[item.id]?.downloadSpeedBps)
+        XCTAssertTrue((1_500...2_000).contains(speed), "\(speed) bytes a second")
         let persisted = await waitUntil {
             profileManager.downloads.first(where: { $0.id == item.id })?.downloadedBytes == 4_000
         }
