@@ -23,6 +23,7 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
     private var nextTaskID = 0
     private var _startError: Error?
     private var _pauseHandler: ((String, DirectDownloadActiveTask?) -> DirectDownloadPauseOutcome)?
+    private var _activeTasksHook: (@Sendable () -> Void)?
 
     var startError: Error? {
         get { lock.lock(); defer { lock.unlock() }; return _startError }
@@ -33,6 +34,12 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
     var pauseHandler: ((String, DirectDownloadActiveTask?) -> DirectDownloadPauseOutcome)? {
         get { lock.lock(); defer { lock.unlock() }; return _pauseHandler }
         set { lock.lock(); _pauseHandler = newValue; lock.unlock() }
+    }
+
+    /// Runs once after the next `activeTasks()` call returns its snapshot.
+    var activeTasksHook: (@Sendable () -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _activeTasksHook }
+        set { lock.lock(); _activeTasksHook = newValue; lock.unlock() }
     }
 
     var eventHandler: DirectDownloadEventHandler? {
@@ -133,7 +140,10 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
         lock.lock()
         activeTasksCalls += 1
         let tasks = Array(running.values)
+        let hook = _activeTasksHook
+        _activeTasksHook = nil
         lock.unlock()
+        hook?()
         return tasks
     }
 
@@ -227,7 +237,9 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
         itemID: String,
         taskID: Int? = nil,
         reason: DirectDownloadFailureReason,
-        wasResume: Bool = false
+        wasResume: Bool = false,
+        resumeData: Data? = nil,
+        isTransient: Bool = false
     ) async {
         lock.lock()
         let currentHandler = handler
@@ -240,7 +252,9 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
             itemID: itemID,
             taskID: resolvedTaskID,
             reason: reason,
-            wasResume: wasResume
+            wasResume: wasResume,
+            resumeData: resumeData,
+            isTransient: isTransient
         ))
     }
 }

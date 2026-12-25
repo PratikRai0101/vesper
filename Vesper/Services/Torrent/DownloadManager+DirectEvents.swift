@@ -21,27 +21,41 @@ extension DownloadManager {
                 fileURL: fileURL,
                 totalBytes: totalBytes
             )
-        case .failed(let itemID, let taskID, let reason, let wasResume):
+        case .failed(let itemID, let taskID, let reason, let wasResume, let resumeData, let isTransient):
             guard acceptFailureTask(itemID: itemID, taskID: taskID) else { return }
-            await handleDirectFailure(itemID: itemID, reason: reason, wasResume: wasResume)
+            await handleDirectFailure(
+                itemID: itemID,
+                reason: reason,
+                wasResume: wasResume,
+                resumeData: resumeData,
+                isTransient: isTransient
+            )
         }
     }
 
     private func acceptProgressTask(itemID: String, taskID: Int) -> Bool {
-        guard directActiveIDs.contains(itemID) else { return false }
         if let current = directCurrentTaskIDs[itemID] {
             return current == taskID
         }
-        // An event can race the return value of `start`; adopt the first one.
+        guard let item = downloads.first(where: { $0.id == itemID }) else { return false }
+        guard directActiveIDs.contains(itemID) || item.state == .downloading || item.state == .queued else {
+            return false
+        }
+        // An event can race `start` returning or arrive before restore adopts it.
         directCurrentTaskIDs[itemID] = taskID
         return true
     }
 
     private func acceptFailureTask(itemID: String, taskID: Int) -> Bool {
-        guard let current = directCurrentTaskIDs[itemID] else {
-            return directActiveIDs.contains(itemID)
+        if let current = directCurrentTaskIDs[itemID] {
+            return current == taskID
         }
-        return current == taskID
+        guard let item = downloads.first(where: { $0.id == itemID }) else { return false }
+        guard directActiveIDs.contains(itemID) || item.state == .downloading || item.state == .queued else {
+            return false
+        }
+        directCurrentTaskIDs[itemID] = taskID
+        return true
     }
 
     private func handleDirectFinishedEvent(
@@ -74,6 +88,12 @@ extension DownloadManager {
         guard directActiveIDs.contains(itemID),
               let index = downloads.firstIndex(where: { $0.id == itemID }),
               downloads[index].state == .downloading else { return }
+
+        let retryBaseline = directRetryBaselineBytes[itemID] ?? 0
+        if downloadedBytes > retryBaseline {
+            directRetryBaselineBytes[itemID] = downloadedBytes
+            directRetryAttempts[itemID] = 0
+        }
 
         if let totalBytes, totalBytes > 0,
            directSpaceCheckedTotals[itemID] != totalBytes {
@@ -189,6 +209,8 @@ extension DownloadManager {
         directPublishTasks.removeValue(forKey: itemID)
         directPersistTasks[itemID]?.cancel()
         directPersistTasks.removeValue(forKey: itemID)
+        directRetryTasks[itemID]?.cancel()
+        directRetryTasks.removeValue(forKey: itemID)
     }
 
     private func handleDirectFinished(
@@ -204,6 +226,7 @@ extension DownloadManager {
         directSpaceCheckedTotals.removeValue(forKey: itemID)
         directResolvedAttempts.remove(itemID)
         directRestartedFresh.remove(itemID)
+        resetDirectRetryState(for: itemID)
         directTransport.unregisterDestination(itemID: itemID)
         directStore.removeEverything(for: itemID, from: &directSources)
 
@@ -244,7 +267,9 @@ extension DownloadManager {
     private func handleDirectFailure(
         itemID: String,
         reason: DirectDownloadFailureReason,
-        wasResume: Bool
+        wasResume: Bool,
+        resumeData: Data?,
+        isTransient: Bool
     ) async {
         guard let index = downloads.firstIndex(where: { $0.id == itemID }),
               downloads[index].state == .downloading else { return }
@@ -254,6 +279,9 @@ extension DownloadManager {
         directPendingProgress.removeValue(forKey: itemID)
         directSpeedSamples.removeValue(forKey: itemID)
         liveTransferStats.removeValue(forKey: itemID)
+        if let resumeData, !resumeData.isEmpty {
+            directStore.writeResumeData(resumeData, for: itemID)
+        }
 
         if reason.isExpiredLink {
             directStore.removeResumeData(for: itemID)
@@ -283,11 +311,31 @@ extension DownloadManager {
             return
         }
 
+        if isTransient {
+            let retries = directRetryAttempts[itemID] ?? 0
+            if retries < 5 {
+                let attempt = retries + 1
+                directRetryAttempts[itemID] = attempt
+                if directRetryBaselineBytes[itemID] == nil,
+                   let current = downloads.first(where: { $0.id == itemID }) {
+                    directRetryBaselineBytes[itemID] = current.downloadedBytes
+                }
+                scheduleDirectRetry(itemID: itemID, attempt: attempt)
+                return
+            }
+            directRetryAttempts.removeValue(forKey: itemID)
+            directRetryBaselineBytes.removeValue(forKey: itemID)
+            await failDirectItem(id: itemID, message: reason.message, removeSource: false)
+            await scheduleQueue()
+            return
+        }
+
         if reason.isResumeFailure || (wasResume && !reason.isExpiredLink) {
             if case .wire = reason {
                 // A refused body or playlist will not improve by starting over.
             } else if !directRestartedFresh.contains(itemID) {
                 directRestartedFresh.insert(itemID)
+                resetDirectRetryState(for: itemID)
                 directStore.removeResumeData(for: itemID)
                 directTransport.unregisterDestination(itemID: itemID)
                 await restartDirectFresh(id: itemID)
@@ -298,6 +346,43 @@ extension DownloadManager {
 
         await failDirectItem(id: itemID, message: reason.message, removeSource: false)
         await scheduleQueue()
+    }
+
+    private func scheduleDirectRetry(itemID: String, attempt: Int) {
+        directRetryTasks[itemID]?.cancel()
+        let exponent = max(0, attempt - 1)
+        let delay = min(60, directRetryBaseDelay * pow(2.0, Double(exponent)))
+        directRetryTasks[itemID] = Task { [weak self] in
+            let nanoseconds = UInt64(max(0.001, delay) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled else { return }
+            await self?.performDirectRetry(itemID: itemID)
+        }
+    }
+
+    private func performDirectRetry(itemID: String) async {
+        directRetryTasks[itemID] = nil
+        guard let item = downloads.first(where: { $0.id == itemID }),
+              item.state == .downloading else { return }
+        guard let source = directSources[itemID] ?? storedDirectSource(for: itemID) else {
+            await failDirectItem(
+                id: itemID,
+                message: "The Download source is missing. Tap Try again to look for the Stream again.",
+                removeSource: false
+            )
+            await scheduleQueue()
+            return
+        }
+        let resumeData = directStore.resumeData(for: itemID)
+        if resumeData == nil {
+            directRetryBaselineBytes[itemID] = 0
+        }
+        await launchDirectTask(
+            itemID: itemID,
+            source: source,
+            resumeData: resumeData,
+            resetDownloadedBytes: resumeData == nil
+        )
     }
 
     private func restartDirectFresh(id: String) async {
@@ -330,6 +415,7 @@ extension DownloadManager {
         directSpaceCheckedTotals.removeValue(forKey: id)
         liveTransferStats.removeValue(forKey: id)
         directTransport.unregisterDestination(itemID: id)
+        resetDirectRetryState(for: id)
         if removeSource {
             directStore.removeEverything(for: id, from: &directSources)
         }
@@ -371,7 +457,15 @@ extension DownloadManager {
         }
         var activeByID: [String: DirectDownloadActiveTask] = [:]
         if hasUnfinishedDirect {
-            for task in await directTransport.activeTasks() where task.state.isActive {
+            var tasks = await directTransport.activeTasks()
+            if directRestoreDrainDelay > 0 {
+                // The first session creation can deliver cancellation/completion
+                // events with resume data; let them run before starting from zero.
+                let nanoseconds = UInt64(directRestoreDrainDelay * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanoseconds)
+                tasks = await directTransport.activeTasks()
+            }
+            for task in tasks where task.state.isActive {
                 activeByID[task.itemID] = task
             }
         }
@@ -382,6 +476,9 @@ extension DownloadManager {
             if item.magnetURI == nil {
                 switch item.state {
                 case .downloading, .queued:
+                    if directRetryTasks[item.id] != nil {
+                        break
+                    }
                     if let task = activeByID[item.id] {
                         var updated = item
                         updated.state = .downloading

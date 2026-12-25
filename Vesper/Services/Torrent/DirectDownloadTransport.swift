@@ -106,13 +106,20 @@ public enum DirectDownloadEvent: Sendable {
         timestamp: Date
     )
     case finished(itemID: String, taskID: Int, fileURL: URL, totalBytes: Int64)
-    case failed(itemID: String, taskID: Int, reason: DirectDownloadFailureReason, wasResume: Bool)
+    case failed(
+        itemID: String,
+        taskID: Int,
+        reason: DirectDownloadFailureReason,
+        wasResume: Bool,
+        resumeData: Data?,
+        isTransient: Bool
+    )
 
     var itemID: String {
         switch self {
         case .progress(let itemID, _, _, _, _),
              .finished(let itemID, _, _, _),
-             .failed(let itemID, _, _, _):
+             .failed(let itemID, _, _, _, _, _):
             return itemID
         }
     }

@@ -79,6 +79,8 @@ public final class DownloadManager {
     @ObservationIgnored let availableDiskSpace: () -> Int64?
     @ObservationIgnored let directProgressInterval: TimeInterval
     @ObservationIgnored let directPersistInterval: TimeInterval
+    @ObservationIgnored let directRetryBaseDelay: TimeInterval
+    @ObservationIgnored let directRestoreDrainDelay: TimeInterval
     @ObservationIgnored let now: () -> Date
     @ObservationIgnored let directTransport: DirectDownloadTransport
     @ObservationIgnored let directStore: DirectDownloadStore
@@ -105,6 +107,9 @@ public final class DownloadManager {
     @ObservationIgnored var directLastPersisted: [String: Date] = [:]
     @ObservationIgnored var directPublishTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var directPersistTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var directRetryTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var directRetryAttempts: [String: Int] = [:]
+    @ObservationIgnored var directRetryBaselineBytes: [String: Int64] = [:]
 
     /// Filled by `AppContainer` so an expired or missing direct source can be
     /// looked for again with the existing Stream search.
@@ -139,6 +144,8 @@ public final class DownloadManager {
         availableDiskSpace: (() -> Int64?)? = nil,
         directProgressInterval: TimeInterval = 0.5,
         directPersistInterval: TimeInterval = 3.0,
+        directRetryBaseDelay: TimeInterval = 1.0,
+        directRestoreDrainDelay: TimeInterval = 0.4,
         now: @escaping () -> Date = Date.init
     ) {
         self.profileManager = profileManager
@@ -158,6 +165,8 @@ public final class DownloadManager {
         }
         self.directProgressInterval = max(0.01, directProgressInterval)
         self.directPersistInterval = max(0.05, directPersistInterval)
+        self.directRetryBaseDelay = max(0.001, directRetryBaseDelay)
+        self.directRestoreDrainDelay = max(0, directRestoreDrainDelay)
         self.now = now
         if profileManager.isBootstrapped {
             self.downloads = profileManager.downloads

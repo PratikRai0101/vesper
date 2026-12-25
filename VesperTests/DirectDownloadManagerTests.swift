@@ -41,7 +41,9 @@ final class DirectDownloadManagerTests: XCTestCase {
         availableDiskSpace: (() -> Int64?)? = nil,
         pollInterval: TimeInterval = 1.0,
         progressInterval: TimeInterval = 0.01,
-        persistInterval: TimeInterval = 0.05
+        persistInterval: TimeInterval = 0.05,
+        retryBaseDelay: TimeInterval = 0.01,
+        restoreDrainDelay: TimeInterval = 0.02
     ) -> DownloadManager {
         DownloadManager(
             profileManager: profileManager,
@@ -56,7 +58,9 @@ final class DirectDownloadManagerTests: XCTestCase {
             pollInterval: pollInterval,
             availableDiskSpace: availableDiskSpace,
             directProgressInterval: progressInterval,
-            directPersistInterval: persistInterval
+            directPersistInterval: persistInterval,
+            directRetryBaseDelay: retryBaseDelay,
+            directRestoreDrainDelay: restoreDrainDelay
         )
     }
 
@@ -1194,6 +1198,160 @@ final class DirectDownloadManagerTests: XCTestCase {
         XCTAssertTrue(transport.cancelledItemIDs.contains(item.id), "The newer task must be cancelled")
         XCTAssertTrue(transport.currentActiveTasks.isEmpty)
         XCTAssertEqual(transport.startCalls.count, 2)
+    }
+
+
+    func testTransientCancellationWritesResumeDataAndRetriesAutomatically() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/movie")!,
+            titleID: "tmdb:120",
+            displayName: "Movie"
+        )
+        await transport.emitProgress(itemID: item.id, downloadedBytes: 300, totalBytes: 1_000)
+        _ = await waitUntil { manager.downloads.first?.downloadedBytes == 300 }
+        let resume = Data("system-cancel-resume-data".utf8)
+        await transport.fail(
+            itemID: item.id,
+            reason: .network("The Download was interrupted. Try again."),
+            wasResume: false,
+            resumeData: resume,
+            isTransient: true
+        )
+        let retried = await waitUntil { transport.startCalls.count == 2 }
+        XCTAssertTrue(retried)
+        let store = DirectDownloadStore(downloadsDirectory: downloadsDirectory)
+        XCTAssertEqual(store.resumeData(for: item.id), resume)
+        let call = try XCTUnwrap(transport.startCalls.last)
+        XCTAssertEqual(call.resumeData, resume)
+        XCTAssertEqual(manager.downloads.first?.state, .downloading)
+        XCTAssertNil(manager.downloads.first?.errorMessage)
+        await transport.emitProgress(itemID: item.id, downloadedBytes: 600, totalBytes: 1_000)
+        _ = await waitUntil { manager.downloads.first?.downloadedBytes == 600 }
+        XCTAssertEqual(manager.directRetryAttempts[item.id], 0)
+        await transport.complete(itemID: item.id, data: Data("done".utf8), fileName: "Movie.mkv")
+        let completed = await waitUntil { manager.downloads.first?.state == .completed }
+        XCTAssertTrue(completed)
+        XCTAssertNil(store.resumeData(for: item.id))
+    }
+
+    func testTransientFailuresRetryFiveTimesThenFailAndTryAgainContinuesFromResumeData() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport,
+            retryBaseDelay: 0.005
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/movie")!,
+            titleID: "tmdb:121",
+            displayName: "Movie"
+        )
+        await transport.emitProgress(itemID: item.id, downloadedBytes: 100, totalBytes: 1_000)
+        _ = await waitUntil { manager.downloads.first?.downloadedBytes == 100 }
+        let store = DirectDownloadStore(downloadsDirectory: downloadsDirectory)
+        var lastResume = Data()
+        for attempt in 1...6 {
+            let currentTaskID = try XCTUnwrap(transport.startCalls.last?.taskID)
+            lastResume = Data("resume-\(attempt)".utf8)
+            await transport.fail(
+                itemID: item.id,
+                taskID: currentTaskID,
+                reason: .network("The network connection was lost. Try again."),
+                wasResume: attempt > 1,
+                resumeData: lastResume,
+                isTransient: true
+            )
+            if attempt < 6 {
+                let nextStarted = await waitUntil { transport.startCalls.count == attempt + 1 }
+                XCTAssertTrue(nextStarted, "Transient failure \(attempt) should retry")
+                XCTAssertEqual(transport.startCalls.last?.resumeData, lastResume)
+                XCTAssertEqual(manager.downloads.first?.state, .downloading)
+                XCTAssertNil(manager.downloads.first?.errorMessage)
+            }
+        }
+        let failed = await waitUntil { manager.downloads.first?.state == .failed }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(transport.startCalls.count, 6)
+        XCTAssertTrue(
+            manager.downloads.first?.errorMessage?.localizedCaseInsensitiveContains("network connection was lost") == true
+        )
+        XCTAssertEqual(store.resumeData(for: item.id), lastResume)
+
+        try await manager.resume(id: item.id)
+        let retried = await waitUntil { transport.startCalls.count == 7 }
+        XCTAssertTrue(retried)
+        XCTAssertEqual(transport.startCalls.last?.resumeData, lastResume)
+        let currentTaskID = try XCTUnwrap(transport.startCalls.last?.taskID)
+        await transport.complete(
+            itemID: item.id,
+            taskID: currentTaskID,
+            data: Data("finished".utf8),
+            fileName: "Movie.mkv"
+        )
+        let completed = await waitUntil { manager.downloads.first?.state == .completed }
+        XCTAssertTrue(completed)
+    }
+
+    func testRestoreWaitsForArrivingResumeEventBeforeStartingFromZero() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let firstTransport = FakeDirectDownloadTransport()
+        let first = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: firstTransport
+        )
+        let item = try await first.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/movie")!,
+            titleID: "tmdb:122",
+            displayName: "Movie"
+        )
+        let resume = Data("arrived-during-restore".utf8)
+
+        let secondTransport = FakeDirectDownloadTransport()
+        secondTransport.activeTasksHook = {
+            Task {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+                await secondTransport.fail(
+                    itemID: item.id,
+                    taskID: 900,
+                    reason: .network("The network connection was lost. Try again."),
+                    wasResume: false,
+                    resumeData: resume,
+                    isTransient: true
+                )
+            }
+        }
+        let second = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: secondTransport,
+            retryBaseDelay: 0.05,
+            restoreDrainDelay: 0.05
+        )
+        await second.refresh()
+        XCTAssertEqual(
+            secondTransport.startCalls.count,
+            0,
+            "Restore must wait for the arriving event instead of starting from zero"
+        )
+        let retried = await waitUntil(timeout: 2) { secondTransport.startCalls.count == 1 }
+        XCTAssertTrue(retried)
+        XCTAssertEqual(secondTransport.startCalls.first?.resumeData, resume)
+        let store = DirectDownloadStore(downloadsDirectory: downloadsDirectory)
+        XCTAssertEqual(store.resumeData(for: item.id), resume)
+        XCTAssertEqual(second.downloads.first?.state, .downloading)
     }
 
     func testProgressAndPersistIntervalsDefaultToTwiceASecondAndEveryFewSeconds() async throws {

@@ -347,7 +347,9 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
                 itemID: itemID,
                 taskID: taskID,
                 reason: .network("The Download's destination is unavailable."),
-                wasResume: false
+                wasResume: false,
+                resumeData: nil,
+                isTransient: false
             ))
             return
         }
@@ -365,7 +367,9 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
                 itemID: itemID,
                 taskID: taskID,
                 reason: .wire(failure),
-                wasResume: wasStartedWithResume(taskID: taskID)
+                wasResume: wasStartedWithResume(taskID: taskID),
+                resumeData: nil,
+                isTransient: false
             ))
             return
         }
@@ -375,7 +379,9 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
                 itemID: itemID,
                 taskID: taskID,
                 reason: .wire(failure),
-                wasResume: wasStartedWithResume(taskID: taskID)
+                wasResume: wasStartedWithResume(taskID: taskID),
+                resumeData: nil,
+                isTransient: false
             ))
             return
         }
@@ -403,7 +409,9 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
                 itemID: itemID,
                 taskID: taskID,
                 reason: .network("Could not save the downloaded file. Check free space and try again."),
-                wasResume: false
+                wasResume: false,
+                resumeData: nil,
+                isTransient: false
             ))
             return
         }
@@ -432,19 +440,25 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         guard let itemID, !pausing, !cancelled, !failed, !finished else { return }
 
         if let error {
-            if wasResumed {
+            let resumeData = (error as NSError).userInfo["NSURLSessionDownloadTaskResumeData"] as? Data
+            let transient = Self.isTransient(error)
+            if wasResumed && !transient {
                 emit(.failed(
                     itemID: itemID,
                     taskID: taskID,
                     reason: .resumeFailed(Self.plainMessage(for: error)),
-                    wasResume: true
+                    wasResume: true,
+                    resumeData: resumeData,
+                    isTransient: false
                 ))
             } else {
                 emit(.failed(
                     itemID: itemID,
                     taskID: taskID,
                     reason: .network(Self.plainMessage(for: error)),
-                    wasResume: false
+                    wasResume: wasResumed,
+                    resumeData: resumeData,
+                    isTransient: transient
                 ))
             }
             return
@@ -453,7 +467,9 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
             itemID: itemID,
             taskID: taskID,
             reason: .network("The Download finished without a file. Try again."),
-            wasResume: false
+            wasResume: false,
+            resumeData: nil,
+            isTransient: false
         ))
     }
 
@@ -480,7 +496,14 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         failedTaskIDs.insert(taskID)
         let wasResumed = startedWithResume.contains(taskID)
         lock.unlock()
-        emit(.failed(itemID: itemID, taskID: taskID, reason: .wire(failure), wasResume: wasResumed))
+        emit(.failed(
+            itemID: itemID,
+            taskID: taskID,
+            reason: .wire(failure),
+            wasResume: wasResumed,
+            resumeData: nil,
+            isTransient: false
+        ))
         task.cancel()
     }
 
@@ -509,6 +532,23 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         lock.lock()
         defer { lock.unlock() }
         return destinations[itemID]
+    }
+
+    static func isTransient(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .networkConnectionLost,
+             .timedOut,
+             .notConnectedToInternet,
+             .cannotConnectToHost,
+             .cannotFindHost,
+             .dnsLookupFailed,
+             .cancelled,
+             .backgroundSessionWasDisconnected:
+            return true
+        default:
+            return false
+        }
     }
 
     static func plainMessage(for error: Error) -> String {

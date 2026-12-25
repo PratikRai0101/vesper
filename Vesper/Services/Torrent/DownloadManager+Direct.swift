@@ -192,6 +192,7 @@ extension DownloadManager {
         directStore.removeResumeData(for: itemID)
         directResolvedAttempts.remove(itemID)
         directRestartedFresh.remove(itemID)
+        resetDirectRetryState(for: itemID)
         directTransport.registerDestination(destination(for: source, itemID: itemID))
         enqueuingIDs.insert(itemID)
         do {
@@ -258,6 +259,7 @@ extension DownloadManager {
         directStore.saveSources(directSources)
         directResolvedAttempts.remove(itemID)
         directRestartedFresh.remove(itemID)
+        resetDirectRetryState(for: itemID)
         directTransport.registerDestination(destination(for: source, itemID: itemID))
         enqueuingIDs.insert(itemID)
         do {
@@ -298,10 +300,18 @@ extension DownloadManager {
         liveTransferStats.removeValue(forKey: itemID)
         directResolvedAttempts.remove(itemID)
         directRestartedFresh.remove(itemID)
+        resetDirectRetryState(for: itemID)
         if cancelTransport {
             await directTransport.cancel(itemID: itemID)
             directTransport.unregisterDestination(itemID: itemID)
         }
+    }
+
+    func resetDirectRetryState(for itemID: String) {
+        directRetryTasks[itemID]?.cancel()
+        directRetryTasks.removeValue(forKey: itemID)
+        directRetryAttempts.removeValue(forKey: itemID)
+        directRetryBaselineBytes.removeValue(forKey: itemID)
     }
 
     func removeTorrentForReplacement(item: DownloadItem) async {
@@ -400,6 +410,12 @@ extension DownloadManager {
             item.totalBytes = source.expectedSizeBytes ?? 0
         } else if item.totalBytes == 0, let expected = source.expectedSizeBytes {
             item.totalBytes = expected
+        }
+        if resumeData == nil, resetDownloadedBytes {
+            directRetryAttempts[itemID] = 0
+            directRetryBaselineBytes[itemID] = 0
+        } else if directRetryBaselineBytes[itemID] == nil {
+            directRetryBaselineBytes[itemID] = item.downloadedBytes
         }
         item.state = .downloading
         item.errorMessage = nil
@@ -506,6 +522,9 @@ extension DownloadManager {
         directResolvedAttempts.remove(id)
         directRestartedFresh.remove(id)
         directPendingProgress.removeValue(forKey: id)
+        cancelDirectProgressTasks(id)
+        resetDirectRetryState(for: id)
+        directRetryBaselineBytes[id] = item.downloadedBytes
         item.state = .queued
         item.errorMessage = nil
         item.waitingReason = nil
@@ -527,5 +546,6 @@ extension DownloadManager {
         directStore.removeEverything(for: id, from: &directSources)
         directResolvedAttempts.remove(id)
         directRestartedFresh.remove(id)
+        resetDirectRetryState(for: id)
     }
 }
