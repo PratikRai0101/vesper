@@ -13,6 +13,9 @@ struct StreamPickerContext: Identifiable, Hashable {
     let purpose: StreamPickerPurpose
     var initialMessage: String? = nil
     var fromBeginning = false
+    /// Play was pressed and failed only because the VPN-only rule blocks
+    /// every torrent; once the VPN is on it starts by itself.
+    var resumesPlaybackOnVPN = false
 }
 
 struct PendingPlayback {
