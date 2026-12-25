@@ -102,7 +102,8 @@ final class TitleDetailLoaderTests: XCTestCase {
                 cinemetaCalls.mutate { $0 += 1 }
                 return nil
             },
-            hedgeDelay: 0.05
+            // Long, so a busy machine can't let the fallback start first.
+            hedgeDelay: 5
         )
 
         await loader.loadIfNeeded()

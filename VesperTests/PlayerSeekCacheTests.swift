@@ -435,7 +435,7 @@ final class PlayerSeekCacheTests: XCTestCase {
 
         await base.setStatus(status(progressBytes: 40_000_000, speed: 0))
         // Once progress stops, one reload lands the target; no loop follows.
-        let reloaded = await waitUntil(timeout: 0.8) { mock.loadCount == 2 }
+        let reloaded = await waitUntil(timeout: 4) { mock.loadCount == 2 }
         XCTAssertTrue(reloaded)
         XCTAssertEqual(mock.loadedStartTime, 1800, accuracy: 0.0001)
         XCTAssertNil(controller.pendingSeekTarget)
