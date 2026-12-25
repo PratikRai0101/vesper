@@ -69,6 +69,8 @@ final class AppRouter {
     var path: [AppRoute] = []
     /// Tapping the active tab bumps this so that page scrolls back to the top.
     private(set) var scrollToTopSignal = 0
+    /// True while Home's long-press menu covers the page so the chrome dims.
+    var modalOverlayActive = false
 
     // @inline(never): see BackgroundDownloadKeepAlive.init for why.
     @inline(never)
@@ -159,9 +161,20 @@ struct RootNavigationView: View {
                             }
                     }
 
-                    if router.showsTopBar {
-                        RootTopBarView()
-                            .padding(.top, VesperLayout.topBarTop)
+                    if router.showsTopBar, container.profileManager.activeProfile != nil {
+                        dimmedForModal {
+                            RootHeaderView(
+                                layout: layout,
+                                isMenuOpen: showAccountMenu,
+                                activeProfile: container.profileManager.activeProfile,
+                                onProfile: {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        showAccountMenu.toggle()
+                                    }
+                                }
+                            )
+                        }
+                        .zIndex(3)
                     }
 
                     if showAccountMenu {
@@ -171,13 +184,6 @@ struct RootNavigationView: View {
                             .onTapGesture { closeAccountMenu() }
                             .transition(.opacity)
                             .zIndex(1)
-                    }
-
-                    if router.showsTopBar, container.profileManager.activeProfile != nil {
-                        profileButton
-                            .padding(.top, 26)
-                            .padding(.trailing, layout == .compact ? 16 : 32)
-                            .zIndex(2)
                     }
 
                     if let title = router.currentTitleRoute {
@@ -230,26 +236,16 @@ struct RootNavigationView: View {
 
     // MARK: - Top chrome
 
-    private var profileButton: some View {
-        Button {
-            withAnimation(.easeOut(duration: 0.16)) {
-                showAccountMenu.toggle()
-            }
-        } label: {
-            VesperProfileAvatar(profile: container.profileManager.activeProfile, size: 44)
-                .overlay(
-                    Circle().strokeBorder(
-                        Color.white.opacity(showAccountMenu ? 1 : 0.85),
-                        lineWidth: showAccountMenu ? 3 : 2
-                    )
-                )
-                .contentShape(Circle())
+    @ViewBuilder
+    private func dimmedForModal<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if router.modalOverlayActive {
+            content()
+                .blur(radius: 16)
+                .opacity(0.5)
+                .allowsHitTesting(false)
+        } else {
+            content()
         }
-        .buttonStyle(.plain)
-        .frame(minWidth: 44, minHeight: 44)
-        .accessibilityLabel("Profile, sources and settings")
-        .accessibilityValue(container.profileManager.activeProfile?.name ?? "")
-        .accessibilityIdentifier("AccountMenuButton")
     }
 
     private func closeAccountMenu() {
@@ -344,6 +340,42 @@ struct RootNavigationView: View {
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Header (glass bar + profile)
+
+private struct RootHeaderView: View {
+    let layout: VesperLayoutClass
+    let isMenuOpen: Bool
+    let activeProfile: Profile?
+    let onProfile: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            RootTopBarView()
+                .frame(maxWidth: .infinity)
+                .padding(.top, VesperLayout.topBarTop)
+            Button(action: onProfile) {
+                VesperProfileAvatar(profile: activeProfile, size: 44)
+                    .overlay(
+                        Circle().strokeBorder(
+                            Color.white.opacity(isMenuOpen ? 1 : 0.85),
+                            lineWidth: isMenuOpen ? 3 : 2
+                        )
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+            .accessibilityLabel("Profile, sources and settings")
+            .accessibilityValue(activeProfile?.name ?? "")
+            .accessibilityIdentifier("AccountMenuButton")
+            .padding(.top, 26)
+            .padding(.trailing, layout == .compact ? 16 : 32)
+        }
+        .frame(maxWidth: .infinity, alignment: .top)
     }
 }
 
