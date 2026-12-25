@@ -115,19 +115,29 @@ extension DownloadManager {
         if let sample = directSpeedSamples[itemID] {
             let delta = max(0, downloadedBytes - sample.bytes)
             let elapsed = timestamp.timeIntervalSince(sample.time)
-            if elapsed > 0, delta > 0 {
+            // Reports can arrive milliseconds apart, and a rate worked out over
+            // that short a gap jumps wildly. Measure over a second or more.
+            if elapsed >= 1 {
                 let instant = Int64(Double(delta) / elapsed)
-                speed = sample.speed == 0
-                    ? instant
-                    : Int64(0.6 * Double(sample.speed) + 0.4 * Double(instant))
-            } else if elapsed > 1.5, delta == 0 {
-                speed = 0
+                if delta == 0 {
+                    speed = 0
+                } else if sample.speed == 0 {
+                    speed = instant
+                } else {
+                    speed = Int64(0.6 * Double(sample.speed) + 0.4 * Double(instant))
+                }
+                directSpeedSamples[itemID] = DirectSpeedSample(
+                    bytes: max(sample.bytes, downloadedBytes),
+                    time: timestamp,
+                    speed: speed
+                )
+            } else if elapsed < 0 {
+                directSpeedSamples[itemID] = DirectSpeedSample(
+                    bytes: max(sample.bytes, downloadedBytes),
+                    time: timestamp,
+                    speed: speed
+                )
             }
-            directSpeedSamples[itemID] = DirectSpeedSample(
-                bytes: max(sample.bytes, downloadedBytes),
-                time: elapsed > 0 ? timestamp : sample.time,
-                speed: speed
-            )
         } else {
             directSpeedSamples[itemID] = DirectSpeedSample(
                 bytes: downloadedBytes,
