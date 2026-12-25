@@ -1,207 +1,479 @@
 import SwiftUI
 
-enum SearchFilter: String, CaseIterable, Identifiable, Hashable {
-    case all
-    case movies
-    case series
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .all: return "All"
-        case .movies: return "Movies"
-        case .series: return "Series"
-        }
-    }
-
-    func matches(_ title: Title) -> Bool {
-        switch self {
-        case .all: return true
-        case .movies: return title.kind == .movie
-        case .series: return title.kind == .series
-        }
-    }
-}
-
 struct SearchView: View {
     @Environment(AppContainer.self) private var container
     @Environment(AppRouter.self) private var router
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var query = ""
     @State private var filter: SearchFilter = .all
+    @State private var recommendations = HomeRecommendationsLoader()
+    @State private var suppressNextQueryChange = false
+    @State private var didFocusOnOpen = false
+    @FocusState private var isFieldFocused: Bool
 
-    private var loader: SearchLoader {
-        container.searchLoader
-    }
-
-    private var tmdbKey: String {
-        container.profileManager.settings.tmdbAPIKey
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    private var loader: SearchLoader { container.searchLoader }
+    private var manager: ProfileManager { container.profileManager }
 
     private var trimmedQuery: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var tmdbKey: String {
+        manager.settings.tmdbAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var searchConfigKey: String {
-        "\(tmdbKey)|\(container.profileManager.settings.tmdbBaseURL)"
+        "\(tmdbKey)|\(manager.settings.tmdbBaseURL)|\(manager.activeProfileID?.uuidString ?? "none")"
+    }
+
+    private var recommendationKey: String {
+        guard let profileID = manager.activeProfileID else { return "none" }
+        return [
+            profileID.uuidString,
+            RecommendationFingerprint.make(profileID: profileID, state: manager.activeProfileState),
+            manager.settings.tmdbAPIKey,
+            manager.settings.tmdbBaseURL
+        ].joined(separator: "|")
+    }
+
+    private var recents: [String] { manager.recentSearches }
+
+    private var threePicks: [RankedTitle] {
+        SearchThreePlanner.threeYouHaventSeen(
+            from: recommendations.rankedPool,
+            state: manager.activeProfileState
+        )
+    }
+
+    private var orderedResults: [Title] {
+        let queryForOrder = loader.completedQuery.isEmpty ? trimmedQuery : loader.completedQuery
+        return SearchRanking.bestMatchFirst(loader.results, for: queryForOrder)
     }
 
     private var filteredResults: [Title] {
-        loader.results.filter { filter.matches($0) }
+        orderedResults.filter { filter.matches($0) }
+    }
+
+    private var knownTitles: [Title] {
+        var titles = manager.library.map(\.title)
+        titles += manager.activeProfileState.watchedTitles
+        titles += recommendations.rankedPool.map(\.title)
+        return titles
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                searchField
+        GeometryReader { proxy in
+            let layout = VesperLayoutClass(width: proxy.size.width)
+            let margin = layout.horizontalMargin
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("search-top")
 
-                Picker("Filter", selection: $filter) {
-                    ForEach(SearchFilter.allCases) { option in
-                        Text(option.title).tag(option)
+                        searchField
+                            .padding(.top, layout == .compact ? 96 : 104)
+
+                        if trimmedQuery.isEmpty {
+                            idleContent(layout: layout)
+                        } else {
+                            activeContent(layout: layout, width: proxy.size.width - margin * 2)
+                        }
+
+                        Color.clear.frame(height: 48)
+                    }
+                    .padding(.horizontal, margin)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+                .background(VesperTheme.pageBackground.ignoresSafeArea())
+                .onChange(of: router.scrollToTopSignal) { _, _ in
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                        scrollProxy.scrollTo("search-top", anchor: .top)
                     }
                 }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 360)
-                .tint(VesperTheme.accent)
-
-                if !tmdbKey.isEmpty && !loader.isShowingCinemeta {
-                    Text("Searching TMDB Titles")
-                        .font(VesperFont.caption)
-                        .foregroundStyle(VesperTheme.textTertiary)
-                } else if tmdbKey.isEmpty && !trimmedQuery.isEmpty {
-                    Text("TMDB API key not set — searching Cinemeta catalog.")
-                        .font(VesperFont.caption)
-                        .foregroundStyle(VesperTheme.textTertiary)
-                }
-
-                if !tmdbKey.isEmpty && loader.isShowingCinemeta && !trimmedQuery.isEmpty && loader.results.isEmpty == false {
-                    VesperMessageBanner(
-                        tone: .warning,
-                        message: "TMDB unreachable — showing Cinemeta catalog",
-                        actionTitle: "Retry",
-                        action: { loader.retry() }
-                    )
-                }
-
-                if let errorMessage = loader.errorMessage {
-                    VesperMessageBanner(
-                        tone: .error,
-                        message: errorMessage,
-                        actionTitle: "Retry",
-                        action: { loader.retry() }
-                    )
-                }
-
-                searchContent
             }
-            .padding(24)
         }
-        .scrollIndicators(.hidden)
-        .background(VesperTheme.canvas.ignoresSafeArea())
-        .navigationTitle("Search")
-        .navigationBarTitleDisplayMode(.inline)
         .onChange(of: query) { _, newValue in
-            loader.queryChanged(newValue)
+            if suppressNextQueryChange {
+                suppressNextQueryChange = false
+                return
+            }
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                loader.clear()
+            } else {
+                loader.queryChanged(newValue)
+            }
         }
         .task(id: searchConfigKey) {
-            // Runs on first appearance and whenever the TMDB key or base URL
-            // changes. Clearing on an empty field drops results left over from
-            // a previous visit; a non-empty query is searched immediately.
             if trimmedQuery.isEmpty {
                 loader.clear()
             } else {
                 loader.submit(trimmedQuery)
             }
         }
+        .task(id: recommendationKey) {
+            let settings = manager.settings
+            await recommendations.load(
+                profileID: manager.activeProfileID,
+                state: manager.activeProfileState,
+                service: container.recommendationService,
+                tmdbKey: settings.tmdbAPIKey,
+                tmdbBaseURL: container.tmdbClient.baseURL.absoluteString
+            )
+        }
+        .task {
+            guard !didFocusOnOpen else { return }
+            didFocusOnOpen = true
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            isFieldFocused = true
+        }
     }
 
-    private var searchField: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(VesperTheme.textTertiary)
+    // MARK: - Field
 
-            TextField("Search movies and series", text: $query)
-                .font(VesperFont.body)
-                .foregroundStyle(VesperTheme.textPrimary)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .onSubmit {
-                    loader.submit(trimmedQuery)
-                }
+    private var searchField: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 21, weight: .medium))
+                .foregroundStyle(.white)
+
+            TextField(
+                "",
+                text: $query,
+                prompt: Text("Films, series and videos")
+                    .foregroundStyle(Color.white.opacity(0.72))
+            )
+            .font(.system(size: 22, weight: trimmedQuery.isEmpty ? .regular : .semibold))
+            .foregroundStyle(.white)
+            .tint(VesperTheme.accent)
+            .focused($isFieldFocused)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .submitLabel(.search)
+            .onSubmit {
+                submitQuery(trimmedQuery)
+            }
+            .accessibilityLabel("Search films, series and videos")
 
             if !query.isEmpty {
                 Button {
-                    query = ""
+                    clearQuery()
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(VesperTheme.textTertiary)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
+                .accessibilityLabel("Clear")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.leading, 24)
+        .padding(.trailing, 10)
+        .frame(minHeight: 64)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(VesperTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(VesperTheme.border, lineWidth: 1)
+            Capsule(style: .continuous)
+                .fill(Color.white.opacity(0.12))
         )
     }
 
+    // MARK: - Idle (empty query)
+
     @ViewBuilder
-    private var searchContent: some View {
-        if trimmedQuery.isEmpty {
-            VesperEmptyState(
-                systemImage: "magnifyingglass",
-                title: "Search for a Title",
-                message: tmdbKey.isEmpty
-                    ? "Add your free TMDB API key in Settings to search all movies and series, or type a query to search the Cinemeta catalog."
-                    : "Find movies and series by name. Results open the Title detail page with Seasons & Episodes and Streams."
-            )
-        } else if loader.errorMessage != nil {
-            // The error banner above carries the Retry action.
-            EmptyView()
-        } else if filteredResults.isEmpty {
-            if loader.isSearching {
-                HStack(spacing: 10) {
-                    ProgressView().tint(VesperTheme.accent)
-                    Text("Searching…")
-                        .font(VesperFont.callout)
-                        .foregroundStyle(VesperTheme.textSecondary)
-                }
-                .padding(.vertical, 24)
-            } else {
-                VesperEmptyState(
-                    systemImage: "film",
-                    title: "No Titles found",
-                    message: filter == .all
-                        ? "No results for “\(trimmedQuery)”. Try a different spelling or another Title name."
-                        : "No \(filter.title) matched “\(trimmedQuery)”. Switch the filter to All to see every result."
-                )
-            }
-        } else {
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 150), spacing: 18, alignment: .top)],
-                alignment: .leading,
-                spacing: 24
-            ) {
-                ForEach(filteredResults) { title in
+    private func idleContent(layout: VesperLayoutClass) -> some View {
+        if !recents.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 8) {
+                    VesperSectionHeading(title: "You searched for")
+                    Spacer(minLength: 8)
                     Button {
-                        router.push(title)
+                        Task { try? await manager.clearRecentSearches() }
                     } label: {
-                        TitlePosterCard(title: title)
+                        Text("Clear all")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(VesperTheme.textSecondary)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Clear all recent searches")
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(recents, id: \.self) { term in
+                            recentChip(term)
+                        }
+                    }
+                }
+                .scrollClipDisabled()
+            }
+            .padding(.top, layout == .landscape ? 44 : 48)
+
+            threeSection(layout: layout)
+                .padding(.top, layout == .landscape ? 56 : 64)
+        } else {
+            threeSection(layout: layout)
+                .padding(.top, 48)
+        }
+    }
+
+    private func recentChip(_ term: String) -> some View {
+        Button {
+            submitQuery(term)
+        } label: {
+            Text(term)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 22)
+                .frame(minHeight: 48)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.10))
+                )
+                .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Search for \(term)")
+        .contextMenu {
+            Button(role: .destructive) {
+                Task { try? await manager.removeRecentSearch(term) }
+            } label: {
+                Label("Remove from recent searches", systemImage: "trash")
+            }
+        }
+    }
+
+    // MARK: - Three you haven't seen
+
+    @ViewBuilder
+    private func threeSection(layout: VesperLayoutClass) -> some View {
+        let picks = threePicks
+        if !picks.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                VesperSectionHeading(title: "Three you haven’t seen")
+                VesperWideCardRow(
+                    items: picks.map { SearchCopy.wideItem($0) },
+                    layout: layout,
+                    imageAspectRatio: 16.0 / 9.0
+                ) { item in
+                    if let ranked = picks.first(where: { $0.identity.key == item.id }) {
+                        router.push(ranked.title)
+                    }
                 }
             }
         }
+    }
+
+    // MARK: - Active query
+
+    @ViewBuilder
+    private func activeContent(layout: VesperLayoutClass, width: CGFloat) -> some View {
+        if !loader.results.isEmpty {
+            filterRow
+                .padding(.top, layout == .landscape ? 20 : 24)
+
+            if filteredResults.isEmpty {
+                emptySection(layout: layout)
+                    .padding(.top, layout == .landscape ? 30 : 36)
+                threeSection(layout: layout)
+                    .padding(.top, 56)
+            } else {
+                resultsSection(layout: layout, width: width)
+                    .padding(.top, layout == .landscape ? 30 : 36)
+            }
+        } else if let errorMessage = loader.errorMessage {
+            errorSection(layout: layout, errorMessage: errorMessage)
+                .padding(.top, layout == .landscape ? 48 : 52)
+        } else if loader.isSearching || !loader.hasCompleted {
+            HStack(spacing: 10) {
+                ProgressView()
+                    .tint(VesperTheme.accent)
+                Text("Searching…")
+                    .font(.system(size: 15))
+                    .foregroundStyle(VesperTheme.onDarkSecondary)
+            }
+            .padding(.top, 36)
+            .accessibilityElement(children: .combine)
+        } else if loader.hasCompleted {
+            emptySection(layout: layout)
+                .padding(.top, layout == .landscape ? 48 : 52)
+            threeSection(layout: layout)
+                .padding(.top, layout == .landscape ? 100 : 96)
+        }
+    }
+
+    private var filterRow: some View {
+        HStack(spacing: 8) {
+            ForEach(SearchFilter.allCases) { option in
+                VesperFilterChip(
+                    title: option.title,
+                    isSelected: filter == option
+                ) {
+                    filter = option
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func resultsSection(layout: VesperLayoutClass, width: CGFloat) -> some View {
+        let results = filteredResults
+        VStack(alignment: .leading, spacing: 14) {
+            VesperSectionHeading(title: "Films and series")
+
+            if layout == .landscape, let featured = results.first {
+                let side = results.dropFirst().first
+                HStack(alignment: .top, spacing: 22) {
+                    Button {
+                        openTitle(featured)
+                    } label: {
+                        SearchFeaturedResultCard(
+                            title: featured,
+                            layout: .landscape,
+                            fixedWidth: 560
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(featured.name), \(SearchCopy.facts(featured))")
+
+                    if let side {
+                        Button {
+                            openTitle(side)
+                        } label: {
+                            SearchSmallResultCard(title: side, fixedWidth: 256)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(side.name), \(SearchCopy.facts(side))")
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                let rest = Array(results.dropFirst(side == nil ? 1 : 2))
+                if !rest.isEmpty {
+                    smallResultsGrid(rest, layout: layout, width: width)
+                        .padding(.top, 10)
+                }
+            } else if let featured = results.first {
+                Button {
+                    openTitle(featured)
+                } label: {
+                    SearchFeaturedResultCard(title: featured, layout: layout)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(featured.name), \(SearchCopy.facts(featured))")
+
+                let rest = Array(results.dropFirst())
+                if !rest.isEmpty {
+                    smallResultsGrid(rest, layout: layout, width: width)
+                        .padding(.top, 8)
+                }
+            }
+        }
+    }
+
+    private func smallResultsGrid(_ results: [Title], layout: VesperLayoutClass, width: CGFloat) -> some View {
+        let minimum: CGFloat = layout == .portrait ? 200 : (layout == .compact ? 140 : 240)
+        let spacing: CGFloat = layout == .portrait ? 17 : (layout == .compact ? 14 : 22)
+        let columns = [GridItem(.adaptive(minimum: minimum, maximum: 300), spacing: spacing, alignment: .top)]
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: 24) {
+            ForEach(results) { title in
+                Button {
+                    openTitle(title)
+                } label: {
+                    SearchSmallResultCard(title: title)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(title.name), \(SearchCopy.facts(title))")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func emptySection(layout: VesperLayoutClass) -> some View {
+        let suggestion = SearchSuggestion.suggestion(
+            for: trimmedQuery,
+            recentSearches: recents,
+            knownTitles: knownTitles
+        )
+        if let copy = SearchEmptyStateBuilder.copy(
+            query: trimmedQuery,
+            filter: filter,
+            totalResultCount: loader.results.count,
+            isOffline: loader.failureIsOffline,
+            errorMessage: nil,
+            suggestion: suggestion
+        ) {
+            SearchEmptyStateView(
+                copy: copy,
+                layout: layout,
+                onSuggestion: { suggestion in
+                    submitQuery(suggestion)
+                },
+                onAction: {
+                    if copy.style == .filtered {
+                        filter = .all
+                    }
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func errorSection(layout: VesperLayoutClass, errorMessage: String) -> some View {
+        if let copy = SearchEmptyStateBuilder.copy(
+            query: trimmedQuery,
+            filter: filter,
+            totalResultCount: 0,
+            isOffline: loader.failureIsOffline,
+            errorMessage: errorMessage,
+            suggestion: nil
+        ) {
+            SearchEmptyStateView(
+                copy: copy,
+                layout: layout,
+                onAction: {
+                    loader.retry()
+                }
+            )
+        }
+    }
+
+    // MARK: - Actions
+
+    private func submitQuery(_ raw: String) {
+        let term = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return }
+        if query != term {
+            suppressNextQueryChange = true
+            query = term
+        }
+        filter = .all
+        loader.submit(term)
+        isFieldFocused = true
+        Task { try? await manager.recordRecentSearch(term) }
+    }
+
+    private func clearQuery() {
+        suppressNextQueryChange = false
+        query = ""
+        filter = .all
+        loader.clear()
+        isFieldFocused = true
+    }
+
+    private func openTitle(_ title: Title) {
+        let term = trimmedQuery
+        if !term.isEmpty {
+            Task { try? await manager.recordRecentSearch(term) }
+        }
+        router.push(title)
     }
 }

@@ -27,6 +27,8 @@ final class SearchLoader {
     private(set) var isSearching = false
     private(set) var errorMessage: String?
     private(set) var isShowingCinemeta = false
+    /// True when the last failure looks like the device has no internet.
+    private(set) var failureIsOffline = false
     /// True once at least one source has answered the current query, even when
     /// that answer was an empty result list.
     private(set) var hasCompleted = false
@@ -96,6 +98,7 @@ final class SearchLoader {
         isSearching = false
         errorMessage = nil
         isShowingCinemeta = false
+        failureIsOffline = false
         hasCompleted = false
         completedQuery = ""
     }
@@ -125,6 +128,7 @@ final class SearchLoader {
             completedQuery = ""
         }
         errorMessage = nil
+        failureIsOffline = false
         isSearching = true
 
         searchTask = Task { @MainActor [weak self] in
@@ -177,7 +181,8 @@ final class SearchLoader {
             applyError(
                 "Cinemeta search failed: \(error.localizedDescription)",
                 query: query,
-                generation: gen
+                generation: gen,
+                offline: Self.looksOffline(error)
             )
         }
     }
@@ -214,6 +219,8 @@ final class SearchLoader {
             var cinemetaFinished = false
             var tmdbFailure: Error?
             var cinemetaFailure: Error?
+            var tmdbOffline = false
+            var cinemetaOffline = false
             var cinemetaDelivered = false
 
             while let next = await group.next() {
@@ -235,6 +242,7 @@ final class SearchLoader {
                         return
                     case .failure(let error):
                         tmdbFailure = error
+                        tmdbOffline = Self.looksOffline(error)
                     }
                 case .cinemeta(let result):
                     cinemetaFinished = true
@@ -244,6 +252,7 @@ final class SearchLoader {
                         await self.applyResults(titles, source: .cinemeta, query: query, generation: gen)
                     case .failure(let error):
                         cinemetaFailure = error
+                        cinemetaOffline = Self.looksOffline(error)
                     }
                 }
 
@@ -259,7 +268,8 @@ final class SearchLoader {
                 await self.applyError(
                     "TMDB search failed: \(tmdbMessage) Cinemeta fallback failed: \(cinemetaMessage)",
                     query: query,
-                    generation: gen
+                    generation: gen,
+                    offline: tmdbOffline || cinemetaOffline
                 )
             } else {
                 await self.markCompleted(query: query, generation: gen)
@@ -285,6 +295,7 @@ final class SearchLoader {
         hasCompleted = true
         completedQuery = query
         errorMessage = nil
+        failureIsOffline = false
     }
 
     private func markCompleted(query: String, generation gen: Int) {
@@ -293,12 +304,37 @@ final class SearchLoader {
         completedQuery = query
     }
 
-    private func applyError(_ message: String, query: String, generation gen: Int) {
+    private func applyError(
+        _ message: String,
+        query: String,
+        generation gen: Int,
+        offline: Bool
+    ) {
         guard gen == generation else { return }
         results = []
         isShowingCinemeta = false
         hasCompleted = true
         completedQuery = query
         errorMessage = message
+        failureIsOffline = offline
+    }
+
+    /// Best-effort check for a missing connection across URLSession and
+    /// wrapped TMDB errors.
+    static func looksOffline(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost,
+                 .dataNotAllowed, .internationalRoamingOff:
+                return true
+            default:
+                break
+            }
+        }
+        let text = error.localizedDescription.lowercased()
+        return text.contains("not connected to the internet")
+            || text.contains("internet connection appears to be offline")
+            || text.contains("network connection was lost")
+            || text.contains("offline")
     }
 }

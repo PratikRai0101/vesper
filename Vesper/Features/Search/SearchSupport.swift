@@ -267,11 +267,16 @@ enum SearchThreePlanner {
         limit: Int = 3
     ) -> [RankedTitle] {
         let exclusions = TasteSignalBuilder.exclusions(from: state)
+        var watchedTitles = IdentitySet()
+        for title in state.watchedTitles {
+            watchedTitles.insert(TitleIdentity(title: title))
+        }
         var seen = Set<String>()
         var picks: [RankedTitle] = []
         for ranked in rankedPool {
             let identity = ranked.identity
             guard !exclusions.watchedOrInProgress.contains(identity),
+                  !watchedTitles.contains(identity),
                   !exclusions.library.contains(identity),
                   !exclusions.dismissed.contains(identity),
                   !exclusions.disliked.contains(identity) else { continue }
