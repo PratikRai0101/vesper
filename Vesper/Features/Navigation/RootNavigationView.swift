@@ -15,6 +15,8 @@ enum AppRoute: Hashable {
     case pickPlayer(PickVideo)
     case tunePicks
     case picksKnowledge
+    case studio
+    case studioSeries(String)
 }
 
 enum AppDestination: String, CaseIterable, Identifiable, Hashable {
@@ -105,6 +107,21 @@ final class AppRouter {
 
     func openMore(_ source: MoreListSource) {
         path.append(.more(source))
+    }
+
+    func openStudio() {
+        path.append(.studio)
+    }
+
+    func openStudioSeries(_ id: String) {
+        path.append(.studioSeries(id))
+    }
+
+    func open(_ item: BlenderStudioShelfItem) {
+        switch item.destination {
+        case .film(let film): push(BlenderStudioCatalog.title(for: film))
+        case .series(let series): openStudioSeries(series.id)
+        }
     }
 
     func goBack() {
@@ -198,6 +215,12 @@ struct RootNavigationView: View {
                                         .hidesNavigationBarKeepingSwipeBack()
                                 case .picksKnowledge:
                                     PicksKnowledgeView()
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .studio:
+                                    StudioView()
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .studioSeries(let id):
+                                    StudioSeriesView(seriesID: id)
                                         .hidesNavigationBarKeepingSwipeBack()
                                 }
                             }

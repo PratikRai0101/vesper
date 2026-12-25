@@ -97,9 +97,16 @@ extension HomeView {
                 }
             }
 
-            // MARK: - Free from Blender Studio shelf (later task)
-            // The "Free from Blender Studio" shelf goes here, after the
-            // personal shelves and before the page ends.
+            if manager.settings.blenderStudioEnabled {
+                StudioLandscapeShelf(
+                    title: "Free from Blender Studio",
+                    items: BlenderStudioCatalog.homeShelfItems,
+                    layout: layout,
+                    showsArrow: true,
+                    onHeadingTap: { router.openStudio() },
+                    onSelect: { router.open($0) }
+                )
+            }
         }
     }
 

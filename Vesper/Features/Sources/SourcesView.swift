@@ -32,11 +32,21 @@ struct SourcesView: View {
         VesperPage(onBack: { router.goBack() }) { layout, _ in
             VStack(alignment: .leading, spacing: 0) {
                 header(layout)
-                if addons.isEmpty && plugins.isEmpty && emptyRepositories.isEmpty {
-                    empty
+                section("Comes with Vesper", topSpacing: 36) {
+                    SourceRow(
+                        name: "Blender Studio",
+                        gives: SourceCopy.blenderStudioGives,
+                        layout: layout,
+                        showsDivider: false
+                    ) {
+                        VesperSwitch(
+                            isOn: blenderStudioBinding,
+                            accessibilityLabel: "Blender Studio"
+                        )
+                    }
                 }
                 if !addons.isEmpty {
-                    section("Addons", topSpacing: 36) {
+                    section("Addons", topSpacing: 44) {
                         ForEach(Array(addons.enumerated()), id: \.element.id) { index, addon in
                             addonRow(addon, layout: layout, showsDivider: index > 0)
                         }
@@ -100,17 +110,15 @@ struct SourcesView: View {
         }
     }
 
-    private var empty: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Nothing here yet")
-                .font(VesperFont.sectionTitle)
-                .foregroundStyle(.white)
-            Text("Bring the addons you already use from Nuvio or Stremio, or paste a link.")
-                .font(.system(size: 17))
-                .foregroundStyle(VesperTheme.onDarkBody)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.top, 48)
+    private var blenderStudioBinding: Binding<Bool> {
+        Binding(
+            get: { container.profileManager.settings.blenderStudioEnabled },
+            set: { isOn in
+                Task {
+                    try? await container.updateSettings { $0.blenderStudioEnabled = isOn }
+                }
+            }
+        )
     }
 
     private func section<Rows: View>(

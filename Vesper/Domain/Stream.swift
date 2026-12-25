@@ -20,6 +20,8 @@ public enum StreamSource: Codable, Sendable, Hashable {
 public enum StreamProviderKind: String, Codable, Sendable, CaseIterable, Hashable {
     case addon
     case plugin
+    /// A film that comes with Vesper (Blender Studio).
+    case studio
 }
 
 public struct StreamSubtitle: Codable, Sendable, Hashable {
@@ -49,8 +51,14 @@ public struct Stream: Codable, Sendable, Identifiable, Hashable {
     public var hdrFormat: String?
     public var codec: String?
     public var audioFormat: String?
+    /// Frames per second, when the source states it.
+    public var fps: Double?
+    /// False for a Stream that can play but not be saved (e.g. a film whose
+    /// source turns downloads off). Old saved Streams have no value and allow it.
+    public var downloadable: Bool?
 
     public var isTorrent: Bool { source.isTorrent }
+    public var allowsDownload: Bool { downloadable ?? true }
 
     public init(
         id: String,
@@ -65,7 +73,9 @@ public struct Stream: Codable, Sendable, Identifiable, Hashable {
         subtitles: [StreamSubtitle] = [],
         hdrFormat: String? = nil,
         codec: String? = nil,
-        audioFormat: String? = nil
+        audioFormat: String? = nil,
+        fps: Double? = nil,
+        downloadable: Bool? = nil
     ) {
         self.id = id
         self.title = title
@@ -80,5 +90,7 @@ public struct Stream: Codable, Sendable, Identifiable, Hashable {
         self.hdrFormat = hdrFormat
         self.codec = codec
         self.audioFormat = audioFormat
+        self.fps = fps
+        self.downloadable = downloadable
     }
 }

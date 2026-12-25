@@ -123,7 +123,11 @@ final class TitleStreamsLoader {
     private func start() {
         generation += 1
         let currentGeneration = generation
-        expectedSourceIDs = Self.expectedSources(in: container.profileManager)
+        expectedSourceIDs = Self.expectedSources(
+            in: container.profileManager,
+            title: title,
+            episode: episode
+        )
         let aggregator = container.streamAggregator
         let title = title
         let episode = episode
@@ -146,15 +150,24 @@ final class TitleStreamsLoader {
         case .completion:
             isFinished = true
             return
-        case .addon(let id), .plugin(let id):
+        case .addon, .plugin, .studio:
             let chipID: String
+            let name: String
             switch batch.source {
-            case .addon: chipID = "addon:\(id)"
-            case .plugin: chipID = "plugin:\(id)"
-            default: chipID = id
+            case .addon(let sourceID):
+                chipID = "addon:\(sourceID)"
+                name = batch.sourceName ?? sourceID
+            case .plugin(let sourceID):
+                chipID = "plugin:\(sourceID)"
+                name = batch.sourceName ?? sourceID
+            case .studio:
+                chipID = "studio:\(BlenderStudioSource.providerID)"
+                name = batch.sourceName ?? "Blender Studio"
+            default:
+                chipID = ""
+                name = ""
             }
             if let outcome = batch.outcome {
-                let name = batch.sourceName ?? id
                 let mapped: StreamSourceStatus.Outcome
                 switch outcome {
                 case .loaded(let count): mapped = .loaded(count)
@@ -178,7 +191,11 @@ final class TitleStreamsLoader {
         }
     }
 
-    private static func expectedSources(in manager: ProfileManager) -> Set<String> {
+    private static func expectedSources(
+        in manager: ProfileManager,
+        title: Title,
+        episode: Episode?
+    ) -> Set<String> {
         var ids = Set<String>()
         for addon in manager.addons where addon.isEnabled {
             let supportsStream = addon.resources.isEmpty
@@ -189,6 +206,11 @@ final class TitleStreamsLoader {
         }
         for plugin in manager.plugins where plugin.isEnabled {
             ids.insert("plugin:\(plugin.id)")
+        }
+        if manager.settings.blenderStudioEnabled,
+           episode == nil,
+           BlenderStudioCatalog.film(matching: title) != nil {
+            ids.insert("studio:\(BlenderStudioSource.providerID)")
         }
         return ids
     }

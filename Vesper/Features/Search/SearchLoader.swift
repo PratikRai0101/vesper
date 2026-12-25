@@ -12,6 +12,9 @@ import Observation
 @Observable
 final class SearchLoader {
     typealias SearchOperation = @Sendable (String) async throws -> [Title]
+    /// Titles that are already in the app (Blender Studio), found even with
+    /// no key and no internet answer.
+    typealias LocalSearchOperation = @Sendable (String) -> [Title]
 
     private enum Source {
         case tmdb
@@ -41,6 +44,7 @@ final class SearchLoader {
     @ObservationIgnored private let tmdbKeyProvider: () -> String
     @ObservationIgnored private let tmdbSearch: SearchOperation
     @ObservationIgnored private let cinemetaSearch: SearchOperation
+    @ObservationIgnored private let localSearch: LocalSearchOperation
     @ObservationIgnored private let debounceDelay: TimeInterval
     @ObservationIgnored private let cinemetaDelay: TimeInterval
 
@@ -54,11 +58,13 @@ final class SearchLoader {
         tmdbSearch: @escaping SearchOperation,
         cinemetaSearch: @escaping SearchOperation,
         debounceDelay: TimeInterval = 0.35,
-        cinemetaDelay: TimeInterval = 1.0
+        cinemetaDelay: TimeInterval = 1.0,
+        localSearch: @escaping LocalSearchOperation = { _ in [] }
     ) {
         self.tmdbKeyProvider = tmdbKeyProvider
         self.tmdbSearch = tmdbSearch
         self.cinemetaSearch = cinemetaSearch
+        self.localSearch = localSearch
         self.debounceDelay = max(0, debounceDelay)
         self.cinemetaDelay = max(0, cinemetaDelay)
     }
@@ -183,6 +189,7 @@ final class SearchLoader {
             applyResults(titles, source: .cinemeta, query: query, generation: gen)
         } catch {
             guard gen == generation, !Task.isCancelled else { return }
+            if applyLocalResults(query: query, generation: gen) { return }
             applyError(
                 "Cinemeta search failed: \(error.localizedDescription)",
                 query: query,
@@ -268,6 +275,7 @@ final class SearchLoader {
 
             guard await self.isCurrent(gen), !Task.isCancelled else { return }
             if !cinemetaDelivered {
+                if await self.applyLocalResults(query: query, generation: gen) { return }
                 let tmdbMessage = tmdbFailure?.localizedDescription ?? "TMDB search failed."
                 let cinemetaMessage = cinemetaFailure?.localizedDescription ?? "Cinemeta search failed."
                 await self.applyError(
@@ -299,13 +307,46 @@ final class SearchLoader {
         generation gen: Int
     ) {
         guard gen == generation else { return }
-        results = titles
+        results = mergeLocal(localSearch(query), with: titles)
         isShowingCinemeta = source == .cinemeta
         hasCompleted = true
         completedQuery = query
         errorMessage = nil
         failureIsOffline = false
         tmdbUnavailable = false
+    }
+
+    /// The built-in catalogue answers even when the remote sources failed.
+    private func applyLocalResults(query: String, generation gen: Int) -> Bool {
+        guard gen == generation else { return false }
+        let local = localSearch(query)
+        guard !local.isEmpty else { return false }
+        results = local
+        isShowingCinemeta = false
+        hasCompleted = true
+        completedQuery = query
+        errorMessage = nil
+        failureIsOffline = false
+        tmdbUnavailable = false
+        return true
+    }
+
+    private func mergeLocal(_ local: [Title], with remote: [Title]) -> [Title] {
+        guard !local.isEmpty else { return remote }
+        return local + remote.filter { candidate in
+            !local.contains { builtIn in
+                Self.sameTitle(builtIn, candidate)
+            }
+        }
+    }
+
+    private static func sameTitle(_ lhs: Title, _ rhs: Title) -> Bool {
+        if lhs.tmdbID > 0, rhs.tmdbID > 0, lhs.tmdbID == rhs.tmdbID { return true }
+        if let left = lhs.externalIDs.imdbID, let right = rhs.externalIDs.imdbID,
+           !left.isEmpty, left.caseInsensitiveCompare(right) == .orderedSame {
+            return true
+        }
+        return lhs.id == rhs.id
     }
 
     private func markCompleted(query: String, generation gen: Int, tmdbFailed: Bool) {

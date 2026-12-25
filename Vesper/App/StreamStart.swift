@@ -96,6 +96,7 @@ extension AppContainer {
             }
             let isItsSource = batch.source == remembered.providerID.map { .addon(id: $0) }
                 || batch.source == remembered.providerID.map { .plugin(id: $0) }
+                || (batch.source == .studio && remembered.providerID == BlenderStudioSource.providerID)
             if isItsSource, mode == .picker { return notFound }
         }
         guard mode == .autoPlay else { return notFound }
@@ -122,7 +123,10 @@ extension AppContainer {
     }
 
     private func isSourceEnabled(_ providerID: String?) -> Bool {
-        profileManager.addons.contains { $0.id == providerID && $0.isEnabled }
+        if providerID == BlenderStudioSource.providerID {
+            return profileManager.settings.blenderStudioEnabled
+        }
+        return profileManager.addons.contains { $0.id == providerID && $0.isEnabled }
             || profileManager.plugins.contains { $0.id == providerID && $0.isEnabled }
     }
 }

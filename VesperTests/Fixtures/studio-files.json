@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "lists": {
+    "film-full": {
+      "files": [
+        { "label": "2160p", "width": 3840, "height": 1608, "sizeBytes": 191560304, "fps": 24, "url": "https://video.blender.org/object-storage/web_videos/full-2160.mp4" },
+        { "label": "1080p", "width": 2580, "height": 1080, "sizeBytes": 100635721, "fps": 24, "url": "https://video.blender.org/object-storage/web_videos/full-1080.mp4" },
+        { "label": "720p", "width": 1720, "height": 720, "sizeBytes": 54603117, "fps": 24, "url": "https://video.blender.org/object-storage/web_videos/full-720.mp4" }
+      ],
+      "captions": [],
+      "downloadEnabled": true
+    },
+    "film-720": {
+      "files": [
+        { "label": "720p", "width": 1280, "height": 720, "sizeBytes": 117134159, "fps": 24, "url": "https://video.blender.org/object-storage/web_videos/small-720.mp4" },
+        { "label": "480p", "width": 852, "height": 480, "sizeBytes": 69682629, "fps": 24, "url": "https://video.blender.org/object-storage/web_videos/small-480.mp4" }
+      ],
+      "captions": [],
+      "downloadEnabled": true
+    },
+    "film-play-only": {
+      "files": [
+        { "label": "1080p", "width": 2578, "height": 1080, "sizeBytes": 236934618, "fps": 24, "url": "https://video.blender.org/object-storage/web_videos/play-only-1080.mp4" }
+      ],
+      "captions": [],
+      "downloadEnabled": false
+    }
+  }
+}

@@ -130,14 +130,24 @@ enum PlayableNowPlanner {
     ) -> [PlayableNowItem] {
         var seen = Set<String>([excludingTitleID])
         var items: [PlayableNowItem] = []
+        func canAdd(_ title: Title) -> Bool {
+            guard !seen.contains(title.id) else { return false }
+            // At most one Blender Studio film among the three.
+            if BlenderStudioCatalog.isBuiltIn(title),
+               items.contains(where: { BlenderStudioCatalog.isBuiltIn($0.title) }) {
+                return false
+            }
+            return true
+        }
         for title in downloads {
-            guard seen.insert(title.id).inserted else { continue }
+            guard canAdd(title) else { continue }
+            seen.insert(title.id)
             items.append(PlayableNowItem(title: title, kind: .download))
             if items.count == 3 { return items }
         }
         for candidate in available {
-            guard candidate.streamCount > 0,
-                  seen.insert(candidate.title.id).inserted else { continue }
+            guard candidate.streamCount > 0, canAdd(candidate.title) else { continue }
+            seen.insert(candidate.title.id)
             items.append(PlayableNowItem(title: candidate.title, kind: .streams(candidate.streamCount)))
             if items.count == 3 { return items }
         }

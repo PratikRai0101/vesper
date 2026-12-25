@@ -198,6 +198,11 @@ extension TitleDetailView {
     }
 
     func openDownloadPicker() {
+        if let film = blenderFilm,
+           container.blenderStudioSource.immediateFileList(for: film)?.downloadEnabled == false {
+            noticeMessage = "This one is play only. There’s no download for it."
+            return
+        }
         if currentTitle.kind == .series {
             guard let episode = mainEpisode else {
                 playPrimary()

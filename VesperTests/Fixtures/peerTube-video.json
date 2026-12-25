@@ -1,0 +1,36 @@
+{
+  "uuid": "a69d68a5-a0e0-4a80-9d66-49f093c97aaf",
+  "name": "Sprite Fright - Open Movie by Blender Studio",
+  "duration": 630,
+  "downloadEnabled": false,
+  "files": [
+    {
+      "resolution": { "id": 804, "label": "1080p" },
+      "width": 1920,
+      "height": 804,
+      "size": 110581245,
+      "fps": 24,
+      "fileUrl": "https://video.blender.org/object-storage/web_videos/sprite-804.mp4",
+      "hasVideo": true
+    },
+    {
+      "resolution": { "id": 720, "label": "720p" },
+      "width": 1718,
+      "height": 720,
+      "size": 102392846,
+      "fps": 24,
+      "fileUrl": "https://video.blender.org/object-storage/web_videos/sprite-720.mp4",
+      "hasVideo": true
+    },
+    {
+      "resolution": { "id": 0, "label": "Audio only" },
+      "width": 0,
+      "height": 0,
+      "size": 3828157,
+      "fps": 0,
+      "fileUrl": "https://video.blender.org/object-storage/web_videos/sprite-audio.mp4",
+      "hasVideo": false
+    }
+  ],
+  "streamingPlaylists": []
+}

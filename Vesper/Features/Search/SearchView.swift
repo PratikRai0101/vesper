@@ -27,7 +27,7 @@ struct SearchView: View {
     }
 
     private var searchConfigKey: String {
-        "\(tmdbKey)|\(manager.settings.tmdbBaseURL)|\(manager.activeProfileID?.uuidString ?? "none")"
+        "\(tmdbKey)|\(manager.settings.tmdbBaseURL)|\(manager.settings.blenderStudioEnabled)|\(manager.activeProfileID?.uuidString ?? "none")"
     }
 
     private var recommendationKey: String {

@@ -268,7 +268,15 @@ struct TitleDetailView: View {
                 onOpenAll: { router.openMore(.moreLike(currentTitle)) }
             )
 
-            if let target = moreFromTarget {
+            if let film = blenderFilm {
+                StudioLandscapeShelf(
+                    title: "More from Blender Studio",
+                    items: BlenderStudioCatalog.moreFromItems(excluding: film),
+                    layout: layout,
+                    onHeadingTap: { router.openStudio() },
+                    onSelect: { router.open($0) }
+                )
+            } else if let target = moreFromTarget {
                 TitleMoreFromShelfView(
                     name: target.name,
                     items: moreFromItems,
@@ -284,7 +292,7 @@ struct TitleDetailView: View {
                     title: currentTitle,
                     details: details,
                     ranked: streamsLoader?.ranked ?? []
-                )
+                ) + (blenderFilm.map { [TitleFactRow(label: "Credit", value: $0.credit)] } ?? [])
                 if !who.isEmpty || !good.isEmpty {
                     TitleFactsColumnsView(
                         whoRows: who,

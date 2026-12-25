@@ -4,6 +4,7 @@ public enum StreamBatchSource: Sendable, Equatable, Hashable {
     case localDownload
     case addon(id: String)
     case plugin(id: String)
+    case studio
     case completion
 }
 
@@ -47,15 +48,19 @@ public struct StreamAggregator: Sendable {
     private let downloadManager: DownloadManager?
     private let perSourceTimeout: TimeInterval
     private let tmdbClient: TMDBClient?
+    private let blenderStudio: BlenderStudioSource?
+    private let blenderEnabled: @Sendable () -> Bool
 
-    public init(
+    init(
         profileManager: ProfileManager,
         stremioClient: StremioAddonClient = StremioAddonClient(),
         pluginRuntime: JSPluginRuntime = JSPluginRuntime(),
         pluginRepositoryManager: PluginRepositoryManager = PluginRepositoryManager(),
         downloadManager: DownloadManager? = nil,
         perSourceTimeout: TimeInterval = 22,
-        tmdbClient: TMDBClient? = nil
+        tmdbClient: TMDBClient? = nil,
+        blenderStudio: BlenderStudioSource? = nil,
+        blenderEnabled: @escaping @Sendable () -> Bool = { true }
     ) {
         self.profileManager = profileManager
         self.stremioClient = stremioClient
@@ -64,6 +69,8 @@ public struct StreamAggregator: Sendable {
         self.downloadManager = downloadManager
         self.perSourceTimeout = max(0.05, perSourceTimeout)
         self.tmdbClient = tmdbClient
+        self.blenderStudio = blenderStudio
+        self.blenderEnabled = blenderEnabled
     }
 
     public func streams(for title: Title, episode: Episode? = nil) -> AsyncStream<StreamBatch> {
@@ -80,7 +87,15 @@ public struct StreamAggregator: Sendable {
                         for: title.id,
                         episodeID: episode?.id
                     ) ?? []
-                    return SourceSnapshot(addons: addons, plugins: plugins, localStreams: local)
+                    let studioFilm: BlenderStudioFilm? = episode == nil && blenderEnabled()
+                        ? BlenderStudioCatalog.film(matching: title)
+                        : nil
+                    return SourceSnapshot(
+                        addons: addons,
+                        plugins: plugins,
+                        localStreams: local,
+                        studioFilm: studioFilm
+                    )
                 }
 
                 if !snapshot.localStreams.isEmpty {
@@ -164,6 +179,21 @@ public struct StreamAggregator: Sendable {
                         }
                     }
 
+                    if let film = snapshot.studioFilm, let source = self.blenderStudio {
+                        group.addTask {
+                            let streams = await source.streams(for: film)
+                            return StreamBatch(
+                                source: .studio,
+                                sourceName: "Blender Studio",
+                                streams: streams,
+                                outcome: streams.isEmpty
+                                    ? .failed("Blender Studio didn’t answer")
+                                    : .loaded(count: streams.count),
+                                isFinal: false
+                            )
+                        }
+                    }
+
                     for await batch in group {
                         if Task.isCancelled { break }
                         continuation.yield(batch)
@@ -187,6 +217,7 @@ public struct StreamAggregator: Sendable {
         var addons: [Addon]
         var plugins: [Plugin]
         var localStreams: [Stream]
+        var studioFilm: BlenderStudioFilm?
     }
 
     private func fetchAddonStreams(

@@ -172,7 +172,7 @@ struct ChooseSourceCard: View {
                         .foregroundStyle(VesperTheme.destructiveText)
                         .padding(.top, 20)
                 }
-                Text("Only add sources you trust.")
+                Text("Only add sources you trust. Blender Studio’s free films are already in.")
                     .font(VesperFont.listSub)
                     .foregroundStyle(VesperTheme.onDarkBody)
                     .padding(.top, 26)

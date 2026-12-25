@@ -91,8 +91,16 @@ extension TitleDetailView {
         return raw
     }
 
+    /// Set when this film comes with Vesper and that source is on.
+    var blenderFilm: BlenderStudioFilm? {
+        guard container.profileManager.settings.blenderStudioEnabled else { return nil }
+        return BlenderStudioCatalog.film(matching: currentTitle)
+    }
+
     var moreFromTarget: MoreFromTarget? {
-        TitleDetailCopy.moreFromTarget(title: currentTitle, details: details)
+        // A Blender Studio film gets the shelf built from the catalog.
+        guard blenderFilm == nil else { return nil }
+        return TitleDetailCopy.moreFromTarget(title: currentTitle, details: details)
     }
 
     var playbackSummary: TitlePlaybackSummary {

@@ -293,13 +293,23 @@ enum TonightThreePlanner {
         if let finishChoice { initial.append(finishChoice) }
         if let nextChoice { initial.append(nextChoice) }
 
+        // At most one Blender Studio film among the three, so the built-in
+        // catalogue never crowds out everything else.
+        func hasStudio(_ picks: [TonightPick]) -> Bool {
+            picks.contains { BlenderStudioCatalog.isBuiltIn($0.title) }
+        }
+        var skipped: [Title] = []
         while initial.count < 3, !pool.isEmpty {
             let title = pool.removeFirst()
+            if BlenderStudioCatalog.isBuiltIn(title), hasStudio(initial) {
+                skipped.append(title)
+                continue
+            }
             let key = TitleIdentity(title: title).key
             initial.append(newToYouPick(for: title, reason: reasonsByKey[key]))
         }
 
-        let others = pool.map { title in
+        let others = (skipped + pool).map { title in
             newToYouPick(for: title, reason: reasonsByKey[TitleIdentity(title: title).key])
         }
         return TonightThreePlan(initial: initial, others: others)
