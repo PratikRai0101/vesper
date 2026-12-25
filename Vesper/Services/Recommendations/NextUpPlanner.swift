@@ -124,6 +124,9 @@ public enum NextUpPlanner {
             if let airDate = next.airDate, airDate > now { continue }
 
             let identity = TitleIdentity(kind: .series, tmdbID: seriesTitle.tmdbID, imdbID: seriesTitle.imdbID)
+            let lastWatchedName = ordered.first(where: {
+                $0.seasonNumber == last.season && $0.episodeNumber == last.episode
+            })?.name
             let item = NextUpItem(
                 identity: identity,
                 series: seriesTitle,
@@ -134,7 +137,9 @@ public enum NextUpPlanner {
                 stillPath: next.stillPath,
                 airDateText: next.airDateText,
                 lastWatchedSeason: last.season,
-                lastWatchedEpisode: last.episode
+                lastWatchedEpisode: last.episode,
+                lastWatchedEpisodeName: lastWatchedName,
+                lastWatchedAt: last.record.updatedAt
             )
             planned.append(Planned(item: item, activityAt: last.record.updatedAt))
         }

@@ -226,12 +226,12 @@ public struct TasteSeed: Codable, Sendable, Hashable {
     /// Honest shelf heading for this seed.
     public var shelfHeading: String {
         if hasWatchedEvidence {
-            return "Because You Watched \(title.name)"
+            return "Because you watched \(title.name)"
         }
         if hasLikedEvidence {
-            return "Because You Like \(title.name)"
+            return "Because you liked \(title.name)"
         }
-        return "More Like \(title.name)"
+        return "More like \(title.name)"
     }
 
     /// Short per-title reason when a recommendation is driven by this seed.
@@ -688,6 +688,10 @@ public struct NextUpItem: Codable, Sendable, Hashable, Identifiable {
     public var airDateText: String?
     public var lastWatchedSeason: Int
     public var lastWatchedEpisode: Int
+    /// Name of the Episode that was just finished, when metadata was available.
+    public var lastWatchedEpisodeName: String?
+    /// When that Episode was finished, used for the Home hero explanation.
+    public var lastWatchedAt: Date?
 
     public var id: String { "\(identity.key):s\(seasonNumber)e\(episodeNumber)" }
 
@@ -705,7 +709,9 @@ public struct NextUpItem: Codable, Sendable, Hashable, Identifiable {
         stillPath: String? = nil,
         airDateText: String? = nil,
         lastWatchedSeason: Int,
-        lastWatchedEpisode: Int
+        lastWatchedEpisode: Int,
+        lastWatchedEpisodeName: String? = nil,
+        lastWatchedAt: Date? = nil
     ) {
         self.identity = identity
         self.series = series
@@ -717,6 +723,8 @@ public struct NextUpItem: Codable, Sendable, Hashable, Identifiable {
         self.airDateText = airDateText
         self.lastWatchedSeason = lastWatchedSeason
         self.lastWatchedEpisode = lastWatchedEpisode
+        self.lastWatchedEpisodeName = lastWatchedEpisodeName
+        self.lastWatchedAt = lastWatchedAt
     }
 }
 
