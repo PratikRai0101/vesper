@@ -2,42 +2,174 @@ import SwiftUI
 
 // MARK: - Palette & metrics
 
+/// Design tokens taken from the Vesper boards. Colours are exact sRGB values.
 enum VesperTheme {
-    /// True-black canvas for mini-LED / OLED displays.
+    // Surfaces
+    /// True-black canvas behind full-bleed artwork and playback.
     static let canvas = Color(red: 0, green: 0, blue: 0)
-    /// Elevated card surface (#0E0F12).
-    static let surface = Color(red: 14 / 255, green: 15 / 255, blue: 18 / 255)
-    /// Nested / raised surface.
-    static let surfaceElevated = Color(red: 22 / 255, green: 24 / 255, blue: 29 / 255)
-    static let surfaceHighlight = Color(red: 30 / 255, green: 33 / 255, blue: 40 / 255)
+    /// Page background behind standard screens (#0B0C0F).
+    static let pageBackground = Color(red: 11 / 255, green: 12 / 255, blue: 15 / 255)
+    /// Card and sheet surface (#1B1C21).
+    static let sheet = Color(red: 27 / 255, green: 28 / 255, blue: 33 / 255)
+    /// Raised panel inside a sheet (#17181C).
+    static let panel = Color(red: 23 / 255, green: 24 / 255, blue: 28 / 255)
+    /// Centred confirmation dialog surface (#24262C).
+    static let dialog = Color(red: 36 / 255, green: 38 / 255, blue: 44 / 255)
 
-    static let border = Color.white.opacity(0.10)
-    static let borderSubtle = Color.white.opacity(0.06)
-    static let borderStrong = Color.white.opacity(0.18)
+    // Legacy surface names kept so every screen shares one palette.
+    static let surface = sheet
+    static let surfaceElevated = dialog
+    static let surfaceHighlight = Color(red: 46 / 255, green: 48 / 255, blue: 56 / 255)
 
-    /// Warm cinematic champagne accent (no neon gradients).
+    // Fills
+    static let glassFill = Color(red: 38 / 255, green: 40 / 255, blue: 46 / 255).opacity(0.72)
+    static let menuFill = Color(red: 44 / 255, green: 46 / 255, blue: 54 / 255).opacity(0.92)
+    static let fieldFill = Color.white.opacity(0.10)
+    static let chipFill = Color.white.opacity(0.10)
+    static let secondaryFill = Color.white.opacity(0.16)
+    static let placeholderFill = Color.white.opacity(0.09)
+    static let scrim = Color.black.opacity(0.55)
+
+    // Lines
+    static let border = Color.white.opacity(0.12)
+    static let borderSubtle = Color.white.opacity(0.08)
+    static let borderStrong = Color.white.opacity(0.24)
+    static let divider = Color.white.opacity(0.12)
+
+    // Brand & semantics
+    /// Warm champagne accent (#E8B56A).
     static let accent = Color(red: 232 / 255, green: 181 / 255, blue: 106 / 255)
     static let accentForeground = Color(red: 20 / 255, green: 16 / 255, blue: 9 / 255)
+    /// Danger text on cards and icons (#FF8A80).
+    static let danger = Color(red: 255 / 255, green: 138 / 255, blue: 128 / 255)
+    /// Destructive action label inside dialogs (#FFA79E).
+    static let destructiveText = Color(red: 255 / 255, green: 167 / 255, blue: 158 / 255)
+    /// Destructive action fill inside dialogs (rgba(255,112,100,.18)).
+    static let destructiveFill = Color(red: 1, green: 112 / 255, blue: 100 / 255).opacity(0.18)
 
     static let textPrimary = Color.white
-    static let textSecondary = Color.white.opacity(0.68)
-    static let textTertiary = Color.white.opacity(0.42)
+    static let textSecondary = Color.white.opacity(0.72)
+    static let textTertiary = Color.white.opacity(0.48)
+    static let onDarkSecondary = Color.white.opacity(0.68)
+    static let onDarkBody = Color.white.opacity(0.80)
+    static let onDarkHero = Color.white.opacity(0.92)
 
     static let success = Color(red: 110 / 255, green: 211 / 255, blue: 154 / 255)
     static let warning = Color(red: 244 / 255, green: 189 / 255, blue: 108 / 255)
-    static let danger = Color(red: 240 / 255, green: 118 / 255, blue: 118 / 255)
     static let info = Color(red: 128 / 255, green: 196 / 255, blue: 230 / 255)
 
     static let posterAspectRatio: CGFloat = 2.0 / 3.0
     static let backdropAspectRatio: CGFloat = 16.0 / 9.0
 
     static let cornerRadius: CGFloat = 14
-    static let smallCornerRadius: CGFloat = 10
+    static let smallCornerRadius: CGFloat = 12
+}
+
+/// Corner radii measured on the boards.
+enum VesperRadius {
+    static let poster: CGFloat = 12
+    static let card: CGFloat = 14
+    static let field: CGFloat = 18
+    static let chip: CGFloat = 22
+    static let button: CGFloat = 27
+    static let menu: CGFloat = 22
+    static let sheet: CGFloat = 32
+    static let dialog: CGFloat = 36
+    static let thumb: CGFloat = 8
+    static let circle: CGFloat = 999
+}
+
+/// Screen margins, control heights and minimum tap targets.
+enum VesperLayout {
+    static let landscapeMargin: CGFloat = 48
+    static let portraitMargin: CGFloat = 40
+    static let compactMargin: CGFloat = 24
+    static let sectionSpacing: CGFloat = 36
+    static let heroTopBarHeight: CGFloat = 52
+    static let topBarTop: CGFloat = 22
+    static let profileButtonSize: CGFloat = 44
+    static let primaryButtonHeight: CGFloat = 54
+    static let glassButtonHeight: CGFloat = 54
+    static let backButtonSize: CGFloat = 48
+    static let iconButtonSize: CGFloat = 54
+    static let rowButtonSize: CGFloat = 48
+    static let minTapTarget: CGFloat = 44
+    static let chipHeight: CGFloat = 44
+    static let toggleWidth: CGFloat = 56
+    static let toggleHeight: CGFloat = 34
+    static let toggleThumb: CGFloat = 28
+    static let toggleTapWidth: CGFloat = 60
+    static let switchRowHeight: CGFloat = 78
+    static let listRowMinHeight: CGFloat = 58
+    static let dialogWidth: CGFloat = 500
+    static let sheetWidth: CGFloat = 620
+    static let menuWidth: CGFloat = 368
+    static let progressHeight: CGFloat = 4
+    static let storageBarHeight: CGFloat = 14
+
+    static func margin(for layout: VesperLayoutClass) -> CGFloat {
+        switch layout {
+        case .landscape: return landscapeMargin
+        case .portrait: return portraitMargin
+        case .compact: return compactMargin
+        }
+    }
+}
+
+/// Width breakpoints from the rules: landscape board at >= 1000 pt, portrait
+/// board from 700, single column below.
+enum VesperLayoutClass: Equatable {
+    case landscape
+    case portrait
+    case compact
+
+    init(width: CGFloat) {
+        if width >= 1000 {
+            self = .landscape
+        } else if width >= 700 {
+            self = .portrait
+        } else {
+            self = .compact
+        }
+    }
+
+    var horizontalMargin: CGFloat { VesperLayout.margin(for: self) }
+    var isCompact: Bool { self == .compact }
 }
 
 // MARK: - Typography
 
+/// Type scale from the boards. SF Pro through the system font.
 enum VesperFont {
+    // New board scale
+    static let heroTitle = Font.system(size: 66, weight: .heavy)
+    static let heroSubline = Font.system(size: 16, weight: .semibold)
+    static let heroSentence = Font.system(size: 17, weight: .regular)
+    static let sectionTitle = Font.system(size: 22, weight: .bold)
+    static let cardTitle = Font.system(size: 17, weight: .bold)
+    static let cardTitleSmall = Font.system(size: 16, weight: .semibold)
+    static let cardLabel = Font.system(size: 14, weight: .regular)
+    static let cardSub = Font.system(size: 14, weight: .regular)
+    static let navLabel = Font.system(size: 16, weight: .semibold)
+    static let primaryButton = Font.system(size: 18, weight: .bold)
+    static let glassButton = Font.system(size: 17, weight: .bold)
+    static let quietButton = Font.system(size: 15, weight: .semibold)
+    static let chip = Font.system(size: 15, weight: .semibold)
+    static let listTitle = Font.system(size: 18, weight: .semibold)
+    static let listSub = Font.system(size: 15, weight: .regular)
+    static let rowTitle = Font.system(size: 17, weight: .semibold)
+    static let rowSub = Font.system(size: 14, weight: .regular)
+    static let sheetTitle = Font.system(size: 34, weight: .heavy)
+    static let dialogTitle = Font.system(size: 28, weight: .heavy)
+    static let pageTitle = Font.system(size: 44, weight: .heavy)
+    static let messageTitle = Font.system(size: 52, weight: .heavy)
+    static let messageBody = Font.system(size: 19, weight: .regular)
+    static let fieldLabel = Font.system(size: 15, weight: .regular)
+    static let fieldText = Font.system(size: 18, weight: .medium)
+    static let footnote = Font.system(size: 16, weight: .regular)
+    static let captionSmall = Font.system(size: 13, weight: .regular)
+
+    // Legacy names preserved for existing screens.
     static func hero(_ size: CGFloat = 52) -> Font {
         .system(size: size, weight: .heavy, design: .default)
     }
@@ -440,40 +572,6 @@ struct VesperIconButtonStyle: ButtonStyle {
     }
 }
 
-struct VesperFilterChip: View {
-    let title: String
-    var count: Int? = nil
-    let isSelected: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(VesperFont.callout)
-                if let count {
-                    Text("\(count)")
-                        .font(VesperFont.micro.monospacedDigit())
-                        .opacity(0.7)
-                }
-            }
-            .foregroundStyle(isSelected ? VesperTheme.accentForeground : VesperTheme.textSecondary)
-            .padding(.horizontal, 13)
-            .padding(.vertical, 7)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(isSelected ? VesperTheme.accent : Color.white.opacity(0.07))
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(isSelected ? Color.clear : VesperTheme.border, lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.15), value: isSelected)
-    }
-}
-
 struct VesperProgressBar: View {
     let value: Double
     var tint: Color = VesperTheme.accent
@@ -483,7 +581,7 @@ struct VesperProgressBar: View {
         GeometryReader { proxy in
             ZStack(alignment: .leading) {
                 Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.14))
+                    .fill(Color.white.opacity(0.28))
                 Capsule(style: .continuous)
                     .fill(tint)
                     .frame(width: max(0, min(1, value)) * proxy.size.width)
