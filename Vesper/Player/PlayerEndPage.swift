@@ -164,10 +164,6 @@ struct PlayerEndPage: View {
     // MARK: - Or one more
 
     /// Video thumbnails carry text up to their edges, so they are shown whole.
-    private var hasVideo: Bool {
-        items.contains { if case .video = $0.target { true } else { false } }
-    }
-
     private var oneMore: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Or one more")

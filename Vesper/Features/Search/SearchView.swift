@@ -280,8 +280,7 @@ struct SearchView: View {
                 VesperWideCardRow(
                     items: picks.map { SearchCopy.wideItem($0) }
                         + [video?.wideItem(eyebrow: "Video")].compactMap { $0 },
-                    layout: layout,
-                    imageAspectRatio: 16.0 / 9.0
+                    layout: layout
                 ) { item in
                     if let title = picks.first(where: { TitleIdentity(title: $0).key == item.id }) {
                         router.push(title)

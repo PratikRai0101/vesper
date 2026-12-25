@@ -22,8 +22,7 @@ struct DownloadsReadySection: View {
                         accessibilityLabel: pick.accessibilityLabel
                     )
                 },
-                layout: layout,
-                imageAspectRatio: layout == .landscape ? 352.0 / 180.0 : 16.0 / 9.0
+                layout: layout
             ) { item in
                 if let pick = picks.first(where: { $0.id == item.id }) {
                     onPlay(pick.downloadID)
@@ -390,8 +389,7 @@ struct DownloadsEmptyState: View {
                     VesperSectionHeading(title: VesperThree.heading("Three worth taking with you", count: suggestions.count))
                     VesperWideCardRow(
                         items: suggestions.map(\.cardItem),
-                        layout: layout,
-                        imageAspectRatio: 16.0 / 9.0
+                        layout: layout
                     ) { item in
                         if let suggestion = suggestions.first(where: { $0.id == item.id }) {
                             onSelect(suggestion.title)

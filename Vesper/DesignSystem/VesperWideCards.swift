@@ -34,7 +34,6 @@ struct VesperWideCardItem: Identifiable, Hashable {
 struct VesperWideCard: View {
     let item: VesperWideCardItem
     /// Width divided by height of the still.
-    var imageAspectRatio: CGFloat = 16.0 / 9.0
     var cornerRadius: CGFloat = VesperRadius.card
 
     var body: some View {
@@ -45,7 +44,7 @@ struct VesperWideCard: View {
                     cornerRadius: cornerRadius,
                     placeholderIcon: "photo"
                 )
-                .aspectRatio(imageAspectRatio, contentMode: .fit)
+                .aspectRatio(VesperTheme.backdropAspectRatio, contentMode: .fit)
                 .frame(maxWidth: .infinity)
 
                 if let progress = item.progress {
@@ -87,7 +86,6 @@ struct VesperWideCard: View {
 struct VesperWideCardRow: View {
     let items: [VesperWideCardItem]
     let layout: VesperLayoutClass
-    var imageAspectRatio: CGFloat = 16.0 / 9.0
     let onSelect: (VesperWideCardItem) -> Void
 
     var body: some View {
@@ -112,7 +110,7 @@ struct VesperWideCardRow: View {
             Button {
                 onSelect(item)
             } label: {
-                VesperWideCard(item: item, imageAspectRatio: imageAspectRatio)
+                VesperWideCard(item: item)
             }
             .buttonStyle(.plain)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -157,7 +155,6 @@ struct VesperWideCardRow: View {
                     )
                 ],
                 layout: .landscape,
-                imageAspectRatio: 352.0 / 180.0,
                 onSelect: { _ in }
             )
         }

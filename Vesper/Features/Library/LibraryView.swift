@@ -252,8 +252,7 @@ struct LibraryView: View {
                 VesperWideCardRow(
                     items: picks.map { LibraryThreeCopy.item($0) }
                         + [video?.wideItem(eyebrow: "From Picks")].compactMap { $0 },
-                    layout: layout,
-                    imageAspectRatio: layout == .landscape && video == nil ? 352.0 / 180.0 : 16.0 / 9.0
+                    layout: layout
                 ) { item in
                     if let pick = picks.first(where: { $0.identityKey == item.id }) {
                         router.push(pick.title)

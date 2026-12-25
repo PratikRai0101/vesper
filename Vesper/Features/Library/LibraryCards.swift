@@ -113,7 +113,6 @@ struct LibraryEmptyState: View {
                     VesperWideCardRow(
                         items: startPicks,
                         layout: layout,
-                        imageAspectRatio: 16.0 / 9.0,
                         onSelect: onSelect
                     )
                 }
@@ -155,7 +154,6 @@ struct LibraryEmptyState: View {
                         )
                     ],
                     layout: .landscape,
-                    imageAspectRatio: 352.0 / 180.0,
                     onSelect: { _ in }
                 )
             }
