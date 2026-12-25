@@ -7,32 +7,24 @@ struct TunePicksView: View {
 
     @State private var isAdding = false
     @State private var before: PicksState?
+    @State private var showsAllChannels = false
 
     private var picks: PicksModel { container.picks }
 
     var body: some View {
         VesperPage(onBack: { router.goBack() }, topInset: 104) { layout, _ in
-            VStack(alignment: .leading, spacing: 0) {
-                Text("Tune my picks")
-                    .font(VesperFont.pageTitle)
-                    .tracking(-1.3)
-                    .accessibilityAddTraits(.isHeader)
-                Text("Vesper learns from what you finish, save and skip. Change anything it got wrong.")
-                    .font(.system(size: 17))
-                    .lineSpacing(4)
-                    .foregroundStyle(Color.white.opacity(0.76))
-                    .frame(maxWidth: 520, alignment: .leading)
-                    .padding(.top, 12)
-                    .padding(.bottom, 30)
+            Group {
                 if layout == .landscape {
                     HStack(alignment: .top, spacing: 80) {
-                        themes.frame(maxWidth: 520)
+                        VStack(alignment: .leading, spacing: 0) { heading; themes }
+                            .frame(maxWidth: 520)
                         VStack(alignment: .leading, spacing: 44) { channels; leftOut; yourData }
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 68)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 44) {
-                        themes
+                        VStack(alignment: .leading, spacing: 0) { heading; themes }
                         channels
                         if layout == .portrait {
                             HStack(alignment: .top, spacing: 40) {
@@ -68,6 +60,22 @@ struct TunePicksView: View {
         Task { await picks.chooseAgain() }
     }
 
+    @ViewBuilder
+    private var heading: some View {
+        Text("Tune my picks")
+            .font(VesperFont.pageTitle)
+            .tracking(-1.3)
+            .accessibilityAddTraits(.isHeader)
+        Text("Vesper learns from what you finish, save and skip. Change anything it got wrong.")
+            .font(.system(size: 17))
+            .lineSpacing(4)
+            .foregroundStyle(Color.white.opacity(0.76))
+            .frame(maxWidth: 520, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 12)
+            .padding(.bottom, 30)
+    }
+
     // MARK: - Themes
 
     private var themes: some View {
@@ -76,7 +84,7 @@ struct TunePicksView: View {
                 ViewThatFits(in: .horizontal) {
                     HStack {
                         name(of: theme)
-                        Spacer(minLength: 16)
+                        Spacer(minLength: 8)
                         choice(for: theme)
                     }
                     VStack(alignment: .leading, spacing: 10) {
@@ -127,10 +135,13 @@ struct TunePicksView: View {
     // MARK: - Channels
 
     private var channels: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let all = picks.state.channelsByMix
+        // Two more would not be worth a button.
+        let shown = showsAllChannels || all.count <= 14 ? all : Array(all.prefix(12))
+        return VStack(alignment: .leading, spacing: 14) {
             VesperSectionHeading(title: "Channels it picks from")
             FlowLayout(spacing: 10) {
-                ForEach(picks.state.channels) { channel in
+                ForEach(shown) { channel in
                     Button {
                         picks.change { $0.removeChannel(channel.id) }
                     } label: {
@@ -149,6 +160,19 @@ struct TunePicksView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Remove \(channel.name)")
+                }
+                if shown.count < all.count {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.25)) { showsAllChannels = true }
+                    } label: {
+                        Text("Show all \(all.count)")
+                            .font(VesperFont.chip)
+                            .foregroundStyle(Color.white.opacity(0.8))
+                            .padding(.horizontal, 14)
+                            .frame(height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
                 Button { isAdding = true } label: {
                     HStack(spacing: 8) {

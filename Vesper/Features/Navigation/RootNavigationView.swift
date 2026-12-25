@@ -260,6 +260,13 @@ struct RootNavigationView: View {
         .onChange(of: router.selection) { _, _ in
             showAccountMenu = false
         }
+        .task(id: container.profileManager.activeProfileID) {
+            // Today's Picks are ready before they are opened, for viewers who
+            // use them. Home loads first.
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled, container.picks.edition != nil else { return }
+            await container.picks.prepare()
+        }
         .preferredColorScheme(.dark)
     }
 
