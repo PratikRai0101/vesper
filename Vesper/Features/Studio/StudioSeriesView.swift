@@ -76,13 +76,13 @@ struct StudioSeriesView: View {
         }
         let contentTop: CGFloat = switch layout {
         case .landscape: 176
-        case .portrait: 270
-        case .compact: 128
+        case .portrait: 230
+        case .compact: 100
         }
         let episodesTop: CGFloat = switch layout {
         case .landscape: 518
-        case .portrait: 560
-        case .compact: 420
+        case .portrait: 610
+        case .compact: 460
         }
 
         return ZStack(alignment: .topLeading) {
