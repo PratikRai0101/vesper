@@ -95,6 +95,7 @@ public final class DownloadManager {
     @ObservationIgnored var enqueuingIDs: Set<String> = []
     @ObservationIgnored var directSources: [String: DirectDownloadSource] = [:]
     @ObservationIgnored var directActiveIDs: Set<String> = []
+    @ObservationIgnored var directCurrentTaskIDs: [String: Int] = [:]
     @ObservationIgnored var directResolvedAttempts: Set<String> = []
     @ObservationIgnored var directRestartedFresh: Set<String> = []
     @ObservationIgnored var directSpaceCheckedTotals: [String: Int64] = [:]

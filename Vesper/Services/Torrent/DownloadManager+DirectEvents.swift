@@ -6,18 +6,63 @@ extension DownloadManager {
     func handleDirectEvent(_ event: DirectDownloadEvent) async {
         await ensureLoaded()
         switch event {
-        case .progress(let itemID, let downloadedBytes, let totalBytes, let timestamp):
+        case .progress(let itemID, let taskID, let downloadedBytes, let totalBytes, let timestamp):
+            guard acceptProgressTask(itemID: itemID, taskID: taskID) else { return }
             await handleDirectProgress(
                 itemID: itemID,
                 downloadedBytes: downloadedBytes,
                 totalBytes: totalBytes,
                 timestamp: timestamp
             )
-        case .finished(let itemID, let fileURL, let totalBytes):
-            await handleDirectFinished(itemID: itemID, fileURL: fileURL, totalBytes: totalBytes)
-        case .failed(let itemID, let reason, let wasResume):
+        case .finished(let itemID, let taskID, let fileURL, let totalBytes):
+            await handleDirectFinishedEvent(
+                itemID: itemID,
+                taskID: taskID,
+                fileURL: fileURL,
+                totalBytes: totalBytes
+            )
+        case .failed(let itemID, let taskID, let reason, let wasResume):
+            guard acceptFailureTask(itemID: itemID, taskID: taskID) else { return }
             await handleDirectFailure(itemID: itemID, reason: reason, wasResume: wasResume)
         }
+    }
+
+    private func acceptProgressTask(itemID: String, taskID: Int) -> Bool {
+        guard directActiveIDs.contains(itemID) else { return false }
+        if let current = directCurrentTaskIDs[itemID] {
+            return current == taskID
+        }
+        // An event can race the return value of `start`; adopt the first one.
+        directCurrentTaskIDs[itemID] = taskID
+        return true
+    }
+
+    private func acceptFailureTask(itemID: String, taskID: Int) -> Bool {
+        guard let current = directCurrentTaskIDs[itemID] else {
+            return directActiveIDs.contains(itemID)
+        }
+        return current == taskID
+    }
+
+    private func handleDirectFinishedEvent(
+        itemID: String,
+        taskID: Int,
+        fileURL: URL,
+        totalBytes: Int64
+    ) async {
+        if let current = directCurrentTaskIDs[itemID], current != taskID {
+            // An older task finished with a valid file: keep it and stop the newer one.
+            await directTransport.cancel(itemID: itemID)
+            directActiveIDs.remove(itemID)
+            directCurrentTaskIDs.removeValue(forKey: itemID)
+            cancelDirectProgressTasks(itemID)
+        } else if directCurrentTaskIDs[itemID] == nil, !directActiveIDs.contains(itemID) {
+            // Finished after a pause/delete or already completed.
+            guard let item = downloads.first(where: { $0.id == itemID }), item.state != .completed else {
+                return
+            }
+        }
+        await handleDirectFinished(itemID: itemID, fileURL: fileURL, totalBytes: totalBytes)
     }
 
     private func handleDirectProgress(
@@ -152,6 +197,7 @@ extension DownloadManager {
         totalBytes: Int64
     ) async {
         directActiveIDs.remove(itemID)
+        directCurrentTaskIDs.removeValue(forKey: itemID)
         cancelDirectProgressTasks(itemID)
         directPendingProgress.removeValue(forKey: itemID)
         directSpeedSamples.removeValue(forKey: itemID)
@@ -203,6 +249,7 @@ extension DownloadManager {
         guard let index = downloads.firstIndex(where: { $0.id == itemID }),
               downloads[index].state == .downloading else { return }
         directActiveIDs.remove(itemID)
+        directCurrentTaskIDs.removeValue(forKey: itemID)
         cancelDirectProgressTasks(itemID)
         directPendingProgress.removeValue(forKey: itemID)
         directSpeedSamples.removeValue(forKey: itemID)
@@ -276,6 +323,7 @@ extension DownloadManager {
 
     func failDirectItem(id: String, message: String, removeSource: Bool) async {
         directActiveIDs.remove(id)
+        directCurrentTaskIDs.removeValue(forKey: id)
         cancelDirectProgressTasks(id)
         directPendingProgress.removeValue(forKey: id)
         directSpeedSamples.removeValue(forKey: id)
@@ -350,6 +398,7 @@ extension DownloadManager {
                         }
                         downloads[index] = updated
                         directActiveIDs.insert(updated.id)
+                        directCurrentTaskIDs[updated.id] = task.taskID
                         directSpeedSamples[updated.id] = DirectSpeedSample(
                             bytes: updated.downloadedBytes,
                             time: now(),
@@ -400,6 +449,7 @@ extension DownloadManager {
         for index in downloads.indices where directActiveIDs.contains(downloads[index].id) {
             let id = downloads[index].id
             guard let task = byID[id] else { continue }
+            if let current = directCurrentTaskIDs[id], current != task.taskID { continue }
             var updated = downloads[index]
             if task.downloadedBytes > updated.downloadedBytes {
                 updated.downloadedBytes = task.downloadedBytes

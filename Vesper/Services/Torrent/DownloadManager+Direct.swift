@@ -290,6 +290,7 @@ extension DownloadManager {
 
     func clearDirectTransferState(for itemID: String, cancelTransport: Bool) async {
         directActiveIDs.remove(itemID)
+        directCurrentTaskIDs.removeValue(forKey: itemID)
         cancelDirectProgressTasks(itemID)
         directPendingProgress.removeValue(forKey: itemID)
         directSpeedSamples.removeValue(forKey: itemID)
@@ -433,9 +434,15 @@ extension DownloadManager {
         cancelDirectProgressTasks(itemID)
         directActiveIDs.insert(itemID)
         do {
-            try await directTransport.start(itemID: itemID, request: request, resumeData: resumeData)
+            let taskID = try await directTransport.start(
+                itemID: itemID,
+                request: request,
+                resumeData: resumeData
+            )
+            directCurrentTaskIDs[itemID] = taskID
         } catch {
             directActiveIDs.remove(itemID)
+            directCurrentTaskIDs.removeValue(forKey: itemID)
             await failDirectItem(
                 id: itemID,
                 message: error.localizedDescription,
@@ -446,6 +453,7 @@ extension DownloadManager {
         if let latest = downloads.first(where: { $0.id == itemID }), latest.state != .downloading {
             await directTransport.cancel(itemID: itemID)
             directActiveIDs.remove(itemID)
+            directCurrentTaskIDs.removeValue(forKey: itemID)
         }
     }
 
@@ -464,6 +472,7 @@ extension DownloadManager {
         if directActiveIDs.contains(id) || startingDownloadIDs.contains(id) {
             let outcome = await directTransport.pause(itemID: id)
             directActiveIDs.remove(id)
+            directCurrentTaskIDs.removeValue(forKey: id)
             if let data = outcome.resumeData, !data.isEmpty {
                 directStore.writeResumeData(data, for: id)
                 item.downloadedBytes = max(item.downloadedBytes, outcome.downloadedBytes)
@@ -507,6 +516,7 @@ extension DownloadManager {
 
     func cancelDirectDownload(id: String) async {
         directActiveIDs.remove(id)
+        directCurrentTaskIDs.removeValue(forKey: id)
         cancelDirectProgressTasks(id)
         directPendingProgress.removeValue(forKey: id)
         directSpeedSamples.removeValue(forKey: id)

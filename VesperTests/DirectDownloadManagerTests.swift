@@ -1090,6 +1090,112 @@ final class DirectDownloadManagerTests: XCTestCase {
         }
     }
 
+
+    func testProgressAndFailureFromOlderTaskAreIgnored() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/movie")!,
+            titleID: "tmdb:111",
+            displayName: "Movie"
+        )
+        await transport.emitProgress(itemID: item.id, downloadedBytes: 50, totalBytes: 1_000)
+        _ = await waitUntil { manager.downloads.first?.downloadedBytes == 50 }
+        try await manager.pause(id: item.id)
+        try await manager.resume(id: item.id)
+        let taskIDs = transport.startCalls.map(\.taskID)
+        XCTAssertEqual(taskIDs.count, 2)
+        XCTAssertNotEqual(taskIDs[0], taskIDs[1])
+        let oldTaskID = taskIDs[0]
+        let currentTaskID = taskIDs[1]
+        XCTAssertEqual(manager.downloads.first?.state, .downloading)
+
+        await transport.emitProgress(
+            itemID: item.id,
+            taskID: oldTaskID,
+            downloadedBytes: 999,
+            totalBytes: 1_000
+        )
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(manager.downloads.first?.downloadedBytes, 0)
+        XCTAssertNil(manager.liveTransferStats[item.id])
+
+        await transport.fail(
+            itemID: item.id,
+            taskID: oldTaskID,
+            reason: .wire(.webPage)
+        )
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(manager.downloads.first?.state, .downloading)
+        XCTAssertNil(manager.downloads.first?.errorMessage)
+
+        await transport.emitProgress(
+            itemID: item.id,
+            taskID: currentTaskID,
+            downloadedBytes: 200,
+            totalBytes: 1_000
+        )
+        let progressed = await waitUntil {
+            manager.downloads.first?.downloadedBytes == 200
+        }
+        XCTAssertTrue(progressed)
+        await transport.fail(
+            itemID: item.id,
+            taskID: currentTaskID,
+            reason: .wire(.webPage)
+        )
+        let failed = await waitUntil { manager.downloads.first?.state == .failed }
+        XCTAssertTrue(failed)
+        XCTAssertTrue(
+            manager.downloads.first?.errorMessage?.localizedCaseInsensitiveContains("web page") == true
+        )
+    }
+
+    func testOlderTaskFinishingWithValidFileWinsAndCancelsNewerTask() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads")
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://cdn.example.com/movie")!,
+            titleID: "tmdb:112",
+            displayName: "Movie"
+        )
+        try await manager.pause(id: item.id)
+        try await manager.resume(id: item.id)
+        let taskIDs = transport.startCalls.map(\.taskID)
+        XCTAssertEqual(taskIDs.count, 2)
+        let oldTaskID = taskIDs[0]
+        let currentTaskID = taskIDs[1]
+        XCTAssertNotEqual(oldTaskID, currentTaskID)
+        XCTAssertEqual(transport.currentActiveTasks.first?.taskID, currentTaskID)
+
+        await transport.complete(
+            itemID: item.id,
+            taskID: oldTaskID,
+            data: Data("old-valid-file".utf8),
+            fileName: "Old.Valid.mkv"
+        )
+        let completed = await waitUntil { manager.downloads.first?.state == .completed }
+        XCTAssertTrue(completed)
+        let final = try XCTUnwrap(manager.downloads.first)
+        XCTAssertTrue(final.outputPath.hasSuffix("Old.Valid.mkv"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: final.outputPath)), Data("old-valid-file".utf8))
+        XCTAssertTrue(transport.cancelledItemIDs.contains(item.id), "The newer task must be cancelled")
+        XCTAssertTrue(transport.currentActiveTasks.isEmpty)
+        XCTAssertEqual(transport.startCalls.count, 2)
+    }
+
     func testProgressAndPersistIntervalsDefaultToTwiceASecondAndEveryFewSeconds() async throws {
         let profileManager = try await makeProfileManager()
         let downloadsDirectory = try makeDirectory("downloads")

@@ -50,17 +50,20 @@ public enum DirectDownloadTaskState: Sendable, Equatable {
 
 public struct DirectDownloadActiveTask: Sendable, Equatable {
     public var itemID: String
+    public var taskID: Int
     public var downloadedBytes: Int64
     public var totalBytes: Int64?
     public var state: DirectDownloadTaskState
 
     public init(
         itemID: String,
+        taskID: Int = 0,
         downloadedBytes: Int64,
         totalBytes: Int64? = nil,
         state: DirectDownloadTaskState = .running
     ) {
         self.itemID = itemID
+        self.taskID = taskID
         self.downloadedBytes = downloadedBytes
         self.totalBytes = totalBytes
         self.state = state
@@ -95,9 +98,24 @@ public enum DirectDownloadFailureReason: Sendable, Equatable {
 }
 
 public enum DirectDownloadEvent: Sendable {
-    case progress(itemID: String, downloadedBytes: Int64, totalBytes: Int64?, timestamp: Date)
-    case finished(itemID: String, fileURL: URL, totalBytes: Int64)
-    case failed(itemID: String, reason: DirectDownloadFailureReason, wasResume: Bool)
+    case progress(
+        itemID: String,
+        taskID: Int,
+        downloadedBytes: Int64,
+        totalBytes: Int64?,
+        timestamp: Date
+    )
+    case finished(itemID: String, taskID: Int, fileURL: URL, totalBytes: Int64)
+    case failed(itemID: String, taskID: Int, reason: DirectDownloadFailureReason, wasResume: Bool)
+
+    var itemID: String {
+        switch self {
+        case .progress(let itemID, _, _, _, _),
+             .finished(let itemID, _, _, _),
+             .failed(let itemID, _, _, _):
+            return itemID
+        }
+    }
 }
 
 public typealias DirectDownloadEventHandler = @Sendable (DirectDownloadEvent) async -> Void
@@ -109,7 +127,7 @@ public protocol DirectDownloadTransport: AnyObject {
     var eventHandler: DirectDownloadEventHandler? { get set }
     func registerDestination(_ destination: DirectDownloadDestination)
     func unregisterDestination(itemID: String)
-    func start(itemID: String, request: URLRequest, resumeData: Data?) async throws
+    func start(itemID: String, request: URLRequest, resumeData: Data?) async throws -> Int
     func pause(itemID: String) async -> DirectDownloadPauseOutcome
     func cancel(itemID: String) async
     func activeTasks() async -> [DirectDownloadActiveTask]

@@ -7,6 +7,7 @@ import XCTest
 final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sendable {
     struct StartCall {
         var itemID: String
+        var taskID: Int
         var request: URLRequest
         var resumeData: Data?
     }
@@ -19,6 +20,7 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
     private var pausedCalls: [String] = []
     private var cancelledCalls: [String] = []
     private var activeTasksCalls = 0
+    private var nextTaskID = 0
     private var _startError: Error?
     private var _pauseHandler: ((String, DirectDownloadActiveTask?) -> DirectDownloadPauseOutcome)?
 
@@ -80,14 +82,23 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
         lock.unlock()
     }
 
-    func start(itemID: String, request: URLRequest, resumeData: Data?) async throws {
+    func start(itemID: String, request: URLRequest, resumeData: Data?) async throws -> Int {
         lock.lock()
         let error = _startError
         let hasDestination = destinations[itemID] != nil
+        var taskID = 0
         if error == nil && hasDestination {
-            startCallsStorage.append(StartCall(itemID: itemID, request: request, resumeData: resumeData))
+            nextTaskID += 1
+            taskID = nextTaskID
+            startCallsStorage.append(StartCall(
+                itemID: itemID,
+                taskID: taskID,
+                request: request,
+                resumeData: resumeData
+            ))
             running[itemID] = DirectDownloadActiveTask(
                 itemID: itemID,
+                taskID: taskID,
                 downloadedBytes: 0,
                 totalBytes: nil
             )
@@ -95,6 +106,7 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
         lock.unlock()
         if let error { throw error }
         guard hasDestination else { throw DirectDownloadTransportError.missingDestination }
+        return taskID
     }
 
     func pause(itemID: String) async -> DirectDownloadPauseOutcome {
@@ -136,8 +148,16 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
         state: DirectDownloadTaskState = .running
     ) {
         lock.lock()
+        let taskID: Int
+        if let existing = running[itemID] {
+            taskID = existing.taskID
+        } else {
+            nextTaskID += 1
+            taskID = nextTaskID
+        }
         running[itemID] = DirectDownloadActiveTask(
             itemID: itemID,
+            taskID: taskID,
             downloadedBytes: downloadedBytes,
             totalBytes: totalBytes,
             state: state
@@ -147,12 +167,18 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
 
     func emitProgress(
         itemID: String,
+        taskID: Int? = nil,
         downloadedBytes: Int64,
         totalBytes: Int64?,
         timestamp: Date = Date()
     ) async {
         lock.lock()
-        if var task = running[itemID] {
+        let resolvedTaskID = taskID ?? running[itemID]?.taskID ?? 0
+        if let explicit = taskID, var task = running[itemID], task.taskID == explicit {
+            task.downloadedBytes = downloadedBytes
+            task.totalBytes = totalBytes
+            running[itemID] = task
+        } else if taskID == nil, var task = running[itemID] {
             task.downloadedBytes = downloadedBytes
             task.totalBytes = totalBytes
             running[itemID] = task
@@ -161,17 +187,26 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
         lock.unlock()
         await currentHandler?(.progress(
             itemID: itemID,
+            taskID: resolvedTaskID,
             downloadedBytes: downloadedBytes,
             totalBytes: totalBytes,
             timestamp: timestamp
         ))
     }
 
-    func complete(itemID: String, data: Data, fileName: String? = nil) async {
+    func complete(
+        itemID: String,
+        taskID: Int? = nil,
+        data: Data,
+        fileName: String? = nil
+    ) async {
         lock.lock()
         let destination = destinations[itemID]
         let currentHandler = handler
-        running.removeValue(forKey: itemID)
+        let resolvedTaskID = taskID ?? running[itemID]?.taskID ?? 0
+        if taskID == nil || running[itemID]?.taskID == resolvedTaskID {
+            running.removeValue(forKey: itemID)
+        }
         lock.unlock()
         guard let destination, let currentHandler else { return }
         let url = destination.directory.appendingPathComponent(fileName ?? "file.mp4")
@@ -182,6 +217,7 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
         try? data.write(to: url)
         await currentHandler(.finished(
             itemID: itemID,
+            taskID: resolvedTaskID,
             fileURL: url,
             totalBytes: Int64(data.count)
         ))
@@ -189,13 +225,22 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
 
     func fail(
         itemID: String,
+        taskID: Int? = nil,
         reason: DirectDownloadFailureReason,
         wasResume: Bool = false
     ) async {
         lock.lock()
-        running.removeValue(forKey: itemID)
         let currentHandler = handler
+        let resolvedTaskID = taskID ?? running[itemID]?.taskID ?? 0
+        if taskID == nil || running[itemID]?.taskID == resolvedTaskID {
+            running.removeValue(forKey: itemID)
+        }
         lock.unlock()
-        await currentHandler?(.failed(itemID: itemID, reason: reason, wasResume: wasResume))
+        await currentHandler?(.failed(
+            itemID: itemID,
+            taskID: resolvedTaskID,
+            reason: reason,
+            wasResume: wasResume
+        ))
     }
 }

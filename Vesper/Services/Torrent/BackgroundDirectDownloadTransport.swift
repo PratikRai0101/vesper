@@ -115,7 +115,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         lock.unlock()
     }
 
-    public func start(itemID: String, request: URLRequest, resumeData: Data?) async throws {
+    public func start(itemID: String, request: URLRequest, resumeData: Data?) async throws -> Int {
         let (hasDestination, session) = withLock {
             (destinations[itemID] != nil, sessionLocked())
         }
@@ -129,14 +129,16 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         } else {
             task = session.downloadTask(with: request)
         }
-        withLock {
+        let taskID = withLock { () -> Int in
             task.taskDescription = itemID
             taskItemIDs[task.taskIdentifier] = itemID
             if resumeData?.isEmpty == false {
                 startedWithResume.insert(task.taskIdentifier)
             }
+            return task.taskIdentifier
         }
         task.resume()
+        return taskID
     }
 
     public func pause(itemID: String) async -> DirectDownloadPauseOutcome {
@@ -204,6 +206,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
                 result.append(
                     DirectDownloadActiveTask(
                         itemID: itemID,
+                        taskID: task.taskIdentifier,
                         downloadedBytes: max(0, received),
                         totalBytes: expected > 0 ? expected : nil,
                         state: state
@@ -316,6 +319,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil
         emit(.progress(
             itemID: itemID,
+            taskID: taskID,
             downloadedBytes: totalBytesWritten,
             totalBytes: expected,
             timestamp: Date()
@@ -341,6 +345,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
             markFailed(taskID: taskID)
             emit(.failed(
                 itemID: itemID,
+                taskID: taskID,
                 reason: .network("The Download's destination is unavailable."),
                 wasResume: false
             ))
@@ -358,6 +363,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
             markFailed(taskID: taskID)
             emit(.failed(
                 itemID: itemID,
+                taskID: taskID,
                 reason: .wire(failure),
                 wasResume: wasStartedWithResume(taskID: taskID)
             ))
@@ -367,6 +373,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
             markFailed(taskID: taskID)
             emit(.failed(
                 itemID: itemID,
+                taskID: taskID,
                 reason: .wire(failure),
                 wasResume: wasStartedWithResume(taskID: taskID)
             ))
@@ -394,6 +401,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
             markFailed(taskID: taskID)
             emit(.failed(
                 itemID: itemID,
+                taskID: taskID,
                 reason: .network("Could not save the downloaded file. Check free space and try again."),
                 wasResume: false
             ))
@@ -403,7 +411,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         lock.lock()
         finishedTaskIDs.insert(taskID)
         lock.unlock()
-        emit(.finished(itemID: itemID, fileURL: finalURL, totalBytes: size))
+        emit(.finished(itemID: itemID, taskID: taskID, fileURL: finalURL, totalBytes: size))
     }
 
     public func urlSession(
@@ -427,12 +435,14 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
             if wasResumed {
                 emit(.failed(
                     itemID: itemID,
+                    taskID: taskID,
                     reason: .resumeFailed(Self.plainMessage(for: error)),
                     wasResume: true
                 ))
             } else {
                 emit(.failed(
                     itemID: itemID,
+                    taskID: taskID,
                     reason: .network(Self.plainMessage(for: error)),
                     wasResume: false
                 ))
@@ -441,6 +451,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         }
         emit(.failed(
             itemID: itemID,
+            taskID: taskID,
             reason: .network("The Download finished without a file. Try again."),
             wasResume: false
         ))
@@ -469,7 +480,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         failedTaskIDs.insert(taskID)
         let wasResumed = startedWithResume.contains(taskID)
         lock.unlock()
-        emit(.failed(itemID: itemID, reason: .wire(failure), wasResume: wasResumed))
+        emit(.failed(itemID: itemID, taskID: taskID, reason: .wire(failure), wasResume: wasResumed))
         task.cancel()
     }
 
