@@ -199,6 +199,7 @@ struct PlayerEndPage: View {
                     width: cardWidth,
                     titleSize: 17,
                     titleWeight: .bold,
+                    titleLines: 2,
                     artworkAspectRatio: metrics.layout == .landscape ? 352.0 / 170.0 : 16.0 / 9.0
                 )
                 .overlay(alignment: .top) {

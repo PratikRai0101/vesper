@@ -157,6 +157,9 @@ struct VesperLandscapeCard: View {
     var width: CGFloat? = nil
     var titleSize: CGFloat = 16
     var titleWeight: Font.Weight = .semibold
+    /// Cards of a set width usually sit in scrolling rows that take their height
+    /// from the first card, so their titles get one line unless told otherwise.
+    var titleLines: Int? = nil
     var isSelected: Bool = false
     var cornerRadius: CGFloat = VesperRadius.card
     var artworkAspectRatio: CGFloat = VesperTheme.backdropAspectRatio
@@ -166,6 +169,7 @@ struct VesperLandscapeCard: View {
             ZStack(alignment: .bottom) {
                 VesperArtworkView(url: imageURL, cornerRadius: cornerRadius, placeholderIcon: "photo")
                     .aspectRatio(artworkAspectRatio, contentMode: .fit)
+                    .frame(width: width, height: width.map { $0 / artworkAspectRatio })
                 if let progress {
                     VesperProgressBar(value: progress, height: VesperLayout.progressHeight)
                         .padding(.horizontal, 12)
@@ -190,7 +194,7 @@ struct VesperLandscapeCard: View {
             Text(title)
                 .font(.system(size: titleSize, weight: titleWeight))
                 .foregroundStyle(VesperTheme.textPrimary)
-                .lineLimit(2)
+                .lineLimit(titleLines ?? (width == nil ? 2 : 1))
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, eyebrow == nil || eyebrow?.isEmpty == true ? 10 : 3)
