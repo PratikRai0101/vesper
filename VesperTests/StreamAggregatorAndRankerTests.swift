@@ -29,6 +29,26 @@ final class StreamAggregatorAndRankerTests: XCTestCase {
         String(repeating: String(character), count: 40)
     }
 
+    func testAV1RanksLastOfItsResolutionWithoutAHardwareDecoder() {
+        func score(_ codec: String, _ quality: String, hardware: Bool) -> Int {
+            StreamRanker.score(
+                stream: Stream(
+                    id: codec + quality,
+                    source: .direct(url: URL(string: "https://cdn.example.com/video.mkv")!),
+                    quality: quality,
+                    hdrFormat: codec == "AV1" ? "HDR" : nil,
+                    codec: codec
+                ),
+                isLocalDownload: false,
+                decodesAV1InHardware: hardware
+            )
+        }
+
+        XCTAssertLessThan(score("AV1", "1080p", hardware: false), score("H.264", "1080p", hardware: false))
+        XCTAssertGreaterThan(score("AV1", "1080p", hardware: false), score("HEVC", "720p", hardware: false))
+        XCTAssertGreaterThan(score("AV1", "1080p", hardware: true), score("H.264", "1080p", hardware: true))
+    }
+
     private func allowAllGuard() -> P2PNetworkGuard {
         P2PNetworkGuard(snapshotProvider: {
             P2PNetworkSnapshot(isConnected: true, isWiFi: true, isVPNActive: true)

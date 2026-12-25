@@ -1,4 +1,5 @@
 import Foundation
+import VideoToolbox
 
 /// A Stream candidate annotated with its P2P safety decision local-Download
 /// status, and ranking score.
@@ -233,7 +234,15 @@ public struct StreamRanker: Sendable {
         return 0
     }
 
-    public static func score(stream: Stream, isLocalDownload: Bool) -> Int {
+    /// Older iPads decode AV1 on the processor, which is hot and drains the
+    /// battery.
+    public static let decodesAV1InHardware = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
+
+    public static func score(
+        stream: Stream,
+        isLocalDownload: Bool,
+        decodesAV1InHardware: Bool = decodesAV1InHardware
+    ) -> Int {
         var score = 0
         if isLocalDownload {
             score += 10_000_000
@@ -272,7 +281,10 @@ public struct StreamRanker: Sendable {
         }
 
         if let codec = stream.codec?.lowercased() {
-            if codec.contains("hevc") || codec.contains("265") || codec.contains("av1") {
+            if codec.contains("av1") {
+                // Below every other Stream of the same resolution.
+                score += decodesAV1InHardware ? 100 : -30_000
+            } else if codec.contains("hevc") || codec.contains("265") {
                 score += 100
             }
         }
