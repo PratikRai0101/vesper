@@ -81,7 +81,7 @@ struct TitleDetailHeroView: View {
                     .font(.system(size: 17))
                     .lineSpacing(4)
                     .foregroundStyle(title.kind == .series ? Color.white.opacity(0.88) : Color.white)
-                    .lineLimit(4)
+                    .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: layout == .compact ? .infinity : overviewWidth, alignment: .leading)
             }
@@ -239,7 +239,7 @@ struct TitleDetailHeroView: View {
                 onLove()
             } label: {
                 Label(
-                    feedback == .liked ? "Loved it" : "Love it",
+                    "Love it",
                     systemImage: feedback == .liked ? "heart.fill" : "heart"
                 )
             }
@@ -247,8 +247,8 @@ struct TitleDetailHeroView: View {
                 onNotForMe()
             } label: {
                 Label(
-                    feedback == .disliked ? "Not for me (selected)" : "Not for me",
-                    systemImage: "hand.thumbsdown"
+                    "Not for me",
+                    systemImage: feedback == .disliked ? "hand.thumbsdown.fill" : "hand.thumbsdown"
                 )
             }
             if trailerAvailable && title.kind == .series {

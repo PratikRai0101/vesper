@@ -339,6 +339,45 @@ final class DetailComponentsTests: XCTestCase {
         XCTAssertEqual(details.cast.first?.character, "Franck")
     }
 
+    func testTMDBCollectionAndCompanyDiscoverRequests() async throws {
+        MockURLProtocol.setHandler { request in
+            switch request.path {
+            case "/3/collection/900":
+                return .json("""
+                {"id": 900, "name": "Blender Collection", "parts":[
+                  {"id": 100, "title": "Coffee Run", "release_date": "2020-01-01", "poster_path": "/c.jpg"},
+                  {"id": 101, "title": "Glass Half", "release_date": "2015-01-01", "poster_path": "/g.jpg"}
+                ]}
+                """)
+            case "/3/discover/movie":
+                XCTAssertEqual(request.queryValue("with_companies"), "7")
+                XCTAssertEqual(request.queryValue("page"), "2")
+                return .json("""
+                {"results":[{"id": 102, "title": "Big Buck Bunny", "release_date": "2008-05-20"}]}
+                """)
+            default:
+                return .json("{}", status: 404)
+            }
+        }
+        let client = TMDBClient(
+            session: MockURLProtocol.makeSession(),
+            apiKey: "test-key",
+            responseCache: TMDBResponseCache(diskDirectory: nil),
+            networkPathObserver: nil
+        )
+        let parts = try await client.collectionTitles(collectionID: 900)
+        XCTAssertEqual(parts.map(\.title.name), ["Coffee Run", "Glass Half"])
+        XCTAssertEqual(parts.first?.title.kind, .movie)
+        let company = try await client.discover(
+            kind: .movie,
+            companyIDs: [7],
+            sortBy: "popularity.desc",
+            voteCountMinimum: 0,
+            page: 2
+        )
+        XCTAssertEqual(company.map(\.title.name), ["Big Buck Bunny"])
+    }
+
     func testOldTitleDetailsWithoutNewFieldsStillDecodes() throws {
         let json = """
         {

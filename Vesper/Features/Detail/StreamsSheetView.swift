@@ -141,7 +141,7 @@ struct StreamsSheetView: View {
             HStack(alignment: .top, spacing: 14) {
                 ForEach(Array(topChoices.enumerated()), id: \.element.ranked.stream.id) { index, choice in
                     choiceCard(choice, isPrimary: index == 0)
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: 420)
                 }
             }
         }

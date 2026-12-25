@@ -56,8 +56,8 @@ final class StreamSuggestionsLoader {
         let manager = container.profileManager
         candidates.append(contentsOf: manager.library.map(\.title))
         candidates.append(contentsOf: manager.activeProfileState.watchedTitles)
-        candidates.append(contentsOf: container.homeFeedLoader.shelves.flatMap(\.titles))
         candidates.append(contentsOf: await catalogCandidates(container: container))
+        candidates.append(contentsOf: container.homeFeedLoader.shelves.flatMap(\.titles))
         if candidates.isEmpty {
             candidates.append(contentsOf: await popularCandidates(container: container))
         }

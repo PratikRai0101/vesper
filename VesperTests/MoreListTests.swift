@@ -147,6 +147,17 @@ final class MoreListTests: XCTestCase {
         XCTAssertEqual(calls, [1, 2, 3])
     }
 
+    func testRouterOpensMoreListAndGoesBack() {
+        let router = AppRouter()
+        let source = MoreListSource.homeShelf(id: "popular-movies", title: "Popular Movies")
+        router.openMore(source)
+        XCTAssertEqual(router.path, [.more(source)])
+        XCTAssertFalse(router.showsTopBar)
+        router.goBack()
+        XCTAssertTrue(router.path.isEmpty)
+        XCTAssertTrue(router.showsTopBar)
+    }
+
     func testLoaderErrorKeepsMessageAndReloadRetries() async {
         var shouldFail = true
         let loader = MoreListLoader(source: .homeShelf(id: "shelf", title: "Shelf")) { _ in
