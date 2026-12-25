@@ -163,6 +163,11 @@ struct PlayerEndPage: View {
 
     // MARK: - Or one more
 
+    /// Video thumbnails carry text up to their edges, so they are shown whole.
+    private var hasVideo: Bool {
+        items.contains { if case .video = $0.target { true } else { false } }
+    }
+
     private var oneMore: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Or one more")
@@ -200,7 +205,8 @@ struct PlayerEndPage: View {
                     titleSize: 17,
                     titleWeight: .bold,
                     titleLines: 2,
-                    artworkAspectRatio: metrics.layout == .landscape ? 352.0 / 170.0 : 16.0 / 9.0
+                    artworkAspectRatio: metrics.layout == .landscape && !hasVideo
+                        ? 352.0 / 170.0 : 16.0 / 9.0
                 )
                 .overlay(alignment: .top) {
                     if openingID == item.id {

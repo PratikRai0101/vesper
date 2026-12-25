@@ -94,7 +94,10 @@ struct PicksView: View {
     }
 
     private func contentHeight(_ layout: VesperLayoutClass, _ size: CGSize) -> CGFloat {
-        layout == .landscape ? max(430, size.height - 298) : 640
+        guard layout == .landscape else { return 640 }
+        // Room for the row of three below, whose cards are 16:9.
+        let card = (size.width - layout.horizontalMargin * 2 - 42) / 3
+        return max(430, size.height - 146 - card * 9 / 16)
     }
 
     private func threeForTonight(
@@ -112,6 +115,7 @@ struct PicksView: View {
             },
             layout: layout,
             showsOthersButton: pageCount > 1,
+            showsWholePicture: true,
             onSelect: { selectedID = $0.id },
             onShowOthers: {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {

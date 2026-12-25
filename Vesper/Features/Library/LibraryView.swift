@@ -253,7 +253,7 @@ struct LibraryView: View {
                     items: picks.map { LibraryThreeCopy.item($0) }
                         + [video?.wideItem(eyebrow: "From Picks")].compactMap { $0 },
                     layout: layout,
-                    imageAspectRatio: layout == .landscape ? 352.0 / 180.0 : 16.0 / 9.0
+                    imageAspectRatio: layout == .landscape && video == nil ? 352.0 / 180.0 : 16.0 / 9.0
                 ) { item in
                     if let pick = picks.first(where: { $0.identityKey == item.id }) {
                         router.push(pick.title)

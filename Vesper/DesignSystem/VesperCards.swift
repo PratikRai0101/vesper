@@ -271,6 +271,9 @@ struct VesperThreeRow: View {
     var layout: VesperLayoutClass = .landscape
     var showsOthersButton: Bool = true
     var showsEmptyTitleOnly: Bool = false
+    /// The wide, low cards of the landscape boards trim film stills a little.
+    /// Video thumbnails carry text up to their edges and are shown whole.
+    var showsWholePicture: Bool = false
     let onSelect: (VesperThreeItem) -> Void
     var onShowOthers: (() -> Void)? = nil
 
@@ -329,7 +332,7 @@ struct VesperThreeRow: View {
                     titleSize: 17,
                     titleWeight: .bold,
                     isSelected: item.isSelected,
-                    artworkAspectRatio: layout == .landscape
+                    artworkAspectRatio: layout == .landscape && !showsWholePicture
                         ? 352.0 / 152.0
                         : VesperTheme.backdropAspectRatio
                 )
