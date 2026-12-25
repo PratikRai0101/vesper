@@ -829,6 +829,118 @@ final class PlayerControllerTests: XCTestCase {
         await noNextController.close()
     }
 
+    func testNextEpisodeIsNotOfferedWhenThePreferenceIsOff() async throws {
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: FakeTorrentEngine(), profileManager: profileManager)
+        let title = makeTitle(kind: .series)
+        let controller = PlayerController(
+            title: title,
+            episode: Episode(titleID: title.id, seasonNumber: 1, episodeNumber: 1, name: "One"),
+            nextEpisode: Episode(titleID: title.id, seasonNumber: 1, episodeNumber: 2, name: "Two"),
+            initialStream: ranked(directStream()),
+            profileManager: profileManager,
+            streamCacheManager: cache,
+            backgroundKeepAlive: makeKeepAlive().0,
+            stremioClient: StremioAddonClient(session: MockURLProtocol.makeSession()),
+            subtitleSession: MockURLProtocol.makeSession()
+        )
+        controller.attachEngine(MockPlayerEngine())
+        await controller.start()
+        controller.updatePlaybackTime(1415, duration: 1440)
+        XCTAssertTrue(controller.shouldShowNextEpisodePrompt)
+
+        var profile = try XCTUnwrap(profileManager.activeProfile)
+        profile.playbackPreferences.autoPlayNextEpisode = false
+        try await profileManager.updateProfile(profile)
+        XCTAssertFalse(controller.shouldShowNextEpisodePrompt)
+        await controller.close()
+    }
+
+    // MARK: - The end, and a Stream that stopped
+
+    func testEndIsReachedOnceAndWatchAgainStartsFromTheBeginning() async throws {
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: FakeTorrentEngine(), profileManager: profileManager)
+        let mock = MockPlayerEngine()
+        let controller = makePlaybackController(
+            profileManager: profileManager, cache: cache, keepAlive: makeKeepAlive().0, mock: mock
+        )
+        await controller.start()
+        controller.updatePlaybackTime(7000, duration: 7200)
+        XCTAssertFalse(controller.isNearEnd)
+        controller.updatePlaybackTime(7150, duration: 7200)
+        XCTAssertTrue(controller.isNearEnd)
+        XCTAssertFalse(controller.didReachEnd)
+
+        await controller.handlePlaybackEnded()
+        XCTAssertTrue(controller.didReachEnd)
+        XCTAssertFalse(controller.isWaitingForVideo)
+
+        controller.watchAgain()
+        XCTAssertFalse(controller.didReachEnd)
+        XCTAssertEqual(mock.seekCalls.last, 0)
+        XCTAssertTrue(mock.isPlaying)
+        await controller.close()
+    }
+
+    func testTryTheNextOneSkipsStreamsThatFailedOrCannotPlay() async throws {
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: FakeTorrentEngine(), profileManager: profileManager)
+        func stream(_ name: String) -> RankedStream {
+            ranked(directStream(id: name, url: "https://cdn.example.com/\(name).mkv"))
+        }
+        let first = stream("a"), second = stream("b"), fourth = stream("d")
+        let blocked = RankedStream(
+            stream: directStream(id: "c", url: "https://cdn.example.com/c.mkv"),
+            guardDecision: .blocked(.vpnRequired),
+            isLocalDownload: false,
+            score: 900
+        )
+        let mock = MockPlayerEngine()
+        let controller = PlayerController(
+            title: makeTitle(),
+            initialStream: first,
+            availableStreams: [first, second, blocked, fourth],
+            profileManager: profileManager,
+            streamCacheManager: cache,
+            backgroundKeepAlive: makeKeepAlive().0,
+            maxRecoveryAttempts: 0
+        )
+        controller.attachEngine(mock)
+        await controller.start()
+        controller.updatePlaybackTime(120, duration: 7200)
+        controller.handlePlaybackError("Server returned 403 Forbidden")
+        XCTAssertEqual(controller.errorKind, .accessDenied)
+        XCTAssertTrue(controller.hasPlayedVideo)
+        XCTAssertEqual(controller.nextStreamToTry?.stream.id, second.stream.id)
+
+        await controller.tryNextStream()
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertEqual(mock.loadedStartTime, 120)
+        controller.handlePlaybackError("Server returned 404 Not Found")
+        XCTAssertEqual(controller.nextStreamToTry?.stream.id, fourth.stream.id)
+
+        await controller.tryNextStream()
+        controller.handlePlaybackError("Server returned 404 Not Found")
+        XCTAssertNil(controller.nextStreamToTry)
+        await controller.close()
+    }
+
+    func testLoadingInTheMiddleOfAVideoCountsAsWaiting() async throws {
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: FakeTorrentEngine(), profileManager: profileManager)
+        let controller = makePlaybackController(
+            profileManager: profileManager, cache: cache, keepAlive: makeKeepAlive().0, mock: MockPlayerEngine()
+        )
+        await controller.start()
+        controller.updatePlaybackTime(120, duration: 7200)
+        controller.handleEngineState(isPlaying: true, isBuffering: false)
+        XCTAssertFalse(controller.isWaitingForVideo)
+        controller.handleEngineState(isPlaying: true, isBuffering: true)
+        XCTAssertTrue(controller.isWaitingForVideo)
+        await controller.close()
+    }
+
     // MARK: - Buffered progress, coalesced seek & weak-network recovery
 
     private func makePlaybackController(
