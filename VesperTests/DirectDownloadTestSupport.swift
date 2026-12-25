@@ -132,13 +132,15 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
     func simulateRunningTask(
         itemID: String,
         downloadedBytes: Int64,
-        totalBytes: Int64? = nil
+        totalBytes: Int64? = nil,
+        state: DirectDownloadTaskState = .running
     ) {
         lock.lock()
         running[itemID] = DirectDownloadActiveTask(
             itemID: itemID,
             downloadedBytes: downloadedBytes,
-            totalBytes: totalBytes
+            totalBytes: totalBytes,
+            state: state
         )
         lock.unlock()
     }

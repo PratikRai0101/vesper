@@ -1048,6 +1048,48 @@ final class DirectDownloadManagerTests: XCTestCase {
         XCTAssertEqual(transport.startCalls.count, 1)
     }
 
+
+    func testCompletedAndCancelingTasksAreIgnoredOnRestore() async throws {
+        for state in [DirectDownloadTaskState.completed, .canceling] {
+            let profileManager = try await makeProfileManager()
+            let downloadsDirectory = try makeDirectory("downloads-\(UUID().uuidString)")
+            let transport = FakeDirectDownloadTransport()
+            let first = makeManager(
+                profileManager: profileManager,
+                downloadsDirectory: downloadsDirectory,
+                transport: transport
+            )
+            let item = try await first.enqueueDirectDownload(
+                url: URL(string: "https://cdn.example.com/movie")!,
+                titleID: "tmdb:110",
+                displayName: "Movie"
+            )
+            XCTAssertEqual(transport.startCalls.count, 1)
+            transport.simulateRunningTask(
+                itemID: item.id,
+                downloadedBytes: 100,
+                totalBytes: 1_000,
+                state: state
+            )
+
+            let second = makeManager(
+                profileManager: profileManager,
+                downloadsDirectory: downloadsDirectory,
+                transport: transport
+            )
+            await second.refresh()
+            XCTAssertEqual(
+                transport.startCalls.count,
+                2,
+                "A \(state) task must not be adopted as running"
+            )
+            let restored = try XCTUnwrap(second.downloads.first(where: { $0.id == item.id }))
+            XCTAssertEqual(restored.state, .downloading)
+            XCTAssertEqual(restored.downloadedBytes, 0)
+            try await second.delete(id: item.id)
+        }
+    }
+
     func testProgressAndPersistIntervalsDefaultToTwiceASecondAndEveryFewSeconds() async throws {
         let profileManager = try await makeProfileManager()
         let downloadsDirectory = try makeDirectory("downloads")

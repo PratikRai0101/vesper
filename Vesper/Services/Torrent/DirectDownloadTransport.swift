@@ -37,15 +37,33 @@ public struct DirectDownloadPauseOutcome: Sendable, Equatable {
     }
 }
 
+public enum DirectDownloadTaskState: Sendable, Equatable {
+    case running
+    case suspended
+    case canceling
+    case completed
+
+    public var isActive: Bool {
+        self == .running || self == .suspended
+    }
+}
+
 public struct DirectDownloadActiveTask: Sendable, Equatable {
     public var itemID: String
     public var downloadedBytes: Int64
     public var totalBytes: Int64?
+    public var state: DirectDownloadTaskState
 
-    public init(itemID: String, downloadedBytes: Int64, totalBytes: Int64? = nil) {
+    public init(
+        itemID: String,
+        downloadedBytes: Int64,
+        totalBytes: Int64? = nil,
+        state: DirectDownloadTaskState = .running
+    ) {
         self.itemID = itemID
         self.downloadedBytes = downloadedBytes
         self.totalBytes = totalBytes
+        self.state = state
     }
 }
 

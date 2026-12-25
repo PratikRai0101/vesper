@@ -110,6 +110,25 @@ final class LoopbackDirectDownloadTests: XCTestCase {
         )
     }
 
+
+    func testTransportCreatesSessionOnFirstActiveTasksPauseAndCancel() async {
+        let active = makeTransport()
+        XCTAssertFalse(active.hasCreatedSession)
+        _ = await active.activeTasks()
+        XCTAssertTrue(active.hasCreatedSession)
+
+        let pausing = makeTransport()
+        XCTAssertFalse(pausing.hasCreatedSession)
+        let outcome = await pausing.pause(itemID: "missing")
+        XCTAssertNil(outcome.resumeData)
+        XCTAssertTrue(pausing.hasCreatedSession)
+
+        let cancelling = makeTransport()
+        XCTAssertFalse(cancelling.hasCreatedSession)
+        await cancelling.cancel(itemID: "missing")
+        XCTAssertTrue(cancelling.hasCreatedSession)
+    }
+
     func testRealProgressStreamsToCompletionWithMissingExtension() async throws {
         let body = patternBytes(120_000)
         let server = try makeServer { _ in

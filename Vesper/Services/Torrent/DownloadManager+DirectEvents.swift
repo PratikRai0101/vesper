@@ -323,7 +323,7 @@ extension DownloadManager {
         }
         var activeByID: [String: DirectDownloadActiveTask] = [:]
         if hasUnfinishedDirect {
-            for task in await directTransport.activeTasks() {
+            for task in await directTransport.activeTasks() where task.state.isActive {
                 activeByID[task.itemID] = task
             }
         }
@@ -396,7 +396,7 @@ extension DownloadManager {
         let active = await directTransport.activeTasks()
         guard !active.isEmpty else { return }
         var byID: [String: DirectDownloadActiveTask] = [:]
-        for task in active { byID[task.itemID] = task }
+        for task in active where task.state.isActive { byID[task.itemID] = task }
         for index in downloads.indices where directActiveIDs.contains(downloads[index].id) {
             let id = downloads[index].id
             guard let task = byID[id] else { continue }

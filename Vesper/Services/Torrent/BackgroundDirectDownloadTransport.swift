@@ -68,15 +68,6 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         super.init()
     }
 
-    /// Creates the `URLSession` after the app has registered its bundle ID.
-    /// Creating a background session during `App.init` runs too early for
-    /// `nsurlsessiond`, which then rejects the process as having no bundle ID.
-    public func activate() {
-        lock.lock()
-        _ = sessionLocked()
-        lock.unlock()
-    }
-
     private func sessionLocked() -> URLSession {
         if let session { return session }
         let created = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
@@ -88,6 +79,10 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         lock.lock()
         defer { lock.unlock() }
         return try body()
+    }
+
+    var hasCreatedSession: Bool {
+        withLock { session != nil }
     }
 
     public func handleBackgroundEvents(completionHandler: @escaping () -> Void) {
@@ -148,7 +143,8 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         let tasks = await currentTasks()
         let found: (URLSessionDownloadTask, Int64, Int64)? = withLock {
             guard let task = tasks.first(where: { task in
-                (task.taskDescription ?? taskItemIDs[task.taskIdentifier]) == itemID
+                (task.state == .running || task.state == .suspended)
+                    && (task.taskDescription ?? taskItemIDs[task.taskIdentifier]) == itemID
             }) as? URLSessionDownloadTask else { return nil }
             pausingTaskIDs.insert(task.taskIdentifier)
             return (task, task.countOfBytesReceived, task.countOfBytesExpectedToReceive)
@@ -173,7 +169,8 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         let tasks = await currentTasks()
         let matching: [URLSessionTask] = withLock {
             let found = tasks.filter { task in
-                (task.taskDescription ?? taskItemIDs[task.taskIdentifier]) == itemID
+                (task.state == .running || task.state == .suspended || task.state == .canceling)
+                    && (task.taskDescription ?? taskItemIDs[task.taskIdentifier]) == itemID
             }
             for task in found {
                 cancelledTaskIDs.insert(task.taskIdentifier)
@@ -190,6 +187,15 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         return withLock {
             var result: [DirectDownloadActiveTask] = []
             for task in tasks {
+                let state: DirectDownloadTaskState
+                switch task.state {
+                case .running: state = .running
+                case .suspended: state = .suspended
+                case .canceling: state = .canceling
+                case .completed: state = .completed
+                @unknown default: state = .completed
+                }
+                guard state.isActive else { continue }
                 let itemID = task.taskDescription ?? taskItemIDs[task.taskIdentifier]
                 guard let itemID, !itemID.isEmpty else { continue }
                 taskItemIDs[task.taskIdentifier] = itemID
@@ -199,7 +205,8 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
                     DirectDownloadActiveTask(
                         itemID: itemID,
                         downloadedBytes: max(0, received),
-                        totalBytes: expected > 0 ? expected : nil
+                        totalBytes: expected > 0 ? expected : nil,
+                        state: state
                     )
                 )
             }
@@ -207,9 +214,10 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         }
     }
 
+    /// Creates the session on first use (after launch, once the process has a
+    /// bundle ID) and returns every task the system still tracks.
     private func currentTasks() async -> [URLSessionTask] {
-        let active = withLock { session }
-        guard let active else { return [] }
+        let active = withLock { sessionLocked() }
         return await withCheckedContinuation { continuation in
             active.getAllTasks { tasks in
                 continuation.resume(returning: tasks)
