@@ -361,7 +361,7 @@ struct DownloadsEmptyState: View {
     private var sectionGap: CGFloat {
         switch layout {
         case .landscape: return 180
-        case .portrait: return 130
+        case .portrait: return 106
         case .compact: return 64
         }
     }
@@ -380,7 +380,10 @@ struct DownloadsEmptyState: View {
                 .foregroundStyle(Color.white.opacity(0.80))
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 16)
-                .frame(maxWidth: layout == .compact ? .infinity : 640, alignment: .leading)
+                .frame(
+                    maxWidth: layout == .compact ? .infinity : (layout == .portrait ? 620 : 640),
+                    alignment: .leading
+                )
 
             if !suggestions.isEmpty {
                 VStack(alignment: .leading, spacing: 14) {

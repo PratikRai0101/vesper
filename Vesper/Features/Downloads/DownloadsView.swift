@@ -57,6 +57,7 @@ struct DownloadsView: View {
         let state = manager.activeProfileState
         return DownloadSuggestions.worthTaking(
             rankedPool: recommendations.rankedPool,
+            pickerSuggestions: recommendations.pickerSuggestions,
             state: state,
             rememberedStreams: state.rememberedStreams
         )
@@ -295,16 +296,16 @@ struct DownloadsView: View {
                 )
                 .padding(.top, columnsTop)
             }
+            spaceSection(model: model, layout: layout)
+                .padding(.top, model.onTheWay.isEmpty ? columnsTop : 50)
             if !model.finishedGroups.isEmpty {
                 DownloadsFinishedSection(
                     groups: model.finishedGroups,
                     onPlay: { item in play(item) },
                     onDelete: { item in activeDialog = .delete(item) }
                 )
-                .padding(.top, model.onTheWay.isEmpty ? columnsTop : 44)
+                .padding(.top, 44)
             }
-            spaceSection(model: model, layout: layout)
-                .padding(.top, 50)
         }
     }
 

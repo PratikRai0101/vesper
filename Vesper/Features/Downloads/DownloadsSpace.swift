@@ -44,16 +44,38 @@ struct DownloadSpaceSnapshot: Equatable, Sendable {
         }
     }
 
-    var downloadsText: String { VesperFormat.bytes(downloadsBytes) }
+    /// ByteCountFormatter says "Zero KB" for 0; the boards use sizes like
+    /// "2.1 GB", so show an explicit zero instead.
+    static func formatted(_ bytes: Int64) -> String {
+        bytes <= 0 ? "0 MB" : VesperFormat.bytes(bytes)
+    }
+
+    var downloadsText: String { Self.formatted(downloadsBytes) }
 
     var cacheText: String {
-        guard cacheLimitBytes > 0 else { return VesperFormat.bytes(cacheBytes) }
-        return "\(VesperFormat.bytes(cacheBytes)) of \(VesperFormat.bytes(cacheLimitBytes))"
+        guard cacheLimitBytes > 0 else { return Self.formatted(cacheBytes) }
+        // The Settings limit is stored in whole GB (1 GiB units) so show it
+        // the way it was chosen ("5 GB"), not as "5.4 GB".
+        let gib = Int64(1_073_741_824)
+        if cacheLimitBytes % gib == 0 {
+            return "\(Self.formatted(cacheBytes)) of \(cacheLimitBytes / gib) GB"
+        }
+        return "\(Self.formatted(cacheBytes)) of \(Self.formatted(cacheLimitBytes))"
     }
 
     var freeText: String {
         guard let freeBytes else { return "—" }
-        return VesperFormat.bytes(max(0, freeBytes))
+        return Self.freeSpaceText(freeBytes)
+    }
+
+    /// Free space is shown in whole GB once it is 10 GB or more ("68 GB"),
+    /// matching the boards, and with the usual size text below that.
+    static func freeSpaceText(_ bytes: Int64) -> String {
+        let gigabytes = Double(max(0, bytes)) / 1_000_000_000
+        if gigabytes >= 10 {
+            return "\(Int(gigabytes.rounded())) GB"
+        }
+        return VesperFormat.bytes(max(0, bytes))
     }
 
     var hasFreeSpace: Bool { freeBytes != nil }
@@ -138,7 +160,7 @@ enum DownloadsDialogCopy {
 
     static func emptyMessage(freeBytes: Int64?) -> String {
         if let freeBytes {
-            return "Download something before a flight or a weak connection. You have \(VesperFormat.bytes(max(0, freeBytes))) free."
+            return "Download something before a flight or a weak connection. You have \(DownloadSpaceSnapshot.freeSpaceText(freeBytes)) free."
         }
         return "Download something before a flight or a weak connection."
     }
@@ -170,17 +192,24 @@ enum DownloadSuggestions {
     /// only when a remembered Stream for that Title knows it.
     static func worthTaking(
         rankedPool: [RankedTitle],
+        pickerSuggestions: [Title] = [],
         state: ProfileState,
         rememberedStreams: [RememberedStream],
         limit: Int = 3
     ) -> [DownloadSuggestion] {
-        let picks = SearchThreePlanner.threeYouHaventSeen(
+        var picks = SearchThreePlanner.threeYouHaventSeen(
             from: rankedPool,
             state: state,
             limit: limit
-        )
-        return picks.map { ranked in
-            let title = ranked.title
+        ).map(\.title)
+        if picks.isEmpty {
+            picks = SearchThreePlanner.threeYouHaventSeen(
+                from: pickerSuggestions,
+                state: state,
+                limit: limit
+            )
+        }
+        return picks.map { title in
             let size = knownSize(for: title, in: rememberedStreams)
             let eyebrow: String
             let subtitle: String
@@ -201,7 +230,7 @@ enum DownloadSuggestions {
             let imageURL = TMDBImageURL.backdrop(title.backdropPath, size: "w780")
                 ?? TMDBImageURL.poster(title.posterPath, size: "w500")
             return DownloadSuggestion(
-                id: ranked.identity.key,
+                id: TitleIdentity(title: title).key,
                 title: title,
                 eyebrow: eyebrow,
                 subtitle: subtitle,

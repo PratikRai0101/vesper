@@ -333,6 +333,14 @@ final class DownloadsFeatureTests: XCTestCase {
             DownloadsDialogCopy.emptyMessage(freeBytes: 68_000_000_000),
             "Download something before a flight or a weak connection. You have 68 GB free."
         )
+        XCTAssertEqual(
+            DownloadSpaceSnapshot.freeSpaceText(73_940_000_000),
+            "74 GB"
+        )
+        XCTAssertEqual(
+            DownloadSpaceSnapshot.freeSpaceText(3_200_000_000),
+            "3.2 GB"
+        )
     }
 
     // MARK: - Worth taking with you
@@ -408,7 +416,12 @@ final class DownloadsFeatureTests: XCTestCase {
 
         let task = Task { await model.run() }
         defer { task.cancel() }
-        await waitUntil { model.onTheWay.count == 3 && model.readyPicks.count == 1 && model.finishedGroups.count == 1 && !model.space.cacheText.isEmpty }
+        await waitUntil {
+            model.onTheWay.count == 3 && model.readyPicks.count == 1
+                && model.readyPicks.first?.subtitle == "8 min"
+                && model.finishedGroups.count == 1 && !model.space.cacheText.isEmpty
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
 
         let structure = model.structurePublishes
         let space = model.spacePublishes

@@ -35,7 +35,6 @@ final class DownloadRowModel: Identifiable {
     private(set) var detailRevision: Int = 0
 
     @ObservationIgnored private var item: DownloadItem
-    @ObservationIgnored private var stats: DownloadLiveStats?
 
     // @inline(never): see BackgroundDownloadKeepAlive.init for why.
     @inline(never)
@@ -48,7 +47,6 @@ final class DownloadRowModel: Identifiable {
     ) {
         self.id = item.id
         self.item = item
-        self.stats = stats
         self.titleText = item.displayName
         self.detailText = DownloadDetail.text(
             for: item,
@@ -93,7 +91,6 @@ final class DownloadRowModel: Identifiable {
         let newTorrent = DownloadDetail.isTorrent(item)
 
         self.item = item
-        self.stats = stats
         if titleText != newTitle { titleText = newTitle }
         if detailText != newDetail {
             detailText = newDetail
