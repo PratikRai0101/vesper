@@ -247,6 +247,43 @@ final class DirectDownloadRulesTests: XCTestCase {
         XCTAssertTrue(resumeValues.isExcludedFromBackup == true)
     }
 
+
+    func testStoreUsesCompleteUntilFirstUserAuthenticationAndReportsLoadState() throws {
+        let downloadsDirectory = try TorrentTestSupport.makeTemporaryDirectory("direct-store-protection")
+        defer { try? FileManager.default.removeItem(at: downloadsDirectory) }
+        let store = DirectDownloadStore(downloadsDirectory: downloadsDirectory)
+        XCTAssertEqual(store.loadSources(), .missing)
+
+        let source = DirectDownloadSource(
+            itemID: "tmdb:7:Movie",
+            url: URL(string: "https://cdn.example.com/movie")!,
+            headers: ["X-Token": "secret"],
+            displayName: "Movie"
+        )
+        store.saveSources([source.itemID: source])
+        XCTAssertEqual(store.loadSources(), .loaded([source.itemID: source]))
+
+        XCTAssertEqual(
+            DirectDownloadStore.fileProtection.rawValue,
+            FileProtectionType.completeUntilFirstUserAuthentication.rawValue
+        )
+        let sourceAttributes = try FileManager.default.attributesOfItem(atPath: store.sourcesFileURL.path)
+        if let protection = sourceAttributes[.protectionKey] as? String {
+            XCTAssertEqual(protection, DirectDownloadStore.fileProtection.rawValue)
+        }
+
+        store.writeResumeData(Data("resume".utf8), for: source.itemID)
+        let resumeAttributes = try FileManager.default.attributesOfItem(
+            atPath: store.resumeFileURL(for: source.itemID).path
+        )
+        if let protection = resumeAttributes[.protectionKey] as? String {
+            XCTAssertEqual(protection, DirectDownloadStore.fileProtection.rawValue)
+        }
+
+        try Data("not-json".utf8).write(to: store.sourcesFileURL)
+        XCTAssertEqual(store.loadSources(), .unreadable)
+    }
+
     func testOldDownloadJSONStillDecodesWithoutWaitingReason() throws {
         let oldJSON = """
         {

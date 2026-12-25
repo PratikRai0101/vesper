@@ -228,7 +228,7 @@ extension DownloadManager {
         directRestartedFresh.remove(itemID)
         resetDirectRetryState(for: itemID)
         directTransport.unregisterDestination(itemID: itemID)
-        directStore.removeEverything(for: itemID, from: &directSources)
+        removeDirectSource(for: itemID)
 
         guard let index = downloads.firstIndex(where: { $0.id == itemID }) else { return }
         var item = downloads[index]
@@ -285,12 +285,11 @@ extension DownloadManager {
 
         if reason.isExpiredLink {
             directStore.removeResumeData(for: itemID)
-            let currentSource = directSources[itemID] ?? directStore.loadSources()[itemID]
+            let currentSource = directSources[itemID] ?? storedDirectSource(for: itemID)
             if !directResolvedAttempts.contains(itemID), let resolver = streamResolver {
                 directResolvedAttempts.insert(itemID)
                 if let resolved = await resolver(downloads[index], currentSource) {
-                    directSources[itemID] = resolved
-                    directStore.saveSources(directSources)
+                    storeDirectSource(resolved, for: itemID)
                     directTransport.unregisterDestination(itemID: itemID)
                     await launchDirectTask(
                         itemID: itemID,
@@ -387,7 +386,7 @@ extension DownloadManager {
 
     private func restartDirectFresh(id: String) async {
         if directSources[id] == nil,
-           let stored = directStore.loadSources()[id] {
+           let stored = storedDirectSource(for: id) {
             directSources[id] = stored
         }
         guard let source = directSources[id] else {
@@ -417,7 +416,7 @@ extension DownloadManager {
         directTransport.unregisterDestination(itemID: id)
         resetDirectRetryState(for: id)
         if removeSource {
-            directStore.removeEverything(for: id, from: &directSources)
+            removeDirectSource(for: id)
         }
         guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
         if downloads[index].state == .completed || downloads[index].state == .paused { return }
@@ -438,18 +437,32 @@ extension DownloadManager {
         didMutateDownloads = true
 
         let validIDs = Set(downloads.map(\.id))
-        var merged: [String: DirectDownloadSource] = [:]
-        for (id, source) in directStore.loadSources() where validIDs.contains(id) {
-            merged[id] = source
-        }
-        for (id, source) in directSources where validIDs.contains(id) && merged[id] == nil {
-            merged[id] = source
-        }
-        let removedIDs = Set(directSources.keys).subtracting(Set(merged.keys))
-        directSources = merged
-        directStore.saveSources(directSources)
-        for id in removedIDs {
-            directStore.removeResumeData(for: id)
+        let loadResult = directStore.loadSources()
+        switch loadResult {
+        case .unreadable:
+            directSourcesUnreadable = true
+            directSources = directSources.filter { validIDs.contains($0.key) }
+        case .missing, .loaded:
+            directSourcesUnreadable = false
+            let stored: [String: DirectDownloadSource]
+            if case .loaded(let sources) = loadResult {
+                stored = sources
+            } else {
+                stored = [:]
+            }
+            var merged: [String: DirectDownloadSource] = [:]
+            for (id, source) in stored where validIDs.contains(id) {
+                merged[id] = source
+            }
+            for (id, source) in directSources where validIDs.contains(id) && merged[id] == nil {
+                merged[id] = source
+            }
+            let removedIDs = Set(directSources.keys).subtracting(Set(merged.keys))
+            directSources = merged
+            saveDirectSources()
+            for id in removedIDs {
+                directStore.removeResumeData(for: id)
+            }
         }
 
         let hasUnfinishedDirect = downloads.contains {

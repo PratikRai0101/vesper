@@ -187,8 +187,7 @@ extension DownloadManager {
             state: .queued,
             createdAt: now()
         )
-        directSources[itemID] = source
-        directStore.saveSources(directSources)
+        storeDirectSource(source, for: itemID)
         directStore.removeResumeData(for: itemID)
         directResolvedAttempts.remove(itemID)
         directRestartedFresh.remove(itemID)
@@ -225,7 +224,7 @@ extension DownloadManager {
             wipeDownloadDirectory(forID: itemID)
         } else if !sameStream {
             await clearDirectTransferState(for: itemID, cancelTransport: true)
-            directStore.removeEverything(for: itemID, from: &directSources)
+            removeDirectSource(for: itemID)
             wipeDownloadDirectory(forID: itemID)
         } else {
             await clearDirectTransferState(for: itemID, cancelTransport: true)
@@ -255,8 +254,7 @@ extension DownloadManager {
         item.errorMessage = nil
         item.waitingReason = nil
         item.completedAt = nil
-        directSources[itemID] = source
-        directStore.saveSources(directSources)
+        storeDirectSource(source, for: itemID)
         directResolvedAttempts.remove(itemID)
         directRestartedFresh.remove(itemID)
         resetDirectRetryState(for: itemID)
@@ -280,7 +278,35 @@ extension DownloadManager {
     }
 
     func storedDirectSource(for itemID: String) -> DirectDownloadSource? {
-        directStore.loadSources()[itemID]
+        switch directStore.loadSources() {
+        case .missing:
+            return nil
+        case .loaded(let sources):
+            return sources[itemID]
+        case .unreadable:
+            directSourcesUnreadable = true
+            return nil
+        }
+    }
+
+    func storeDirectSource(_ source: DirectDownloadSource, for itemID: String) {
+        directSources[itemID] = source
+        directSourcesUnreadable = false
+        directStore.saveSources(directSources)
+    }
+
+    func saveDirectSources() {
+        guard !directSourcesUnreadable else { return }
+        directStore.saveSources(directSources)
+    }
+
+    func removeDirectSource(for itemID: String) {
+        if directSourcesUnreadable {
+            directSources.removeValue(forKey: itemID)
+            directStore.removeResumeData(for: itemID)
+        } else {
+            directStore.removeEverything(for: itemID, from: &directSources)
+        }
     }
 
     func wipeDownloadDirectory(forID itemID: String) {
@@ -339,15 +365,14 @@ extension DownloadManager {
         guard let current = downloads.first(where: { $0.id == id }),
               current.state == .queued else { return }
         if directSources[id] == nil,
-           let stored = directStore.loadSources()[id] {
+           let stored = storedDirectSource(for: id) {
             directSources[id] = stored
         }
         if directSources[id] == nil {
             if !directResolvedAttempts.contains(id), let resolver = streamResolver {
                 directResolvedAttempts.insert(id)
                 if let resolved = await resolver(current, nil) {
-                    directSources[id] = resolved
-                    directStore.saveSources(directSources)
+                    storeDirectSource(resolved, for: id)
                 }
             }
             guard directSources[id] != nil else {
@@ -543,7 +568,7 @@ extension DownloadManager {
         liveTransferStats.removeValue(forKey: id)
         await directTransport.cancel(itemID: id)
         directTransport.unregisterDestination(itemID: id)
-        directStore.removeEverything(for: id, from: &directSources)
+        removeDirectSource(for: id)
         directResolvedAttempts.remove(id)
         directRestartedFresh.remove(id)
         resetDirectRetryState(for: id)

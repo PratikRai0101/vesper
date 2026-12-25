@@ -38,9 +38,16 @@ public struct DirectDownloadSource: Codable, Sendable, Equatable {
     }
 }
 
+public enum DirectDownloadSourcesLoadResult: Sendable, Equatable {
+    case missing
+    case loaded([String: DirectDownloadSource])
+    case unreadable
+}
+
 /// Protected local storage for direct Download sources and resume data.
 /// Resume data lives in its own files on disk, never in JSON state.
 public struct DirectDownloadStore: Sendable {
+    public static let fileProtection: FileProtectionType = .completeUntilFirstUserAuthentication
     public let downloadsDirectory: URL
 
     public init(downloadsDirectory: URL) {
@@ -59,12 +66,19 @@ public struct DirectDownloadStore: Sendable {
         resumeDirectory.appendingPathComponent("\(sanitize(itemID)).resume", isDirectory: false)
     }
 
-    public func loadSources() -> [String: DirectDownloadSource] {
-        guard let data = try? Data(contentsOf: sourcesFileURL), !data.isEmpty else {
-            return [:]
+    public func loadSources() -> DirectDownloadSourcesLoadResult {
+        guard FileManager.default.fileExists(atPath: sourcesFileURL.path) else {
+            return .missing
         }
-        let decoder = JSONDecoder()
-        return (try? decoder.decode([String: DirectDownloadSource].self, from: data)) ?? [:]
+        guard let data = try? Data(contentsOf: sourcesFileURL), !data.isEmpty else {
+            return .unreadable
+        }
+        do {
+            let decoded = try JSONDecoder().decode([String: DirectDownloadSource].self, from: data)
+            return .loaded(decoded)
+        } catch {
+            return .unreadable
+        }
     }
 
     public func saveSources(_ sources: [String: DirectDownloadSource]) {
@@ -111,14 +125,17 @@ public struct DirectDownloadStore: Sendable {
         let directory = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         do {
-            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            try data.write(
+                to: url,
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
         } catch {
             // Simulators and some filesystems do not support every protection
             // class; still write the file without leaving the source in memory.
             try? data.write(to: url, options: .atomic)
         }
         try? FileManager.default.setAttributes(
-            [.protectionKey: FileProtectionType.complete],
+            [.protectionKey: Self.fileProtection],
             ofItemAtPath: url.path
         )
         excludeFromBackup(url)

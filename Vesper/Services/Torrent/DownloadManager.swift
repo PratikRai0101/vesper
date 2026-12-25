@@ -96,6 +96,7 @@ public final class DownloadManager {
     @ObservationIgnored var startingDownloadIDs: Set<String> = []
     @ObservationIgnored var enqueuingIDs: Set<String> = []
     @ObservationIgnored var directSources: [String: DirectDownloadSource] = [:]
+    @ObservationIgnored var directSourcesUnreadable = false
     @ObservationIgnored var directActiveIDs: Set<String> = []
     @ObservationIgnored var directCurrentTaskIDs: [String: Int] = [:]
     @ObservationIgnored var directResolvedAttempts: Set<String> = []
@@ -172,7 +173,15 @@ public final class DownloadManager {
             self.downloads = profileManager.downloads
             self.didLoadPersistentState = true
         }
-        self.directSources = self.directStore.loadSources()
+        switch self.directStore.loadSources() {
+        case .missing:
+            self.directSources = [:]
+        case .loaded(let sources):
+            self.directSources = sources
+        case .unreadable:
+            self.directSources = [:]
+            self.directSourcesUnreadable = true
+        }
         if self.directSources.isEmpty == false {
             self.registerDestinations(for: self.directSources)
         }
@@ -230,7 +239,7 @@ public final class DownloadManager {
                 // Choosing a torrent instead of an unfinished direct Download:
                 // stop the direct transfer and drop its partial files.
                 await clearDirectTransferState(for: itemID, cancelTransport: true)
-                directStore.removeEverything(for: itemID, from: &directSources)
+                removeDirectSource(for: itemID)
                 wipeDownloadDirectory(forID: itemID)
                 liveTransferStats.removeValue(forKey: itemID)
             } else if existing.state == .downloading || existing.state == .queued {

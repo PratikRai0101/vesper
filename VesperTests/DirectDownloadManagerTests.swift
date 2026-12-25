@@ -1354,6 +1354,65 @@ final class DirectDownloadManagerTests: XCTestCase {
         XCTAssertEqual(second.downloads.first?.state, .downloading)
     }
 
+
+    func testUnreadableSourcesFileIsNotOverwrittenByInitRestoreFinishOrFail() async throws {
+        let profileManager = try await makeProfileManager()
+        let downloadsDirectory = try makeDirectory("downloads-unreadable")
+        let store = DirectDownloadStore(downloadsDirectory: downloadsDirectory)
+        try FileManager.default.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
+        let corrupt = Data("corrupt-sources-file".utf8)
+        try corrupt.write(to: store.sourcesFileURL)
+        let item = DownloadItem(
+            id: "tmdb:130:Movie",
+            titleID: "tmdb:130",
+            displayName: "Movie",
+            outputPath: store.downloadsDirectory
+                .appendingPathComponent("tmdb_130_Movie")
+                .appendingPathComponent("Movie.mkv")
+                .path,
+            state: .downloading
+        )
+        try await profileManager.upsertDownload(item)
+
+        let transport = FakeDirectDownloadTransport()
+        let manager = makeManager(
+            profileManager: profileManager,
+            downloadsDirectory: downloadsDirectory,
+            transport: transport
+        )
+        XCTAssertTrue(manager.directSourcesUnreadable)
+        XCTAssertEqual(try Data(contentsOf: store.sourcesFileURL), corrupt)
+
+        await manager.refresh()
+        let failed = await waitUntil {
+            manager.downloads.first(where: { $0.id == item.id })?.state == .failed
+        }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(try Data(contentsOf: store.sourcesFileURL), corrupt)
+
+        await manager.failDirectItem(
+            id: item.id,
+            message: "expired",
+            removeSource: true
+        )
+        XCTAssertEqual(try Data(contentsOf: store.sourcesFileURL), corrupt)
+
+        let finishedFile = try makeDirectory("finished-output").appendingPathComponent("Movie.mkv")
+        try Data("video".utf8).write(to: finishedFile)
+        await manager.handleDirectEvent(.finished(
+            itemID: item.id,
+            taskID: 1,
+            fileURL: finishedFile,
+            totalBytes: 5
+        ))
+        let completed = await waitUntil {
+            manager.downloads.first(where: { $0.id == item.id })?.state == .completed
+        }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(try Data(contentsOf: store.sourcesFileURL), corrupt)
+        XCTAssertEqual(store.loadSources(), .unreadable)
+    }
+
     func testProgressAndPersistIntervalsDefaultToTwiceASecondAndEveryFewSeconds() async throws {
         let profileManager = try await makeProfileManager()
         let downloadsDirectory = try makeDirectory("downloads")

@@ -173,7 +173,7 @@ final class LoopbackDirectDownloadTests: XCTestCase {
         XCTAssertNil(manager.liveTransferStats[item.id])
         let store = DirectDownloadStore(downloadsDirectory: downloadsDirectory)
         XCTAssertNil(store.resumeData(for: item.id))
-        XCTAssertTrue(store.loadSources().isEmpty, "Completed downloads forget their signed URL")
+        XCTAssertEqual(store.loadSources(), .missing, "Completed downloads forget their signed URL")
     }
 
     func testRealPauseAndResumeContinuesWithByteRange() async throws {
