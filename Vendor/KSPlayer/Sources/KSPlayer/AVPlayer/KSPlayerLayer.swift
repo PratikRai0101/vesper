@@ -172,17 +172,39 @@ open class KSPlayerLayer: NSObject {
         }
     }
 
+    // Vesper: how often the delegate hears about the position.
+    public var tickInterval: TimeInterval = 0.1
+    private var lastTick: CFTimeInterval = 0
+    private var lastNowPlayingTime: TimeInterval = 0
+    private var lastNowPlayingUpdate: CFTimeInterval = 0
+
+    // Vesper: the system counts on by itself, and every write goes to another
+    // process, so write only now and then or after a jump.
+    private func updateNowPlayingTime(isForced: Bool = false) {
+        let now = CACurrentMediaTime()
+        let time = player.currentPlaybackTime
+        let elapsed = now - lastNowPlayingUpdate
+        guard isForced || elapsed >= 5 || abs(time - lastNowPlayingTime - elapsed) > 1 else { return }
+        lastNowPlayingTime = time
+        lastNowPlayingUpdate = now
+        MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] = time
+    }
+
     private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
         guard let self, self.player.isReadyToPlay else {
             return
         }
+        // Vesper: skip ticks nobody needs.
+        let now = CACurrentMediaTime()
+        guard now - self.lastTick >= self.tickInterval - 0.05 else { return }
+        self.lastTick = now
         self.delegate?.player(layer: self, currentTime: self.player.currentPlaybackTime, totalTime: self.player.duration)
         if self.player.playbackState == .playing, self.player.loadState == .playable, self.state == .buffering {
             // 一个兜底保护，正常不能走到这里
             self.state = .bufferFinished
         }
         if self.player.isPlaying {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.player.currentPlaybackTime
+            self.updateNowPlayingTime()
         }
     }
 
@@ -309,6 +331,7 @@ open class KSPlayerLayer: NSObject {
         player.pause()
         timer.fireDate = Date.distantFuture
         state = .paused
+        updateNowPlayingTime(isForced: true)
         MPNowPlayingInfoCenter.default().playbackState = .paused
         runOnMainThread {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -461,6 +484,8 @@ extension KSPlayerLayer: MediaPlayerDelegate {
         bufferedCount = 1
         runOnMainThread { [weak self] in
             guard let self else { return }
+            // Vesper: nothing plays any more, so the screen may turn off.
+            UIApplication.shared.isIdleTimerDisabled = false
             delegate?.player(layer: self, finish: error)
         }
         if error == nil {

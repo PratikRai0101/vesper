@@ -95,6 +95,7 @@ public final class MEPlayerItem: Sendable {
         case .opened:
             delegate?.sourceDidOpened()
         case .reading:
+            wasPlayable = false
             timer.fireDate = Date.distantPast
         case .closed:
             timer.invalidate()
@@ -123,8 +124,17 @@ public final class MEPlayerItem: Sendable {
     }
 
     private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-        self?.codecDidChangeCapacity()
+        // Vesper: only loading needs a close look. Every check goes through
+        // all tracks.
+        guard let self else { return }
+        let now = CACurrentMediaTime()
+        guard !self.wasPlayable || now - self.lastCapacityCheck >= 0.2 else { return }
+        self.lastCapacityCheck = now
+        self.codecDidChangeCapacity()
     }
+
+    private var wasPlayable = false
+    private var lastCapacityCheck: CFTimeInterval = 0
 
     lazy var dynamicInfo = DynamicInfo { [weak self] in
         // metadata可能会实时变化。所以把它放在DynamicInfo里面
@@ -851,6 +861,7 @@ extension MEPlayerItem: CodecCapacityDelegate {
     func codecDidChangeCapacity() {
         let loadingState = options.playable(capacitys: videoAudioTracks, isFirst: isFirst, isSeek: isSeek)
         delegate?.sourceDidChange(loadingState: loadingState)
+        wasPlayable = loadingState.isPlayable
         if loadingState.isPlayable {
             isFirst = false
             isSeek = false

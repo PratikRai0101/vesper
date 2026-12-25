@@ -48,6 +48,9 @@ Every behavior change below is marked with a `// Vesper:` comment in source.
   first and reports the I/O error, so playback reconnects or shows why it
   stopped instead of freezing with the rest marked as buffered.
 
+- **The buffer is checked every 0.05 s only while loading**, and every
+  0.2 s once there is enough to play.
+
 ## `Sources/KSPlayer/AVPlayer/MediaPlayerProtocol.swift`
 
 - **Loopback bypasses system proxies.** `setHttpProxy()` appends
@@ -66,3 +69,14 @@ Every behavior change below is marked with a `// Vesper:` comment in source.
 - **Superseded seek completions do not touch newer seeks.** A per-player
   seek generation ignores stale results when restoring playback state or
   scheduling the paused frame.
+
+## `Sources/KSPlayer/AVPlayer/KSPlayerLayer.swift`
+
+- **Fewer position updates.** `tickInterval` sets how often the delegate
+  hears about the position; Vesper needs 0.1 s only while subtitles show.
+  The Now Playing time goes to another process with every write, so it is
+  written every 5 s, after a jump and on pause instead of ten times a
+  second. The system counts on by itself in between.
+- **The screen may turn off when nothing plays.** `finish` sets
+  `isIdleTimerDisabled` back to false. Upstream only did so on pause and
+  stop, so a video that had ended kept the screen on.
