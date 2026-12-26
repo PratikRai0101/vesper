@@ -35,7 +35,11 @@ class FFmpegDecode: DecodeProtocol {
     }
 
     func decodeFrame(from packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
-        guard let codecContext, avcodec_send_packet(codecContext, packet.corePacket) == 0 else {
+        guard let codecContext else { return }
+        // Vesper: on the way to the start of a jump, pictures that no other
+        // picture refers to need no decoding at all.
+        codecContext.pointee.skip_frame = packet.isBeforeStart ? AVDISCARD_NONREF : AVDISCARD_DEFAULT
+        guard avcodec_send_packet(codecContext, packet.corePacket) == 0 else {
             return
         }
         // 需要avcodec_send_packet之后，properties的值才会变成FF_CODEC_PROPERTY_CLOSED_CAPTIONS

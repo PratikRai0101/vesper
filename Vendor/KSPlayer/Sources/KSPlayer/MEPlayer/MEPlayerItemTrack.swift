@@ -70,11 +70,8 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     func seek(time: TimeInterval) {
-        if options.isAccurateSeek {
-            seekTime = time
-        } else {
-            seekTime = 0
-        }
+        // Vesper: MEPlayerItem sets the start once it is known (SeekStart).
+        seekTime = 0
         isEndOfFile = false
         state = .flush
         outputRenderQueue.flush()

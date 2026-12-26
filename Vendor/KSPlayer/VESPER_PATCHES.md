@@ -51,6 +51,24 @@ Every behavior change below is marked with a `// Vesper:` comment in source.
 - **The buffer is checked every 0.05 s only while loading**, and every
   0.2 s once there is enough to play.
 
+- **A jump goes to the key frame before the wanted time.** Upstream's
+  limits made a jump forward land on the next one, up to ten seconds too
+  far.
+- **Sound and picture get the same start after a jump** (`SeekStart.swift`).
+  Packets are held back until the start is known. If the data up to the
+  wanted time arrives within 0.4 s of the key frame, playback starts exactly
+  there and what comes before is decoded without being shown
+  (`Packet.isBeforeStart`; `FFmpegDecode` skips pictures nothing refers to).
+  If the data comes in slowly, both start at the key frame, unless that
+  would turn a jump forward into one backward. The start position of a
+  video works the same way.
+- **The picture waits for the sound.** `KSClock` counts on by itself from
+  the moment of the jump, but the sound hardware needs a moment to start.
+  The picture ran ahead, then stood still until the sound had caught up.
+  `willStartPlaying()` resets the clocks, and no picture is drawn until the
+  first sound is heard (at most 1 s). `setAudio` ignores sound from before
+  the jump.
+
 ## `Sources/KSPlayer/AVPlayer/MediaPlayerProtocol.swift`
 
 - **Loopback bypasses system proxies.** `setHttpProxy()` appends
@@ -66,6 +84,10 @@ Every behavior change below is marked with a `// Vesper:` comment in source.
   through `videoOutput?.readNextFrame()` as soon as the seek's first frame
   is decoded (`sourceDidChange`). Without this the stopped display link
   keeps the old frame on screen.
+- **A jump loads before it plays.** `seek` and a track change set
+  `loadState` to `.loading`. Upstream stayed `.playable`, so sound started
+  before the first picture was decoded. The new picture is drawn as soon as
+  it is there.
 - **Superseded seek completions do not touch newer seeks.** A per-player
   seek generation ignores stale results when restoring playback state or
   scheduling the paused frame.

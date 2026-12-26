@@ -38,6 +38,16 @@ public final class MEPlayerItem: Sendable {
     }
     // 没有音频数据可以渲染
     private var isAudioStalled = true
+    // Vesper: the clock only runs once sound is really heard. The sound
+    // hardware needs a moment to start, and until then the picture must wait.
+    private var awaitsSound = false
+    private var soundDeadline: CFTimeInterval?
+    // Vesper: a jump makes sound from before it worthless.
+    private var soundGeneration: UInt64 = 0
+    private var soundIsFresh = true
+    // Vesper: read thread only.
+    private var seekStart: SeekStart?
+    private var pictureStart: TimeInterval?
     private var audioClock = KSClock()
     private var videoClock = KSClock()
     private var isFirst = true
@@ -506,6 +516,9 @@ extension MEPlayerItem {
                 let result = avformat_seek_file(formatCtx, -1, Int64.min, timestamp.value, Int64.max, flags)
                 audioClock.time = timestamp
                 videoClock.time = timestamp
+                if result >= 0 {
+                    prepareStart(at: timestamp.seconds, from: startTime.seconds)
+                }
                 KSLog("start PlayTime: \(timestamp.seconds) spend Time: \(CACurrentMediaTime() - seekStartTime)")
             }
             state = .reading
@@ -533,10 +546,14 @@ extension MEPlayerItem {
                     pb.pointee.error = 0
                     pb.pointee.eof_reached = 0
                 }
+                seekStart = nil
+                pictureStart = nil
                 let time = mainClock().time
                 var increase = Int64(seekToTime + startTime.seconds - time.seconds)
                 var seekFlags = options.seekFlags
                 let timeStamp: Int64
+                let seekMin: Int64
+                let seekMax: Int64
                 if seekByBytes {
                     seekFlags |= AVSEEK_FLAG_BYTE
                     if let bitRate = formatCtx?.pointee.bit_rate {
@@ -555,12 +572,16 @@ extension MEPlayerItem {
                         position = avio_tell(formatCtx?.pointee.pb)
                     }
                     timeStamp = position + increase
+                    seekMin = increase > 0 ? timeStamp - increase + 2 : Int64.min
+                    seekMax = increase < 0 ? timeStamp - increase - 2 : Int64.max
                 } else {
-                    increase *= Int64(AV_TIME_BASE)
-                    timeStamp = Int64(time.seconds) * Int64(AV_TIME_BASE) + increase
+                    // Vesper: always go to the key frame before the wanted
+                    // time. Upstream's limits made a jump forward skip ahead
+                    // to the next one, up to ten seconds too far.
+                    timeStamp = Int64((seekToTime + startTime.seconds) * Double(AV_TIME_BASE))
+                    seekMin = Int64.min
+                    seekMax = timeStamp
                 }
-                let seekMin = increase > 0 ? timeStamp - increase + 2 : Int64.min
-                let seekMax = increase < 0 ? timeStamp - increase - 2 : Int64.max
                 // can not seek to key frame
                 let seekStartTime = CACurrentMediaTime()
                 var result = avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags)
@@ -580,9 +601,8 @@ extension MEPlayerItem {
                 // beginning.
                 if result < 0, seekFlags & AVSEEK_FLAG_BACKWARD == AVSEEK_FLAG_BACKWARD {
                     KSLog("seek to \(seekToTime) failed. seekFlags remove BACKWARD")
-                    options.seekFlags &= ~AVSEEK_FLAG_BACKWARD
                     seekFlags &= ~AVSEEK_FLAG_BACKWARD
-                    result = avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags)
+                    result = avformat_seek_file(formatCtx, -1, timeStamp, timeStamp, Int64.max, seekFlags)
                 }
                 KSLog("seek to \(seekToTime) spend Time: \(CACurrentMediaTime() - seekStartTime)")
                 if state == .closed {
@@ -598,6 +618,8 @@ extension MEPlayerItem {
                 }
                 isSeek = true
                 allPlayerItemTracks.forEach { $0.seek(time: seekToTime) }
+                discardSound()
+                prepareStart(at: seekToTime + startTime.seconds, from: time.seconds)
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     // Vesper: only the newest seek delivers its completion.
@@ -666,17 +688,24 @@ extension MEPlayerItem {
                     if options.readVideoTime == 0 {
                         options.readVideoTime = CACurrentMediaTime()
                     }
-                    videoTrack?.putPacket(packet: packet)
                 } else if first.mediaType == .audio {
                     if options.readAudioTime == 0 {
                         options.readAudioTime = CACurrentMediaTime()
                     }
-                    audioTrack?.putPacket(packet: packet)
+                }
+                if seekStart != nil {
+                    if let start = seekStart?.add(packet, now: CACurrentMediaTime()) {
+                        startOutput(at: start)
+                    }
                 } else {
-                    first.subtitle?.putPacket(packet: packet)
+                    put(packet)
                 }
             }
         } else {
+            // Vesper: nothing more comes, so go with what is there.
+            if let target = seekStart?.target {
+                startOutput(at: target)
+            }
             // Vesper: some demuxers report a broken connection as end of file.
             // The I/O error behind it means the video did not really end.
             if let ioError = unexpectedIOError {
@@ -697,6 +726,50 @@ extension MEPlayerItem {
             }
         }
         return readResult
+    }
+
+    // Vesper: holds the packets back until the start is known.
+    private func prepareStart(at target: TimeInterval, from position: TimeInterval) {
+        pictureStart = nil
+        if let videoTrack, videoAudioTracks.contains(where: { $0.mediaType == videoTrack.mediaType }) {
+            seekStart = SeekStart(target: target, position: position)
+        } else {
+            seekStart = nil
+            audioTrack?.seekTime = target
+        }
+    }
+
+    private func startOutput(at start: TimeInterval) {
+        let packets = seekStart?.packets ?? []
+        seekStart = nil
+        pictureStart = start
+        videoTrack?.seekTime = start
+        audioTrack?.seekTime = start
+        let time = CMTime(seconds: start, preferredTimescale: AV_TIME_BASE)
+        audioClock.time = time
+        videoClock.time = time
+        packets.forEach(put)
+    }
+
+    private func put(_ packet: Packet) {
+        switch packet.assetTrack.mediaType {
+        case .video:
+            if let pictureStart {
+                packet.isBeforeStart = packet.timebase.cmtime(for: packet.timestamp + packet.duration).seconds < pictureStart
+            }
+            videoTrack?.putPacket(packet: packet)
+        case .audio:
+            audioTrack?.putPacket(packet: packet)
+        default:
+            packet.assetTrack.subtitle?.putPacket(packet: packet)
+        }
+    }
+
+    private func discardSound() {
+        stateLock.lock()
+        soundGeneration &+= 1
+        soundIsFresh = false
+        stateLock.unlock()
     }
 
     // Vesper: the network error that cut reading short, unless the whole file
@@ -847,6 +920,8 @@ extension MEPlayerItem: MediaPlayback {
             condition.broadcast()
             condition.unlock()
             allPlayerItemTracks.forEach { $0.seek(time: time) }
+            discardSound()
+            wasPlayable = false
         default:
             stateLock.unlock()
             DispatchQueue.main.async {
@@ -859,6 +934,8 @@ extension MEPlayerItem: MediaPlayback {
 
 extension MEPlayerItem: CodecCapacityDelegate {
     func codecDidChangeCapacity() {
+        // Vesper: what is queued now is thrown away by the pending jump.
+        guard state != .seeking else { return }
         let loadingState = options.playable(capacitys: videoAudioTracks, isFirst: isFirst, isSeek: isSeek)
         delegate?.sourceDidChange(loadingState: loadingState)
         wasPlayable = loadingState.isPlayable
@@ -949,10 +1026,44 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         }
     }
 
+    // Vesper: called right before sound and picture start. The clocks went on
+    // counting while nothing played.
+    func willStartPlaying() {
+        audioClock.time = audioClock.time
+        videoClock.time = videoClock.time
+        awaitsSound = audioTrack != nil && !isAudioStalled
+        soundDeadline = nil
+    }
+
+    // Vesper: true while the picture has to wait for the sound. Sound that
+    // does not come at all must not hold it up for long.
+    private func isWaitingForSound() -> Bool {
+        guard awaitsSound, !isAudioStalled else { return false }
+        let now = CACurrentMediaTime()
+        guard let soundDeadline else {
+            soundDeadline = now + 1
+            return true
+        }
+        if now < soundDeadline { return true }
+        awaitsSound = false
+        audioClock.time = audioClock.time
+        return false
+    }
+
     public func setAudio(time: CMTime, position: Int64) {
 //        print("[audio] setAudio: \(time.seconds)")
+        stateLock.lock()
+        let isFresh = soundIsFresh
+        let generation = soundGeneration
+        stateLock.unlock()
+        guard isFresh else { return }
         // 切换到主线程的话，那播放起来会更顺滑
         runOnMainThread {
+            self.stateLock.lock()
+            let isCurrent = generation == self.soundGeneration
+            self.stateLock.unlock()
+            guard isCurrent else { return }
+            self.awaitsSound = false
             self.audioClock.time = time
             self.audioClock.position = position
         }
@@ -960,6 +1071,9 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
 
     public func getVideoOutputRender(force: Bool) -> VideoVTBFrame? {
         guard let videoTrack else {
+            return nil
+        }
+        if !force, isWaitingForSound() {
             return nil
         }
         var type: ClockProcessType = force ? .next : .remain
@@ -1012,6 +1126,9 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
 
     public func getAudioOutputRender() -> AudioFrame? {
         if let frame = audioTrack?.getOutputRender(where: nil) {
+            stateLock.lock()
+            soundIsFresh = true
+            stateLock.unlock()
             SubtitleModel.audioRecognizes.first {
                 $0.isEnabled
             }?.append(frame: frame)

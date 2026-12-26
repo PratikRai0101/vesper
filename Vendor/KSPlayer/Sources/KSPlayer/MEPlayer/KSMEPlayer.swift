@@ -163,6 +163,7 @@ private extension KSMEPlayer {
                 self.audioOutput.pause()
                 self.videoOutput?.pause()
             } else {
+                self.playerItem.willStartPlaying()
                 self.audioOutput.play()
                 self.videoOutput?.play()
             }
@@ -375,6 +376,8 @@ extension KSMEPlayer: MediaPlayerProtocol {
         seekGeneration &+= 1
         let generation = seekGeneration
         playbackState = .seeking
+        // Vesper: nothing plays until both sound and picture are there again.
+        loadState = .loading
         runOnMainThread { [weak self] in
             self?.bufferingProgress = 0
         }
@@ -402,7 +405,8 @@ extension KSMEPlayer: MediaPlayerProtocol {
                 if self.playbackState == .seeking {
                     self.playbackState = self.wasPlayingBeforeSeek ? .playing : .paused
                 }
-                if result, self.playbackState != .playing {
+                // The new picture shows at once, also while still loading.
+                if result {
                     self.renderPausedFrameAfterSeek = true
                 }
             }
@@ -420,7 +424,9 @@ extension KSMEPlayer: MediaPlayerProtocol {
     public func play() {
         KSLog("play \(self)")
         // Vesper: normal playback draws frames through the display link.
-        renderPausedFrameAfterSeek = false
+        if loadState == .playable {
+            renderPausedFrameAfterSeek = false
+        }
         playbackState = .playing
         if #available(iOS 15.0, tvOS 15.0, macOS 12.0, *) {
             pipController?.invalidatePlaybackState()
@@ -499,6 +505,8 @@ extension KSMEPlayer: MediaPlayerProtocol {
     public func select(track: some MediaPlayerTrack) {
         let isSeek = playerItem.select(track: track)
         if isSeek {
+            // Vesper: the same as any other jump.
+            loadState = .loading
             audioOutput.flush()
         }
     }
