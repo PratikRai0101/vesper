@@ -46,7 +46,8 @@ extension PicksState {
 
     /// For "Continue Watching", the latest first.
     var started: [StartedPick] {
-        events.filter { $0.kind == .stopped }
+        // A finished video has a position again once it is watched again.
+        events.filter { $0.kind == .stopped || $0.kind == .finished }
             .compactMap { event in
                 positions[event.video.id].map { StartedPick(video: event.video, seconds: $0, date: event.date) }
             }

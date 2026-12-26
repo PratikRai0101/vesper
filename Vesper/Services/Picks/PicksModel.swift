@@ -240,7 +240,7 @@ final class PicksModel {
 
     /// Playback moved on. Kept often enough that a closed app loses little.
     func setPosition(_ seconds: Int, of video: PickVideo) {
-        change { $0.setPosition(seconds, for: video.id) }
+        change { [date = now()] in $0.keepPlace(seconds, of: video, now: date) }
     }
 
     func finished(_ video: PickVideo) {
@@ -256,12 +256,7 @@ final class PicksModel {
         if Double(seconds) >= Double(duration) * 0.92 {
             finished(video)
         } else if seconds >= 10 {
-            change { [date = now()] in
-                $0.setPosition(seconds, for: video.id)
-                if !$0.events.contains(where: { $0.kind == .finished && $0.video.id == video.id }) {
-                    $0.record(.stopped, video, secondsWatched: seconds, now: date)
-                }
-            }
+            change { [date = now()] in $0.keepPlace(seconds, of: video, now: date) }
         }
     }
 

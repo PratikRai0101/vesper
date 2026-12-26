@@ -64,6 +64,22 @@ final class PicksShelvesTests: XCTestCase {
         XCTAssertTrue(state.started.isEmpty)
     }
 
+    func testEveryVideoThatWasBegunIsInContinueWatching() {
+        var state = PicksState()
+        let one = video("a", minutes: 30), two = video("b", minutes: 30)
+        // Playing, and the app is closed before the player could be.
+        state.keepPlace(300, of: one, now: now)
+        XCTAssertEqual(state.started.map(\.id), ["a"])
+
+        // Watched again after it was finished.
+        state.record(.finished, two, now: now.addingTimeInterval(60))
+        state.setPosition(nil, for: "b")
+        XCTAssertEqual(state.started.map(\.id), ["a"])
+        state.keepPlace(120, of: two, now: now.addingTimeInterval(120))
+        XCTAssertEqual(state.started.map(\.id), ["b", "a"])
+        XCTAssertTrue(state.isFinished("b"))
+    }
+
     func testVideosStandWhereTheOrderPutsThem() {
         var state = PicksState()
         state.setSaved(true, video("a", title: "Beacon", minutes: 30, published: day(-400)), now: day(-3))

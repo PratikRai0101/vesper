@@ -385,6 +385,15 @@ public struct PicksState: Codable, Equatable, Sendable {
         shownIDs = []
     }
 
+    /// Keeps where a video is and that it was started, so that it also shows in
+    /// "Continue Watching" when the app is closed in the middle of it.
+    mutating func keepPlace(_ seconds: Int, of video: PickVideo, now: Date) {
+        setPosition(seconds, for: video.id)
+        if !events.contains(where: { $0.kind == .finished && $0.video.id == video.id }) {
+            record(.stopped, video, secondsWatched: seconds, now: now)
+        }
+    }
+
     mutating func setPosition(_ seconds: Int?, for videoID: String) {
         positions[videoID] = seconds
         if positions.count > Self.positionLimit, let extra = positions.keys.first(where: { $0 != videoID }) {

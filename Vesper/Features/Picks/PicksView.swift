@@ -69,6 +69,8 @@ struct PicksView: View {
                         VStack(alignment: .leading, spacing: 44) {
                             threeForTonight(tonight, selected: selected, pageCount: pages.count, layout: layout)
                                 .padding(.horizontal, margin)
+                            continueWatching(layout: layout)
+                                .padding(.horizontal, margin)
                             row("Make your own thing", edition.makeYourOwn, layout: layout)
                             if let feature = edition.feature {
                                 PicksFeature(video: feature, layout: layout)
@@ -121,6 +123,18 @@ struct PicksView: View {
                 }
             }
         )
+    }
+
+    /// Videos from Picks that were stopped partway, the latest first.
+    @ViewBuilder
+    private func continueWatching(layout: VesperLayoutClass) -> some View {
+        let started = Array(picks.state.started.prefix(12))
+        if !started.isEmpty {
+            ContinueWatchingRow(
+                entries: [], videos: started, startingID: nil, cardWidth: 260,
+                onPlay: { _ in }, onHold: { _ in }
+            )
+        }
     }
 
     @ViewBuilder
