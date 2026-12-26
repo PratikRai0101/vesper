@@ -181,11 +181,11 @@ struct HomeView: View {
             ZStack(alignment: .top) {
                 Group {
                     if isInitialLoading {
-                        HomeLoadingView(width: proxy.size.width, layout: layout)
+                        HomeLoadingView(size: proxy.size, layout: layout)
                     } else if !isConnected {
-                        offlinePage(width: proxy.size.width, layout: layout)
+                        offlinePage(size: proxy.size, layout: layout)
                     } else {
-                        onlinePage(width: proxy.size.width, layout: layout)
+                        onlinePage(size: proxy.size, layout: layout)
                     }
                 }
                 .blur(radius: holdEntry == nil ? 0 : 18)
@@ -331,9 +331,10 @@ struct HomeView: View {
 
     // MARK: - Online page
 
-    func onlinePage(width: CGFloat, layout: VesperLayoutClass) -> some View {
+    func onlinePage(size: CGSize, layout: VesperLayoutClass) -> some View {
         let margin = layout.horizontalMargin
-        let contentHeight: CGFloat = layout == .landscape ? 536
+        let width = size.width
+        let contentHeight: CGFloat = layout == .landscape ? min(536, layout.heroHeightAboveThreeRow(in: size))
             : (layout == .portrait ? 640 : 430)
         let backdropHeight: CGFloat = layout == .landscape ? 834
             : (layout == .portrait ? 900 : 620)
@@ -414,9 +415,10 @@ struct HomeView: View {
 
     // MARK: - Offline page
 
-    func offlinePage(width: CGFloat, layout: VesperLayoutClass) -> some View {
+    func offlinePage(size: CGSize, layout: VesperLayoutClass) -> some View {
         let margin = layout.horizontalMargin
-        let contentHeight: CGFloat = layout == .landscape ? 536
+        let width = size.width
+        let contentHeight: CGFloat = layout == .landscape ? min(536, layout.heroHeightAboveThreeRow(in: size))
             : (layout == .portrait ? 640 : 430)
         let backdropHeight: CGFloat = layout == .landscape ? 834
             : (layout == .portrait ? 900 : 620)

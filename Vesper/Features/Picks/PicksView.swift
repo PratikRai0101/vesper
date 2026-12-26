@@ -23,7 +23,7 @@ struct PicksView: View {
                 } else if picks.phase == .unreachable || picks.phase == .empty {
                     nothing(layout: layout)
                 } else {
-                    HomeLoadingView(width: proxy.size.width, layout: layout)
+                    HomeLoadingView(size: proxy.size, layout: layout)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("Choosing today’s picks")
                 }
@@ -95,9 +95,7 @@ struct PicksView: View {
 
     private func contentHeight(_ layout: VesperLayoutClass, _ size: CGSize) -> CGFloat {
         guard layout == .landscape else { return 640 }
-        // Room for the row of three below, whose cards are 16:9.
-        let card = (size.width - layout.horizontalMargin * 2 - 42) / 3
-        return max(430, size.height - 146 - card * 9 / 16)
+        return layout.heroHeightAboveThreeRow(in: size)
     }
 
     private func threeForTonight(

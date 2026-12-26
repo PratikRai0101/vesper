@@ -3,14 +3,20 @@ import SwiftUI
 /// E-Load / P-Load skeleton: hero block, two subject lines, three pill
 /// buttons, the Three for tonight heading and three card placeholders.
 struct HomeLoadingView: View {
-    let width: CGFloat
+    let size: CGSize
     let layout: VesperLayoutClass
 
     private var margin: CGFloat { layout.horizontalMargin }
-    private var heroTop: CGFloat { layout == .portrait ? 400 : 300 }
+    private var width: CGFloat { size.width }
+    private var heroTop: CGFloat {
+        switch layout {
+        case .portrait: 400
+        case .landscape: min(536, layout.heroHeightAboveThreeRow(in: size)) - 236
+        default: 300
+        }
+    }
     private var headingGap: CGFloat { layout == .portrait ? 40 : 36 }
     private var cardGap: CGFloat { layout == .portrait ? 17 : 21 }
-    private var cardHeight: CGFloat { layout == .portrait ? 135 : 152 }
 
     var body: some View {
         ScrollView {
@@ -70,7 +76,7 @@ struct HomeLoadingView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     VesperLoadingPlaceholder(
                         width: cardWidth,
-                        height: cardHeight,
+                        height: cardWidth / VesperTheme.backdropAspectRatio,
                         cornerRadius: 14
                     )
                     Spacer().frame(height: 6)
@@ -100,7 +106,7 @@ struct HomeLoadingView: View {
 #Preview("Home loading") {
     ZStack(alignment: .top) {
         VesperTheme.pageBackground.ignoresSafeArea()
-        HomeLoadingView(width: 1194, layout: .landscape)
+        HomeLoadingView(size: CGSize(width: 1194, height: 834), layout: .landscape)
     }
     .frame(width: 1194, height: 834)
 }

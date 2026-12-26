@@ -757,3 +757,12 @@ extension View {
         background(VesperTheme.canvas.ignoresSafeArea())
     }
 }
+
+extension VesperLayoutClass {
+    /// The hero height in landscape that leaves room for the whole row of three
+    /// below it: 16:9 pictures with their titles.
+    func heroHeightAboveThreeRow(in size: CGSize) -> CGFloat {
+        let card = (size.width - horizontalMargin * 2 - 42) / 3
+        return max(430, size.height - 146 - card / VesperTheme.backdropAspectRatio)
+    }
+}
