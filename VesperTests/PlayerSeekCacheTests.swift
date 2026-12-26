@@ -586,6 +586,29 @@ final class PlayerSeekCacheTests: XCTestCase {
         XCTAssertEqual(controller.cachedAheadSeconds, 0, accuracy: 0.0001)
     }
 
+    func testCachedBarKeepsShowingWhatIsStillOnDiskAfterAJump() async throws {
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: FakeTorrentEngine(), profileManager: profileManager)
+        let controller = makePlaybackController(
+            profileManager: profileManager,
+            cache: cache,
+            keepAlive: makeKeepAlive(),
+            mock: MockPlayerEngine()
+        )
+        await controller.start()
+        controller.updatePlaybackTime(100, duration: 1000)
+        controller.updateStreamCachedTimes([50...200])
+        XCTAssertEqual(controller.cachedBarRanges, [0.05...0.2])
+        XCTAssertEqual(controller.cachedAheadSeconds, 100, accuracy: 0.001)
+
+        controller.updatePlaybackTime(600, duration: 1000)
+        controller.updateStreamCachedTimes([50...200, 600...650])
+        controller.updateBufferedTime(660)
+        XCTAssertEqual(controller.cachedBarRanges, [0.05...0.2, 0.6...0.66])
+        await controller.close()
+        XCTAssertTrue(controller.cachedBarRanges.isEmpty)
+    }
+
     func testCachedBarRangesClearOnStreamSwitchAndClose() async throws {
         let torrentEngine = FakeTorrentEngine()
         let profileManager = try await makeProfileManager()

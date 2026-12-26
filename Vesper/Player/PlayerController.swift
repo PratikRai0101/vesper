@@ -252,6 +252,8 @@ public final class PlayerController {
     @ObservationIgnored private var activeTorrent: PreparedTorrentStream?
     @ObservationIgnored private var torrentPollTask: Task<Void, Never>?
     @ObservationIgnored private var torrentCachedRanges: [ClosedRange<Double>] = []
+    /// Parts of an online video that are still on disk, in seconds.
+    @ObservationIgnored private var streamCachedTimes: [ClosedRange<TimeInterval>] = []
     @ObservationIgnored private var seekWatchdogTask: Task<Void, Never>?
     @ObservationIgnored private var seekGeneration: UInt64 = 0
     @ObservationIgnored private var seekRecoveryAttempted = false
@@ -387,6 +389,8 @@ public final class PlayerController {
             }) {
                 furthest = max(furthest, band.upperBound * effectiveDuration)
             }
+        } else if let band = streamCachedTimes.first(where: { $0.contains(currentTime) }) {
+            furthest = max(furthest, band.upperBound)
         }
         return max(0, furthest - currentTime)
     }
@@ -422,8 +426,11 @@ public final class PlayerController {
             if total > 0, bufferedTime > currentTime {
                 bands.append((currentTime / total)...(bufferedTime / total))
             }
-        } else if total > 0, bufferedTime > currentTime {
-            bands.append((currentTime / total)...(bufferedTime / total))
+        } else if total > 0 {
+            bands = streamCachedTimes.map { ($0.lowerBound / total)...($0.upperBound / total) }
+            if bufferedTime > currentTime {
+                bands.append((currentTime / total)...(bufferedTime / total))
+            }
         }
         let next = Self.sanitizedFractionRanges(bands)
         if cachedBarRanges != next {
@@ -711,6 +718,7 @@ public final class PlayerController {
         recoveryAttempts = 0
         bufferedTime = 0
         torrentCachedRanges = []
+        streamCachedTimes = []
         cachedBarRanges = []
         lastTorrentProgressBytes = nil
         seekRecoveryAttempted = false
@@ -776,6 +784,7 @@ public final class PlayerController {
         resumeTime = resumeAt
         bufferedTime = clampedTime(resumeAt)
         torrentCachedRanges = []
+        streamCachedTimes = []
         cachedBarRanges = []
         lastTorrentProgressBytes = nil
         seekRecoveryAttempted = false
@@ -846,6 +855,7 @@ public final class PlayerController {
         isPlaying = false
         bufferedTime = clampedTime(retryPosition)
         torrentCachedRanges = []
+        streamCachedTimes = []
         cachedBarRanges = []
         clearPlaybackError()
         engine?.pause()
@@ -1380,6 +1390,13 @@ public final class PlayerController {
         }
         let next = max(lower, candidate)
         if bufferedTime != next { bufferedTime = next }
+        recomputeCachedBarRanges()
+    }
+
+    /// What the engine still has on disk of an online video.
+    public func updateStreamCachedTimes(_ times: [ClosedRange<TimeInterval>]) {
+        guard !isClosed, times != streamCachedTimes else { return }
+        streamCachedTimes = times
         recomputeCachedBarRanges()
     }
 
@@ -2010,6 +2027,7 @@ public final class PlayerController {
         playbackURL = prepared.url
         headers = prepared.headers
         torrentCachedRanges = []
+        streamCachedTimes = []
         cachedBarRanges = []
         lastTorrentProgressBytes = nil
         lastTorrentStatus = nil

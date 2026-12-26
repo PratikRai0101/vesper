@@ -40,6 +40,19 @@ public enum PlayerBufferBudget {
     }
 }
 
+/// How much of an online video is kept on disk while it plays.
+public enum StreamCacheBudget {
+    public static let hardCapBytes: Int64 = 8 * 1024 * 1024 * 1024
+    /// Below this it is not worth it.
+    public static let minimumBytes: Int64 = 200 * 1024 * 1024
+
+    /// At most a quarter of the free space.
+    public static func capacity(freeBytes: Int64) -> Int64? {
+        let capacity = min(freeBytes / 4, hardCapBytes)
+        return capacity >= minimumBytes ? capacity : nil
+    }
+}
+
 /// Bridges `PlayerController` to a real `KSPlayerLayer` backed by `KSMEPlayer`
 /// and `AVSampleBufferDisplayLayer` (hardware VideoToolbox HDR/Dolby Vision,
 /// Spatial Audio, and native floating Picture-in-Picture per ADR-0002).
@@ -91,6 +104,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
         private var currentAspectMode: PlayerAspectMode = .fit
         private var bufferReportTimer: Timer?
         private var knownFileSizeBytes: Double = 0
+        private var streamCache: StreamBlockCache?
         private var seekGeneration: UInt64 = 0
 
         public var volume: Double = 1.0 {
@@ -154,8 +168,8 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             KSOptions.canBackgroundPlay = true
             KSOptions.isAutoPlay = true
             KSOptions.isSecondOpen = true
-            // Keyframe-snap seeks avoid multi-second decode stalls when jumping
-            // midway into 4K/1080p streams.
+            // Our SeekStart decides per jump whether the exact time is quick to
+            // reach, so KSPlayer's own accurate mode stays off.
             KSOptions.isAccurateSeek = false
             KSOptions.hardwareDecode = true
             KSOptions.preferredForwardBufferDuration = 2.0
@@ -229,6 +243,29 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             controller?.updateBufferedTime(cached)
         }
 
+        /// The cache of an online video outlives a reload of the same address,
+        /// such as after the connection dropped.
+        /// The torrent engine keeps its own files, so it is left out.
+        func streamCache(for url: URL) -> StreamBlockCache? {
+            guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+                  !Self.isLoopbackURL(url) else {
+                streamCache = nil
+                return nil
+            }
+            if let streamCache, streamCache.url == url { return streamCache }
+            streamCache = nil
+            let directory = FileManager.default.temporaryDirectory
+            guard let free = DirectDownloadRules.availableDiskBytes(at: directory),
+                  let capacity = StreamCacheBudget.capacity(freeBytes: free) else { return nil }
+            streamCache = StreamBlockCache(url: url, directory: directory, capacity: capacity)
+            return streamCache
+        }
+
+        private func reportCachedTimes() {
+            guard let streamCache else { return }
+            controller?.updateStreamCachedTimes(streamCache.cachedTimes)
+        }
+
         /// KSPlayerLayer stops its delegate timer while paused even though
         /// MEPlayerItem keeps filling its buffer; report progress ourselves.
         private func startBufferReportTimer() {
@@ -236,6 +273,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
             let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
                 guard let self, let layer = self.playerLayer else { return }
                 self.reportBufferedTime(from: layer)
+                self.reportCachedTimes()
             }
             RunLoop.main.add(timer, forMode: .common)
             bufferReportTimer = timer
@@ -270,6 +308,7 @@ public struct KSPlayerContainerView: UIViewRepresentable {
                 startTime: startTime,
                 headers: headers
             )
+            options.streamCache = streamCache(for: url)
 
             storedCurrentTime = max(0, startTime)
             storedDuration = 0

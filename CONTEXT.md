@@ -51,7 +51,7 @@ _Avoid_: Watchlist, bookmarks, favorites
 ### Storage & P2P
 
 **Stream Cache**:
-A size-capped, automatically evicted pool of temporary torrent data retained to speed up playback and resumption.
+A size-capped, automatically evicted pool of temporary stream data retained to speed up playback, jumps and resumption. Torrent data stays between viewings; an online video is only kept while it is open.
 _Avoid_: Temp files, download (when not explicitly saved)
 
 **Download**:

@@ -223,6 +223,17 @@ final class PlayerLoopbackPlaybackTests: XCTestCase {
         )
     }
 
+    func testOnlyOnlineVideosAreCachedAndAReloadKeepsThem() async throws {
+        let coordinator = KSPlayerContainerView.Coordinator(controller: try await makeController())
+        let url = URL(string: "https://example.com/film.mkv")!
+        let cache = coordinator.streamCache(for: url)
+        XCTAssertNotNil(cache)
+        XCTAssertTrue(coordinator.streamCache(for: url) === cache)
+        XCTAssertFalse(coordinator.streamCache(for: URL(string: "https://example.com/other.mkv")!) === cache)
+        XCTAssertNil(coordinator.streamCache(for: URL(string: "http://127.0.0.1:80/film.mkv")!))
+        XCTAssertNil(coordinator.streamCache(for: URL(fileURLWithPath: "/film.mkv")))
+    }
+
     // MARK: - Real FFmpeg open against a stalled loopback server
 
     func testLoopbackOpenSurvivesLongerThanOldReadTimeout() async throws {
