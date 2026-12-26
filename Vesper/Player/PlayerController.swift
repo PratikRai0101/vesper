@@ -253,6 +253,7 @@ public final class PlayerController {
     @ObservationIgnored private var torrentPollTask: Task<Void, Never>?
     @ObservationIgnored private var torrentCachedRanges: [ClosedRange<Double>] = []
     /// Parts of an online video that are still on disk, in seconds.
+    @ObservationIgnored private var lastRelativeSeekAt = Date.distantPast
     @ObservationIgnored private var streamCachedTimes: [ClosedRange<TimeInterval>] = []
     @ObservationIgnored private var seekWatchdogTask: Task<Void, Never>?
     @ObservationIgnored private var seekGeneration: UInt64 = 0
@@ -932,6 +933,7 @@ public final class PlayerController {
     /// Relative seek (double-tap / remote / keyboard ±10s). Rapid taps within
     /// `seekCoalesceInterval` accumulate into `pendingSeekTarget` and dispatch
     /// a single `engine.seek(to:)`, preventing overlapping HTTP Range requests.
+    /// Where nothing has to be fetched, the first tap jumps right away.
     public func seek(by delta: TimeInterval) {
         guard !isClosed else { return }
         let base = pendingSeekTarget ?? currentTime
@@ -947,7 +949,9 @@ public final class PlayerController {
         }
 
         let interval = seekCoalesceInterval
-        guard interval > 0 else {
+        let isFirstTap = Date().timeIntervalSince(lastRelativeSeekAt) >= interval
+        lastRelativeSeekAt = Date()
+        guard interval > 0, !(isFirstTap && isOnDevice(target)) else {
             dispatchSeekForCurrentGeneration()
             return
         }
@@ -957,6 +961,10 @@ public final class PlayerController {
             guard !Task.isCancelled, let self else { return }
             self.flushPendingRelativeSeek()
         }
+    }
+
+    private func isOnDevice(_ time: TimeInterval) -> Bool {
+        playbackURL?.isFileURL == true || streamCachedTimes.contains { $0.contains(time) }
     }
 
     private func flushPendingRelativeSeek() {

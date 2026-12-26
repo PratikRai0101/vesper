@@ -1104,6 +1104,46 @@ final class PlayerControllerTests: XCTestCase {
         await controller.close()
     }
 
+    /// Where nothing has to be fetched there is no reason to wait for more taps.
+    func testATapInsideTheCachedPartJumpsRightAway() async throws {
+        let torrentEngine = FakeTorrentEngine()
+        let profileManager = try await makeProfileManager()
+        let cache = try await makeCache(engine: torrentEngine, profileManager: profileManager)
+        let (keepAlive, _) = makeKeepAlive()
+        let mock = MockPlayerEngine()
+        let controller = makePlaybackController(
+            profileManager: profileManager,
+            cache: cache,
+            keepAlive: keepAlive,
+            mock: mock,
+            runtimeMinutes: 120,
+            seekCoalesceInterval: 0.2
+        )
+        await controller.start()
+        controller.updatePlaybackTime(100, duration: 7200)
+        controller.play()
+        controller.updateStreamCachedTimes([50...200])
+
+        controller.seek(by: 10)
+        XCTAssertEqual(mock.seekCalls, [110])
+        // Further quick taps still become one jump.
+        controller.seek(by: 10)
+        controller.seek(by: 10)
+        XCTAssertEqual(mock.seekCalls, [110])
+        let jumped = await waitUntil(timeout: 1.0) { mock.seekCalls.count == 2 }
+        XCTAssertTrue(jumped)
+        XCTAssertEqual(mock.seekCalls, [110, 130])
+
+        // Outside of it the tap waits as before.
+        controller.updatePlaybackTime(130, duration: 7200)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        controller.updateStreamCachedTimes([50...135])
+        controller.seek(by: 10)
+        XCTAssertEqual(mock.seekCalls.count, 2)
+
+        await controller.close()
+    }
+
     func testSeekByWithZeroCoalesceIntervalIsImmediate() async throws {
         let torrentEngine = FakeTorrentEngine()
         let profileManager = try await makeProfileManager()
