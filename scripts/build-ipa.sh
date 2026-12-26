@@ -14,7 +14,7 @@
 # Environment:
 #   VESPER_CLONED_SOURCE_PACKAGES_DIR  Optional path passed to xcodebuild as
 #                                      -clonedSourcePackagesDirPath
-#   VESPER_BUILD_NUMBER   Optional CFBundleVersion override (CI passes the run number)
+#   VESPER_BUILD_NUMBER   Optional CFBundleVersion override (CI passes its run number + 10)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -141,7 +141,7 @@ https://github.com/PratikRai0101/vesper/releases/latest/download/source.json
 
 ### Automatic updates from a Mac
 
-Every push to `main` publishes a GitHub Release tagged `build-<run_number>` (marked latest) with `Vesper.ipa`, its SHA-256 checksum and a generated `source.json`. An optional LaunchAgent on a Mac can then re-sign the latest IPA with Xcode's free Personal Team (renewing the 7-day provisioning profile) and install it on a paired iPad with `devicectl`, with no manual step:
+Every push to `main` publishes a GitHub Release tagged `build-<number>` (marked latest) with `Vesper.ipa`, its SHA-256 checksum and a generated `source.json`. An optional LaunchAgent on a Mac can then re-sign the latest IPA with Xcode's free Personal Team (renewing the 7-day provisioning profile) and install it on a paired iPad with `devicectl`, with no manual step:
 
 ```bash
 # Personal Team ID: Xcode > Settings > Accounts. Device UDID: xcrun devicectl list devices
