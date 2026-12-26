@@ -22,9 +22,17 @@ jobs:
     runs-on: macos-15
     permissions:
       contents: read
+    outputs:
+      build_number: ${{ steps.number.outputs.build_number }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # Builds up to 27 were also made by hand and installed directly, so
+      # releases continue above them; an iPad never sees a lower number.
+      - name: Choose the build number
+        id: number
+        run: echo "build_number=$((GITHUB_RUN_NUMBER + 10))" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust iOS targets
         run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
@@ -60,7 +68,7 @@ jobs:
 
       - name: Build unsigned IPA
         env:
-          VESPER_BUILD_NUMBER: ${{ github.run_number }}
+          VESPER_BUILD_NUMBER: ${{ steps.number.outputs.build_number }}
         run: ./scripts/build-ipa.sh --release --output build/Vesper.ipa
 
       - name: Compute SHA-256 checksum
@@ -76,7 +84,7 @@ jobs:
           BUILD_VERSION="$(plutil -extract CFBundleVersion raw "$APP_PLIST")"
           SIZE="$(stat -f%z build/Vesper.ipa)"
           DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          DOWNLOAD_URL="https://github.com/PratikRai0101/vesper/releases/download/build-${GITHUB_RUN_NUMBER}/Vesper.ipa"
+          DOWNLOAD_URL="https://github.com/PratikRai0101/vesper/releases/download/build-${BUILD_VERSION}/Vesper.ipa"
           python3 scripts/generate-source-json.py \
             --template sideStore/source.json \
             --output build/source.json \
@@ -114,9 +122,9 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ github.run_number }}
+          tag_name: build-${{ needs.build.outputs.build_number }}
           target_commitish: ${{ github.sha }}
-          name: Vesper build ${{ github.run_number }}
+          name: Vesper build ${{ needs.build.outputs.build_number }}
           make_latest: "true"
           draft: false
           prerelease: false
