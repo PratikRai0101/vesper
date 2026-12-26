@@ -38,6 +38,8 @@ open class KSOptions {
     // ffmpeg only cache http
     // 这个开关不能用，因为ff_tempfile: Cannot open temporary file
     public var cache = false
+    // Vesper: keeps what was fetched of an http(s) video.
+    public var streamCache: StreamBlockCache?
     //  record stream
     public var outputURL: URL?
     public var avOptions = [String: Any]()

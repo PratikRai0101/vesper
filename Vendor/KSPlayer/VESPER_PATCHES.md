@@ -68,6 +68,18 @@ Every behavior change below is marked with a `// Vesper:` comment in source.
   `willStartPlaying()` resets the clocks, and no picture is drawn until the
   first sound is heard (at most 1 s). `setAudio` ignores sound from before
   the jump.
+- **Online videos are read through a cache on disk** if
+  `KSOptions.streamCache` is set. See `CachedStreamIO.swift` and
+  `StreamBlockCache.swift`.
+
+## `Sources/KSPlayer/MEPlayer/StreamBlockCache.swift` and `CachedStreamIO.swift` (new)
+
+Upstream drops its whole buffer on every jump and fetches everything again.
+`CachedStreamIO` sits between the demuxer and FFmpeg's HTTP protocol and
+keeps what was fetched in 1 MB blocks in a temporary file. The file has no
+name on disk, so the system frees it when the video closes or the app ends.
+The blocks used longest ago go first once the capacity is reached. Playlists
+and servers that cannot jump are left to FFmpeg.
 
 ## `Sources/KSPlayer/AVPlayer/MediaPlayerProtocol.swift`
 

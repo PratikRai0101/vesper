@@ -47,6 +47,7 @@ public final class MEPlayerItem: Sendable {
     private var soundIsFresh = true
     // Vesper: read thread only.
     private var seekStart: SeekStart?
+    private var streamIO: CachedStreamIO?
     private var pictureStart: TimeInterval?
     private var audioClock = KSClock()
     private var videoClock = KSClock()
@@ -267,6 +268,20 @@ extension MEPlayerItem {
         if let pb = options.process(url: url) {
             // 如果要自定义协议的话，那就用avio_alloc_context，对formatCtx.pointee.pb赋值
             formatCtx.pointee.pb = pb.getContext()
+        } else if let cache = options.streamCache, ["http", "https"].contains(url.scheme?.lowercased()) {
+            // Vesper: read through the cache.
+            switch CachedStreamIO.open(url: url, options: options.formatContextOptions, interrupt: interruptCB, cache: cache) {
+            case let .opened(io):
+                streamIO = io
+                formatCtx.pointee.pb = io.context
+            case .unsuitable:
+                break
+            case let .failed(code):
+                av_dict_free(&avOptions)
+                error = .init(errorCode: .formatOpenInput, avErrorCode: code)
+                avformat_close_input(&self.formatCtx)
+                return
+            }
         }
         let urlString: String
         if url.isFileURL {
@@ -284,6 +299,7 @@ extension MEPlayerItem {
         guard result == 0 else {
             error = .init(errorCode: .formatOpenInput, avErrorCode: result)
             avformat_close_input(&self.formatCtx)
+            closeStreamIO()
             return
         }
         options.openTime = CACurrentMediaTime()
@@ -301,6 +317,7 @@ extension MEPlayerItem {
         guard result == 0 else {
             error = .init(errorCode: .formatFindStreamInfo, avErrorCode: result)
             avformat_close_input(&self.formatCtx)
+            closeStreamIO()
             return
         }
         // FIXME: hack, ffplay maybe should not use avio_feof() to test for the end
@@ -688,6 +705,9 @@ extension MEPlayerItem {
                     if options.readVideoTime == 0 {
                         options.readVideoTime = CACurrentMediaTime()
                     }
+                    if streamIO != nil {
+                        options.streamCache?.mark(position: packet.position, time: packet.seconds - startTime.seconds)
+                    }
                 } else if first.mediaType == .audio {
                     if options.readAudioTime == 0 {
                         options.readAudioTime = CACurrentMediaTime()
@@ -726,6 +746,11 @@ extension MEPlayerItem {
             }
         }
         return readResult
+    }
+
+    private func closeStreamIO() {
+        streamIO?.close()
+        streamIO = nil
     }
 
     // Vesper: holds the packets back until the start is known.
@@ -847,7 +872,7 @@ extension MEPlayerItem: MediaPlayback {
             self.allPlayerItemTracks.forEach { $0.shutdown() }
             KSLog("清空formatCtx")
             // 自定义的协议才会av_class为空
-            if let formatCtx = self.formatCtx, (formatCtx.pointee.flags & AVFMT_FLAG_CUSTOM_IO) != 0, let opaque = formatCtx.pointee.pb.pointee.opaque {
+            if self.streamIO == nil, let formatCtx = self.formatCtx, (formatCtx.pointee.flags & AVFMT_FLAG_CUSTOM_IO) != 0, let opaque = formatCtx.pointee.pb.pointee.opaque {
                 let value = Unmanaged<AbstractAVIOContext>.fromOpaque(opaque).takeRetainedValue()
                 value.close()
             }
@@ -856,6 +881,7 @@ extension MEPlayerItem: MediaPlayback {
             self.formatCtx?.pointee.interrupt_callback.opaque = nil
             self.formatCtx?.pointee.interrupt_callback.callback = nil
             avformat_close_input(&self.formatCtx)
+            self.closeStreamIO()
             avformat_close_input(&self.outputFormatCtx)
             self.duration = 0
             self.closeOperation = nil
