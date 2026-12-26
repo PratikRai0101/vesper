@@ -14,6 +14,9 @@ extension DownloadManager {
                 totalBytes: totalBytes,
                 timestamp: timestamp
             )
+        case .restarted(let itemID, let taskID):
+            guard acceptProgressTask(itemID: itemID, taskID: taskID) else { return }
+            await handleDirectRestart(itemID: itemID)
         case .finished(let itemID, let taskID, let fileURL, let totalBytes):
             await handleDirectFinishedEvent(
                 itemID: itemID,
@@ -77,6 +80,20 @@ extension DownloadManager {
             }
         }
         await handleDirectFinished(itemID: itemID, fileURL: fileURL, totalBytes: totalBytes)
+    }
+
+    /// The link now leads to a different file, so the count starts again too.
+    private func handleDirectRestart(itemID: String) async {
+        cancelDirectProgressTasks(itemID)
+        directPendingProgress.removeValue(forKey: itemID)
+        directSpeedSamples[itemID] = DirectSpeedSample(bytes: 0, time: now(), speed: 0)
+        directSpaceCheckedTotals.removeValue(forKey: itemID)
+        directRetryBaselineBytes[itemID] = 0
+        guard let index = downloads.firstIndex(where: { $0.id == itemID }),
+              downloads[index].state == .downloading else { return }
+        var item = downloads[index]
+        item.downloadedBytes = 0
+        try? await persist(item)
     }
 
     private func handleDirectProgress(
@@ -384,7 +401,7 @@ extension DownloadManager {
             return
         }
         let resumeData = directStore.resumeData(for: itemID)
-        if resumeData == nil {
+        if resumeData == nil, PartialDownload.progress(in: downloadDirectory(forID: itemID)) == nil {
             directRetryBaselineBytes[itemID] = 0
         }
         await launchDirectTask(
@@ -428,8 +445,8 @@ extension DownloadManager {
             return
         }
 
-        // Resume data carries the expired URL inside it, so continuing from it
-        // would only be refused again. The fresh link has to start over.
+        // The fresh link continues the partial file. Resume data can't be used:
+        // it carries the expired URL inside it and would be refused again.
         storeDirectSource(resolved, for: itemID)
         directStore.removeResumeData(for: itemID)
         directTransport.unregisterDestination(itemID: itemID)

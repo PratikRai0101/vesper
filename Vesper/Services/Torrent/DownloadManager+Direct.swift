@@ -167,6 +167,7 @@ extension DownloadManager {
     ) async throws -> DownloadItem {
         let directory = downloadDirectory(forID: itemID)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        PartialDownload.remove(in: directory)
         let initialName = DirectDownloadRules.resolvedFileName(
             response: nil,
             url: source.url,
@@ -421,10 +422,22 @@ extension DownloadManager {
             return
         }
 
-        let expectedTotal = source.expectedSizeBytes
+        // Bytes already saved in the folder always count, whatever stopped the
+        // Download and whichever link continues it.
+        let kept = resumeData == nil
+            ? PartialDownload.progress(in: downloadDirectory(forID: itemID))
+            : nil
+        let resetDownloadedBytes = resetDownloadedBytes && kept == nil
+        if let kept {
+            item.downloadedBytes = kept.savedBytes
+            item.totalBytes = kept.totalBytes
+        }
+
+        let expectedTotal = kept?.totalBytes
+            ?? source.expectedSizeBytes
             ?? (resetDownloadedBytes ? nil : (item.totalBytes > 0 ? item.totalBytes : nil))
         if let expected = expectedTotal, expected > 0 {
-            let alreadyDownloaded = resumeData != nil
+            let alreadyDownloaded = resumeData != nil || kept != nil
                 ? min(max(0, item.downloadedBytes), expected)
                 : 0
             let remaining = max(0, expected - alreadyDownloaded)
@@ -530,7 +543,11 @@ extension DownloadManager {
             guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
             var item = downloads[index]
             guard item.state == .downloading else { return }
-            if let data = outcome.resumeData, !data.isEmpty {
+            if outcome.isKeptOnDisk {
+                directStore.removeResumeData(for: id)
+                item.downloadedBytes = outcome.downloadedBytes
+                item.totalBytes = outcome.totalBytes ?? item.totalBytes
+            } else if let data = outcome.resumeData, !data.isEmpty {
                 directStore.writeResumeData(data, for: id)
                 item.downloadedBytes = max(item.downloadedBytes, outcome.downloadedBytes)
                 if let total = outcome.totalBytes {

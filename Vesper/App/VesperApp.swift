@@ -21,6 +21,7 @@ struct VesperApp: App {
                     await container.bootstrap()
                 }
                 .onChange(of: scenePhase) { _, phase in
+                    container.downloadManager.appActivityChanged(isActive: phase == .active)
                     guard phase == .active else { return }
                     Task { await container.handleAppBecameActive() }
                 }

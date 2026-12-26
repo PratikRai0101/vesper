@@ -83,6 +83,18 @@ final class FakeDirectDownloadTransport: DirectDownloadTransport, @unchecked Sen
         return activeTasksCalls
     }
 
+    private var _suspensionRisks: [Bool] = []
+    var suspensionRisks: [Bool] {
+        lock.lock(); defer { lock.unlock() }
+        return _suspensionRisks
+    }
+
+    func setMayBeSuspended(_ value: Bool) {
+        lock.lock()
+        _suspensionRisks.append(value)
+        lock.unlock()
+    }
+
     func registerDestination(_ destination: DirectDownloadDestination) {
         lock.lock()
         destinations[destination.itemID] = destination

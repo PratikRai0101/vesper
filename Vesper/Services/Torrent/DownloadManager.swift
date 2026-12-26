@@ -64,8 +64,8 @@ struct DirectPendingProgress {
 
 /// Manages persistent Downloads under `Application Support/Vesper/Downloads/`.
 /// Supports P2P torrent Downloads with byte-reuse from the Stream Cache and
-/// direct HTTP Downloads through a background `URLSession`. Direct Downloads
-/// never run the silent audio keep-alive; only P2P torrents do.
+/// direct HTTP Downloads that continue from the last saved byte. Both kinds run
+/// the silent audio keep-alive while they are active (ADR-0005).
 @MainActor
 @Observable
 public final class DownloadManager {
@@ -93,6 +93,7 @@ public final class DownloadManager {
     @ObservationIgnored var didRestoreUnfinishedDownloads = false
     @ObservationIgnored var didMutateDownloads = false
     @ObservationIgnored var isRecoveringFromEngineRestart = false
+    @ObservationIgnored private var appIsActive = true
     @ObservationIgnored var startingDownloadIDs: Set<String> = []
     @ObservationIgnored var enqueuingIDs: Set<String> = []
     @ObservationIgnored var directSources: [String: DirectDownloadSource] = [:]
@@ -160,7 +161,7 @@ public final class DownloadManager {
             ?? LocalStore.defaultBaseDirectory().appendingPathComponent("Downloads", isDirectory: true)
         self.downloadsDirectory = resolvedDirectory
         self.directStore = DirectDownloadStore(downloadsDirectory: resolvedDirectory)
-        self.directTransport = directTransport ?? BackgroundDirectDownloadTransport.shared
+        self.directTransport = directTransport ?? ResumableDirectDownloadTransport.shared
         self.pollInterval = max(0.01, pollInterval)
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         self.availableDiskSpace = availableDiskSpace ?? {
@@ -196,6 +197,9 @@ public final class DownloadManager {
         }
         self.directTransport.eventHandler = { [weak self] event in
             await self?.handleDirectEvent(event)
+        }
+        self.backgroundKeepAlive.onActiveChange = { [weak self] in
+            self?.updateSuspensionRisk()
         }
         refreshKeepAlive()
     }
@@ -1100,12 +1104,23 @@ public final class DownloadManager {
     }
 
     func refreshKeepAlive() {
-        let hasActiveTorrent = downloads.contains { item in
-            guard item.magnetURI != nil else { return false }
+        backgroundKeepAlive.hasActiveDownloads = downloads.contains { item in
             if item.state == .downloading { return true }
             return item.state == .queued && item.waitingReason == nil
         }
-        backgroundKeepAlive.hasActiveDownloads = hasActiveTorrent
+    }
+
+    /// Follows the app in and out of the foreground. Leaving without the
+    /// keep-alive means iPadOS will soon suspend Vesper, so direct Downloads
+    /// are handed to the system before that happens.
+    func appActivityChanged(isActive: Bool) {
+        appIsActive = isActive
+        if isActive { backgroundKeepAlive.recoverFromInterruption() }
+        updateSuspensionRisk()
+    }
+
+    private func updateSuspensionRisk() {
+        directTransport.setMayBeSuspended(!appIsActive && !backgroundKeepAlive.isActive)
     }
 
     private func promoteCachedBytes(from cacheDirectory: URL, into outputDirectory: URL) throws {

@@ -90,6 +90,37 @@ final class DirectDownloadManagerTests: XCTestCase {
         )
     }
 
+    func testDirectDownloadsKeepVesperRunningAndAreHandedOverOtherwise() async throws {
+        let transport = FakeDirectDownloadTransport()
+        let keepAlive = BackgroundDownloadKeepAlive(driver: SpySilentAudioDriver(), isEnabled: true)
+        let directory = try TorrentTestSupport.makeTemporaryDirectory("direct-keep-alive")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manager = makeManager(
+            profileManager: try await TorrentTestSupport.makeProfileManager(baseDirectory: directory),
+            downloadsDirectory: directory.appendingPathComponent("Downloads", isDirectory: true),
+            transport: transport,
+            keepAlive: keepAlive
+        )
+        let item = try await manager.enqueueDirectDownload(
+            url: URL(string: "https://example.com/movie.mkv")!,
+            titleID: "tmdb:29",
+            displayName: "Movie"
+        )
+        XCTAssertTrue(keepAlive.isActive)
+        manager.appActivityChanged(isActive: false)
+        XCTAssertEqual(transport.suspensionRisks.last, false, "Vesper keeps running and downloads at full speed")
+
+        keepAlive.isEnabled = false
+        XCTAssertEqual(transport.suspensionRisks.last, true, "The system has to take over")
+        manager.appActivityChanged(isActive: true)
+        XCTAssertEqual(transport.suspensionRisks.last, false)
+
+        keepAlive.isEnabled = true
+        XCTAssertTrue(keepAlive.isActive)
+        try await manager.pause(id: item.id)
+        XCTAssertFalse(keepAlive.isActive)
+    }
+
     func testProgressAndSpeedReachLiveStatsAndPersistedBytes() async throws {
         let profileManager = try await makeProfileManager()
         let downloadsDirectory = try makeDirectory("downloads")

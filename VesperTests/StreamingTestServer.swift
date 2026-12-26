@@ -20,6 +20,10 @@ final class StreamingTestServer: @unchecked Sendable {
         var chunkSize: Int = 16_384
         var chunkDelay: TimeInterval = 0
         var supportRanges: Bool = true
+        /// Cuts the connection after this many body bytes.
+        var dropAfter: Int?
+        /// Waits this long before answering at all.
+        var startDelay: TimeInterval = 0
 
         init(
             status: String = "200 OK",
@@ -27,7 +31,8 @@ final class StreamingTestServer: @unchecked Sendable {
             body: Data,
             chunkSize: Int = 16_384,
             chunkDelay: TimeInterval = 0,
-            supportRanges: Bool = true
+            supportRanges: Bool = true,
+            dropAfter: Int? = nil
         ) {
             self.status = status
             self.headers = headers
@@ -35,6 +40,7 @@ final class StreamingTestServer: @unchecked Sendable {
             self.chunkSize = chunkSize
             self.chunkDelay = chunkDelay
             self.supportRanges = supportRanges
+            self.dropAfter = dropAfter
         }
     }
 
@@ -85,7 +91,9 @@ final class StreamingTestServer: @unchecked Sendable {
                 )
                 return
             }
-            Self.send(route: route, request: request, on: connection, queue: box.queue)
+            box.queue.asyncAfter(deadline: .now() + route.startDelay) {
+                Self.send(route: route, request: request, on: connection, queue: box.queue)
+            }
         }
         self.server = server
         self.port = server.port
@@ -180,6 +188,7 @@ final class StreamingTestServer: @unchecked Sendable {
                 offset: 0,
                 chunkSize: max(1, route.chunkSize),
                 delay: route.chunkDelay,
+                dropAfter: route.dropAfter,
                 queue: queue
             )
         })
@@ -191,8 +200,13 @@ final class StreamingTestServer: @unchecked Sendable {
         offset: Int,
         chunkSize: Int,
         delay: TimeInterval,
+        dropAfter: Int?,
         queue: DispatchQueue
     ) {
+        if let dropAfter, offset >= dropAfter {
+            connection.forceCancel()
+            return
+        }
         guard offset < payload.count else {
             connection.send(
                 content: nil,
@@ -211,7 +225,7 @@ final class StreamingTestServer: @unchecked Sendable {
                 connection.cancel()
                 return
             }
-            let next = { sendChunk(connection: connection, payload: payload, offset: end, chunkSize: chunkSize, delay: delay, queue: queue) }
+            let next = { sendChunk(connection: connection, payload: payload, offset: end, chunkSize: chunkSize, delay: delay, dropAfter: dropAfter, queue: queue) }
             if delay > 0 {
                 queue.asyncAfter(deadline: .now() + delay, execute: next)
             } else {

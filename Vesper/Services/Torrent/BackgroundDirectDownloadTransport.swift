@@ -1,6 +1,8 @@
 import Foundation
 
-/// Production transport backed by one fixed background `URLSession`.
+/// Downloads a link as one whole file through a fixed background `URLSession`.
+/// Used by `ResumableDirectDownloadTransport` for servers that can't continue a
+/// file, and for Downloads an earlier version of Vesper started.
 public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     public static let sessionIdentifier = "app.vesper.ipad.direct-downloads"
     public static let shared = BackgroundDirectDownloadTransport()
@@ -26,6 +28,7 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
 
     private var backgroundCompletionHandler: (() -> Void)?
     private var backgroundEventsFinished = false
+    private var deliveredHandlers: [() -> Void] = []
 
     public var eventHandler: DirectDownloadEventHandler? {
         get {
@@ -239,7 +242,9 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
 
     // MARK: - Events
 
-    private func emit(_ event: DirectDownloadEvent) {
+    /// Also delivers the events of `ResumableDirectDownloadTransport`, so both
+    /// share one ordered queue that waits for the manager.
+    func emit(_ event: DirectDownloadEvent) {
         lock.lock()
         outstandingEvents += 1
         if let handler = handlerStorage {
@@ -287,8 +292,21 @@ public final class BackgroundDirectDownloadTransport: NSObject, URLSessionDownlo
         completeBackgroundEventsIfReady()
     }
 
+    /// Calls back once every event so far has reached the manager.
+    func whenEventsAreDelivered(_ handler: @escaping () -> Void) {
+        lock.lock()
+        deliveredHandlers.append(handler)
+        lock.unlock()
+        completeBackgroundEventsIfReady()
+    }
+
     private func completeBackgroundEventsIfReady() {
         lock.lock()
+        if outstandingEvents == 0, !deliveredHandlers.isEmpty {
+            let handlers = deliveredHandlers
+            deliveredHandlers.removeAll()
+            DispatchQueue.main.async { handlers.forEach { $0() } }
+        }
         guard backgroundEventsFinished, outstandingEvents == 0,
               let completion = backgroundCompletionHandler else {
             lock.unlock()
