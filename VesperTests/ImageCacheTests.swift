@@ -283,6 +283,32 @@ final class ImageCacheTests: XCTestCase {
         XCTAssertEqual(MockURLProtocol.requestCount, 1)
     }
 
+    /// YouTube sends a grey picture along with "not found", and it was shown
+    /// from the disk cache the second time.
+    func testTheNotFoundPictureIsNeverShown() async throws {
+        let (cache, disk, _) = makeCache()
+        let large = try XCTUnwrap(URL(string: "https://i.ytimg.com/vi/abc/hq720.jpg"))
+        func picture(_ width: CGFloat) -> Data {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            return UIGraphicsImageRenderer(size: CGSize(width: width, height: width * 9 / 16), format: format)
+                .jpegData(withCompressionQuality: 0.8) { context in
+                    UIColor.orange.setFill()
+                    context.fill(CGRect(x: 0, y: 0, width: width, height: width))
+                }
+        }
+        let grey = picture(112), small = picture(320)
+        MockURLProtocol.setHandler { request in
+            let isSmall = request.url.lastPathComponent == "mqdefault.jpg"
+            return MockURLProtocol.Stub(statusCode: isSmall ? 200 : 404, headers: [:], body: isSmall ? small : grey)
+        }
+        let answer = try XCTUnwrap(HTTPURLResponse(url: large, statusCode: 404, httpVersion: nil, headerFields: nil))
+        disk.storeCachedResponse(CachedURLResponse(response: answer, data: grey), for: URLRequest(url: large))
+
+        let image = await cache.image(for: large)
+        XCTAssertEqual(image?.size.width, 320)
+    }
+
     func testPrefetchWarmsL1CacheForUpcomingArtwork() async throws {
         let png = makePNGData()
         MockURLProtocol.setHandler { [png] _ in self.imageStub(for: png) }

@@ -23,6 +23,8 @@ final class VesperImageCache: @unchecked Sendable {
     static let requestTimeout: TimeInterval = 15
     static let maxConnectionsPerHost = 8
     static let retryDelay: TimeInterval = 0.3
+    /// Seconds between further attempts for artwork that is on screen.
+    static let laterAttempts: [TimeInterval] = [3, 10, 30, 60]
 
     // MARK: Storage
 
@@ -164,7 +166,13 @@ final class VesperImageCache: @unchecked Sendable {
             timeoutInterval: Self.requestTimeout
         )
 
+        // YouTube answers "not found" with a small grey picture, and the session
+        // keeps that answer too. It must not pass for the still.
         if let cachedResponse = diskCache.cachedResponse(for: request) {
+            if let http = cachedResponse.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                diskCache.removeCachedResponse(for: request)
+                return await smallerStill(for: url)
+            }
             if let image = await Self.decodeImage(from: cachedResponse.data, url: url) {
                 guard !Task.isCancelled else { return nil }
                 storeInMemory(image, for: key)
@@ -182,13 +190,16 @@ final class VesperImageCache: @unchecked Sendable {
         if case .success(let image) = outcome {
             return image
         }
-        // Older videos have no large still.
-        if case .failure = outcome, let smaller = BlackBars.smallerStill(for: url),
-           let image = await loadImage(for: smaller) {
-            storeInMemory(image, for: key)
-            return image
-        }
+        if case .failure = outcome { return await smallerStill(for: url) }
         return nil
+    }
+
+    /// Older videos have no large still.
+    private func smallerStill(for url: URL) async -> UIImage? {
+        guard let smaller = BlackBars.smallerStill(for: url),
+              let image = await loadImage(for: smaller) else { return nil }
+        storeInMemory(image, for: url as NSURL)
+        return image
     }
 
     private enum FetchOutcome {

@@ -344,7 +344,14 @@ struct VesperCachedImage<Placeholder: View>: View {
             loadedURL = nil
         }
 
-        let image = await cache.image(for: targetURL)
+        // Artwork that failed on a weak connection is tried again while it is
+        // on screen; a row does not load a second time by itself.
+        var image = await cache.image(for: targetURL)
+        for delay in VesperImageCache.laterAttempts where image == nil {
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            image = await cache.image(for: targetURL)
+        }
         guard !Task.isCancelled else { return }
 
         guard let image else {
