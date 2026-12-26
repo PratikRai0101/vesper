@@ -122,4 +122,17 @@ final class BackgroundDownloadKeepAliveTests: XCTestCase {
         XCTAssertTrue(driver.isRunning)
         XCTAssertNil(keepAlive.lastErrorMessage)
     }
+
+    func testAnInterruptionStopsItUntilTheAudioIsFree() {
+        let driver = SpySilentAudioDriver()
+        let keepAlive = BackgroundDownloadKeepAlive(driver: driver, isEnabled: true)
+        var changes: [Bool] = []
+        keepAlive.onActiveChange = { [unowned keepAlive] in changes.append(keepAlive.isActive) }
+        keepAlive.hasActiveDownloads = true
+        keepAlive.audioWasInterrupted()
+        XCTAssertFalse(driver.isRunning)
+        keepAlive.recoverFromInterruption()
+        XCTAssertTrue(driver.isRunning)
+        XCTAssertEqual(changes, [true, false, true])
+    }
 }

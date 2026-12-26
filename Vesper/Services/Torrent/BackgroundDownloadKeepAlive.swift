@@ -3,7 +3,7 @@ import Foundation
 import Observation
 
 /// Abstraction over the silent audio playback used to keep the process alive
-/// while P2P Downloads are active in the background (ADR-0005).
+/// while Downloads are active in the background (ADR-0005).
 @MainActor
 public protocol SilentAudioDriver: AnyObject {
     var isRunning: Bool { get }
@@ -29,6 +29,7 @@ public enum SilentAudioDriverError: Error, LocalizedError, Equatable, Sendable {
 public final class AVAudioSilentDriver: SilentAudioDriver {
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
+    private var configurationObserver: NSObjectProtocol?
 
     public private(set) var isRunning = false
 
@@ -66,10 +67,28 @@ public final class AVAudioSilentDriver: SilentAudioDriver {
         self.engine = audioEngine
         self.player = playerNode
         self.isRunning = true
+        // Plugging in headphones and the like stops the engine by itself.
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: audioEngine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.restartEngine() }
+        }
+    }
+
+    private func restartEngine() {
+        guard isRunning, let engine, !engine.isRunning else { return }
+        try? engine.start()
+        player?.play()
     }
 
     public func stop() {
         guard isRunning else { return }
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+        }
+        configurationObserver = nil
         player?.stop()
         engine?.stop()
         engine = nil
@@ -105,7 +124,16 @@ public final class BackgroundDownloadKeepAlive {
     }
 
     public private(set) var isSuspendedForVideoPlayback: Bool = false
-    public private(set) var isActive: Bool = false
+    public private(set) var isActive: Bool = false {
+        didSet {
+            if isActive != oldValue { onActiveChange?() }
+        }
+    }
+    /// A phone call or Siri has taken the audio, and with it the reason for
+    /// iPadOS to keep Vesper running.
+    @ObservationIgnored private var isInterrupted = false
+    @ObservationIgnored private var interruptionObserver: NSObjectProtocol?
+    @ObservationIgnored var onActiveChange: (@MainActor () -> Void)?
     public private(set) var lastErrorMessage: String?
 
     // Do not remove @inline(never). Swift 6.4.4's optimizer miscompiles inlined
@@ -127,10 +155,43 @@ public final class BackgroundDownloadKeepAlive {
     ) {
         self.driver = driver ?? AVAudioSilentDriver()
         self.isEnabled = isEnabled
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            MainActor.assumeIsolated {
+                if type == .began {
+                    self?.audioWasInterrupted()
+                } else {
+                    self?.recoverFromInterruption()
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+    }
+
+    func audioWasInterrupted() {
+        guard isActive else { return }
+        isInterrupted = true
+        reconcile()
+    }
+
+    /// The interruption is over, or Vesper is back on screen.
+    func recoverFromInterruption() {
+        isInterrupted = false
+        reconcile()
     }
 
     public var shouldBeActive: Bool {
-        hasActiveDownloads && isEnabled && !isSuspendedForVideoPlayback
+        hasActiveDownloads && isEnabled && !isSuspendedForVideoPlayback && !isInterrupted
     }
 
     /// Temporarily yields the audio session to video/PiP playback.
