@@ -203,7 +203,7 @@ struct SpaceSettings: View {
             }
             SettingsSwitchRow(
                 title: "Keep downloading in the background",
-                note: "Uses a little more battery.",
+                note: "Full speed while you use other apps. Uses a little more battery.",
                 isOn: container.settingsBinding(\.backgroundDownloadKeepAlive)
             )
             SettingsRow(title: "Clear the stream cache") {
