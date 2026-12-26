@@ -408,7 +408,7 @@ final class DownloadManagerTests: XCTestCase {
             headers: ["X-Token": "secret"]
         )
         XCTAssertEqual(item.state, .downloading)
-        XCTAssertFalse(keepAlive.isActive, "Direct Downloads must not use the silent audio keep-alive")
+        XCTAssertTrue(keepAlive.isActive, "Vesper keeps running until the Download is done")
         let call = try XCTUnwrap(transport.startCalls.first)
         XCTAssertEqual(call.request.url?.absoluteString, "https://cdn.example.com/movie.mp4")
         XCTAssertEqual(call.request.value(forHTTPHeaderField: "X-Token"), "secret")
