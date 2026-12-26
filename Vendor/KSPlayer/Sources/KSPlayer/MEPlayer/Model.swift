@@ -195,6 +195,8 @@ extension Timebase {
 final class Packet: ObjectQueueItem {
     // Vesper: decoded only because later pictures need it, and never shown.
     var isBeforeStart = false
+    // Vesper: the jump after which it was read.
+    var seekGeneration: UInt64 = 0
     var duration: Int64 = 0
     var timestamp: Int64 = 0
     var position: Int64 = 0

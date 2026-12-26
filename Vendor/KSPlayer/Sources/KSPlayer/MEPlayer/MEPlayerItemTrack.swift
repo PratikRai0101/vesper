@@ -24,7 +24,7 @@ protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
 class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomStringConvertible {
     var seekTime = 0.0
     fileprivate let options: KSOptions
-    fileprivate var decoderMap = [Int32: DecodeProtocol]()
+    var decoderMap = [Int32: DecodeProtocol]()
     fileprivate var state = MECodecState.idle {
         didSet {
             if state == .finished {
@@ -179,6 +179,10 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     // 无缝播放使用的PacketQueue
     private var loopPacketQueue: CircularBuffer<Packet>?
     var packetQueue = CircularBuffer<Packet>()
+    // Vesper: which jump a packet belongs to, and up to which one the decoder
+    // was emptied.
+    private var seekGeneration: UInt64 = 0
+    private var flushedGeneration: UInt64 = 0
     override var packetCount: Int { packetQueue.count }
     override var isLoopModel: Bool {
         didSet {
@@ -209,6 +213,7 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
         if isLoopModel {
             loopPacketQueue?.push(packet)
         } else {
+            packet.seekGeneration = seekGeneration
             packetQueue.push(packet)
         }
     }
@@ -240,14 +245,22 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                 decoderMap.removeAll()
                 break outerLoop
             case .flush:
-                decoderMap.values.forEach { $0.doFlushCodec() }
-                state = .decoding
+                flushDecoders()
             case .decoding:
                 if isEndOfFile, packetQueue.count == 0 {
                     state = .finished
                 } else {
-                    guard let packet = packetQueue.pop(wait: true), state != .flush, state != .closed else {
+                    // Vesper: a jump often comes while this waits for a packet.
+                    // The packet it then gets is the key frame of the new place.
+                    // It must not be dropped: hardware decoders show nothing
+                    // until the next key frame without it.
+                    guard let packet = packetQueue.pop(wait: true), state != .closed,
+                          packet.seekGeneration == seekGeneration
+                    else {
                         continue
+                    }
+                    if state == .flush || flushedGeneration != seekGeneration {
+                        flushDecoders()
                     }
                     autoreleasepool {
                         doDecode(packet: packet)
@@ -257,7 +270,14 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
         }
     }
 
+    private func flushDecoders() {
+        flushedGeneration = seekGeneration
+        decoderMap.values.forEach { $0.doFlushCodec() }
+        state = .decoding
+    }
+
     override func seek(time: TimeInterval) {
+        seekGeneration &+= 1
         if decodeOperation.isFinished {
             decode()
         }

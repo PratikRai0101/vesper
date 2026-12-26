@@ -104,6 +104,18 @@ and servers that cannot jump are left to FFmpeg.
   seek generation ignores stale results when restoring playback state or
   scheduling the paused frame.
 
+## `Sources/KSPlayer/MEPlayer/MEPlayerItemTrack.swift`
+
+- **The first packet after a jump is decoded.** Upstream drops the packet
+  the decoding thread gets while the state is `.flush`, taking it for one
+  from before the jump. The thread mostly waits for data already when a jump
+  comes, so that packet was the new key frame. Software decoders hide it;
+  VideoToolbox returns nothing until the next key frame, so on an iPad the
+  picture stood still for seconds while the sound played. Packets now carry
+  the number of the jump they were read after, and only older ones are
+  dropped. For the same reason `MEPlayerItem.seek` empties the tracks before
+  the read thread hears of the jump, not after.
+
 ## `Sources/KSPlayer/AVPlayer/KSPlayerLayer.swift`
 
 - **Fewer position updates.** `tickInterval` sets how often the delegate

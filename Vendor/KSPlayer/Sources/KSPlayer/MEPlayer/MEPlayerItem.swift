@@ -920,6 +920,13 @@ extension MEPlayerItem: MediaPlayback {
         // is called with false so no caller is left hanging; the read thread
         // aborts any blocked read/in-progress seek and performs the newest
         // seek on a clean I/O context.
+        // The tracks are emptied before the read thread hears of the jump:
+        // later, this would throw away what it has read at the new place.
+        if [.reading, .paused, .finished, .seeking].contains(state) {
+            allPlayerItemTracks.forEach { $0.seek(time: time) }
+            discardSound()
+            wasPlayable = false
+        }
         stateLock.lock()
         let currentState = storedState
         switch currentState {
@@ -945,9 +952,6 @@ extension MEPlayerItem: MediaPlayback {
             condition.lock()
             condition.broadcast()
             condition.unlock()
-            allPlayerItemTracks.forEach { $0.seek(time: time) }
-            discardSound()
-            wasPlayable = false
         default:
             stateLock.unlock()
             DispatchQueue.main.async {
