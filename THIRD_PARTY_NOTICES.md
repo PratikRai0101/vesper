@@ -11,7 +11,7 @@ Vesper's own source code is under the [MIT License](LICENSE). The app also conta
 | [KSPlayer](https://github.com/kingslay/KSPlayer) | 2.3.4, [patched](Vendor/KSPlayer/VESPER_PATCHES.md) | [GPL-3.0](Vendor/KSPlayer/LICENSE) | Playback |
 | [FFmpegKit](https://github.com/kingslay/FFmpegKit) | 6.1.5 | GPL-3.0 | FFmpeg packaged for Apple devices |
 | [FFmpeg](https://ffmpeg.org/legal.html), built with `--enable-gpl --enable-version3` | as packaged in FFmpegKit | GPL-3.0-or-later | Opening and decoding files |
-| [librqbit](https://github.com/ikatson/rqbit), © Igor Katson | 9.1.0 | Apache-2.0 | Torrents |
+| [librqbit](https://github.com/ikatson/rqbit), © Igor Katson | 9.1.0, [patched](rust/vesper-torrent/vendor/librqbit/VESPER_PATCHES.md) | [Apache-2.0](rust/vesper-torrent/vendor/librqbit/LICENSE) | Torrents |
 | [librqbit-dualstack-sockets](rust/vesper-torrent/vendor/librqbit-dualstack-sockets) | 0.7.0, patched | [Apache-2.0](rust/vesper-torrent/vendor/librqbit-dualstack-sockets/LICENSE) | Network sockets for librqbit |
 | Other Rust crates | [`Cargo.lock`](rust/vesper-torrent/Cargo.lock) | MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, and MPL-2.0 (`option-ext`) | Dependencies of librqbit |
 

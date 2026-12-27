@@ -336,13 +336,29 @@ impl LivePeerState {
     }
 
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
+        self.cancel_requests_where(|req| req.piece_index == piece);
+    }
+
+    // Vesper: a peer that chokes us drops what we asked it for.
+    pub fn drop_requests_after_choke(&mut self) {
+        self.late_cancelled_request_tolerance += self.inflight_requests.len() as u32;
+        self.inflight_requests.clear();
+    }
+
+    // Vesper: split out of `cancel_inflight_requests_for_piece`.
+    pub fn cancel_requests_where(
+        &mut self,
+        should_cancel: impl Fn(&InflightRequest) -> bool,
+    ) -> Vec<InflightRequest> {
+        let mut cancelled = Vec::new();
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
         let before = self.inflight_requests.len();
         self.inflight_requests.retain(|req| {
-            if req.piece_index == piece {
+            if should_cancel(req) {
+                cancelled.push(*req);
                 let _ = tx.send(WriterRequest::Message(Message::Cancel(Request {
-                    index: piece.get(),
+                    index: req.piece_index.get(),
                     begin: req.offset,
                     length: req.size,
                 })));
@@ -356,6 +372,7 @@ impl LivePeerState {
         if self.inflight_requests.len() != before {
             self.request_slots_changed.notify_waiters();
         }
+        cancelled
     }
 
     pub fn inflight_requests(&self) -> impl Iterator<Item = &InflightRequest> {

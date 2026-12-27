@@ -269,6 +269,24 @@ impl ChunkTracker {
         }
     }
 
+    // Vesper: whether this chunk of an unfinished piece has already arrived.
+    pub(crate) fn is_chunk_downloaded(&self, chunk: &ChunkInfo) -> bool {
+        self.chunk_status[self.lengths.chunk_range(chunk.piece_index)][chunk.chunk_index as usize]
+    }
+
+    // Vesper: the chunks of a piece that arrived so far, and how many it has.
+    pub(crate) fn chunk_progress(&self, piece: ValidPieceIndex) -> (usize, usize) {
+        let status = &self.chunk_status[self.lengths.chunk_range(piece)];
+        (status.count_ones(), status.len())
+    }
+
+    // Vesper: queue a piece again without giving up the chunks that arrived.
+    pub(crate) fn requeue_piece_keeping_chunks(&mut self, piece: ValidPieceIndex) {
+        if !self.is_piece_have(piece) {
+            self.queue_pieces.set(piece.get() as usize, true);
+        }
+    }
+
     pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
         let id = idx.get() as usize;
         // While its hash was being checked the piece was neither in-flight nor have, and

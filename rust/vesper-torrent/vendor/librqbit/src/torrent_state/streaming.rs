@@ -101,6 +101,39 @@ impl TorrentStreams {
         Interleave { all: all.into() }
     }
 
+    // Vesper: the unfinished pieces playback needs now or next, those a reader
+    // is already waiting for first, and of these the newest reader's.
+    pub(crate) fn urgent_pieces(
+        &self,
+        lengths: &Lengths,
+        have: impl Fn(ValidPieceIndex) -> bool,
+    ) -> Vec<ValidPieceIndex> {
+        let mut found: Vec<_> = self
+            .streams
+            .iter()
+            .filter_map(|s| {
+                let (place, piece) = s
+                    .queue(lengths)
+                    .take(2)
+                    .enumerate()
+                    .find(|(_, piece)| !have(*piece))?;
+                Some((place, std::cmp::Reverse(*s.key()), piece))
+            })
+            .collect();
+        found.sort_by_key(|(place, id, _)| (*place, *id));
+        let mut pieces = Vec::with_capacity(found.len());
+        for (_, _, piece) in found {
+            if !pieces.contains(&piece) {
+                pieces.push(piece);
+            }
+        }
+        pieces
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.streams.is_empty()
+    }
+
     pub(crate) fn wake_streams_on_piece_completed(
         &self,
         piece_id: ValidPieceIndex,
