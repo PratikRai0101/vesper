@@ -117,7 +117,8 @@ enum LibraryMix {
     }
 }
 
-/// A saved video among the posters: its still, cut to the same shape.
+/// A saved video among the posters. Cut to their shape a still says nothing, so
+/// it stays whole, with the title set below it like on a poster.
 struct LibraryVideoCard: View {
     let item: LibraryVideo
 
@@ -125,7 +126,7 @@ struct LibraryVideoCard: View {
         VStack(alignment: .leading, spacing: 0) {
             Color.clear
                 .aspectRatio(VesperTheme.posterAspectRatio, contentMode: .fit)
-                .overlay { PickArtwork(video: item.video, isLarge: true) }
+                .overlay { poster }
                 .clipShape(RoundedRectangle(cornerRadius: VesperRadius.poster, style: .continuous))
                 .overlay(alignment: .bottom) {
                     if item.status == .watching, let fraction = item.started?.fraction {
@@ -136,7 +137,7 @@ struct LibraryVideoCard: View {
                 .overlay(alignment: .topTrailing) {
                     if item.status == .watched { LibraryWatchedTick() }
                 }
-            Text(item.video.title)
+            Text(item.video.channelName)
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(VesperTheme.textPrimary)
                 .lineLimit(1)
@@ -151,6 +152,26 @@ struct LibraryVideoCard: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(item.video.title), video from \(item.video.channelName), \(item.label)")
+    }
+
+    private var poster: some View {
+        ZStack(alignment: .top) {
+            PickArtwork(video: item.video, isLarge: true, shape: .blurred)
+            VStack(alignment: .leading, spacing: 0) {
+                PickArtwork(video: item.video, isLarge: true, shape: .whole(.center))
+                    .aspectRatio(VesperTheme.backdropAspectRatio, contentMode: .fit)
+                Text(item.video.title)
+                    .font(.system(size: 18, weight: .heavy))
+                    .tracking(-0.3)
+                    .lineLimit(5)
+                    .minimumScaleFactor(0.8)
+                    .multilineTextAlignment(.leading)
+                    .padding(.top, 14)
+                    .padding(.horizontal, 12)
+                Spacer(minLength: item.status == .watching ? 24 : 12)
+            }
+            .foregroundStyle(.white)
+        }
     }
 }
 

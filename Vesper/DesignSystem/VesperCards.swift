@@ -8,6 +8,8 @@ struct VesperArtworkView: View {
     let url: URL?
     var cornerRadius: CGFloat = VesperRadius.poster
     var placeholderIcon: String = "film"
+    /// Where a picture stands that does not have the card's shape.
+    var wholePicture: Alignment = .center
 
     var body: some View {
         ZStack {
@@ -19,7 +21,7 @@ struct VesperArtworkView: View {
             Image(systemName: placeholderIcon)
                 .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(VesperTheme.textTertiary)
-            VesperCachedImage(url: url) {
+            VesperCachedImage(url: url, shape: .whole(wholePicture)) {
                 Color.clear
             }
         }

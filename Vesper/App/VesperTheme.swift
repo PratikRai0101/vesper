@@ -270,6 +270,16 @@ extension VerticalAlignment {
     static let posterFocus = VerticalAlignment(PosterFocus.self)
 }
 
+/// What a picture does in a frame of another shape.
+enum ArtworkShape {
+    case crop
+    /// Stands there whole over a blurred copy of itself when a crop would cost
+    /// too much: a poster in a wide card, a still in a tall one.
+    case whole(Alignment)
+    /// Only the blurred copy.
+    case blurred
+}
+
 /// Artwork view backed by `VesperImageCache.shared`.
 ///
 /// L1 memory-cache hits render synchronously on the very first frame (zero placeholder
@@ -279,6 +289,7 @@ struct VesperCachedImage<Placeholder: View>: View {
     let url: URL?
     var contentMode: ContentMode = .fill
     var alignment: Alignment = .center
+    var shape: ArtworkShape = .crop
     private let placeholder: Placeholder
     @State private var loadedImage: UIImage?
     @State private var loadedURL: URL?
@@ -287,11 +298,13 @@ struct VesperCachedImage<Placeholder: View>: View {
         url: URL?,
         contentMode: ContentMode = .fill,
         alignment: Alignment = .center,
+        shape: ArtworkShape = .crop,
         @ViewBuilder placeholder: () -> Placeholder
     ) {
         self.url = url
         self.contentMode = contentMode
         self.alignment = alignment
+        self.shape = shape
         self.placeholder = placeholder()
         if let url, let cached = VesperImageCache.shared.cachedImage(for: url) {
             _loadedImage = State(initialValue: cached)
@@ -317,16 +330,7 @@ struct VesperCachedImage<Placeholder: View>: View {
             .overlay {
                 ZStack {
                     if let image = currentImage {
-                        Image(uiImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: contentMode)
-                            .frame(
-                                minWidth: isCutPoster(image) ? 0 : nil,
-                                maxWidth: .infinity,
-                                minHeight: isCutPoster(image) ? 0 : nil,
-                                maxHeight: .infinity,
-                                alignment: isCutPoster(image) ? posterAlignment : alignment
-                            )
+                        shaped(image)
                             .transition(.opacity)
                     } else {
                         placeholder
@@ -338,6 +342,54 @@ struct VesperCachedImage<Placeholder: View>: View {
             .task(id: url) {
                 await load(url)
             }
+    }
+
+    @ViewBuilder
+    private func shaped(_ image: UIImage) -> some View {
+        switch shape {
+        case .crop:
+            filling(image)
+        case .blurred:
+            blurred(image)
+        case .whole(let place):
+            GeometryReader { proxy in
+                if SoftFill.isNeeded(picture: image.size, frame: proxy.size) {
+                    blurred(image)
+                        .overlay(alignment: place) {
+                            Image(uiImage: image)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                        }
+                } else {
+                    filling(image)
+                }
+            }
+        }
+    }
+
+    private func filling(_ image: UIImage) -> some View {
+        Image(uiImage: image)
+            .resizable()
+            .aspectRatio(contentMode: contentMode)
+            .frame(
+                minWidth: isCutPoster(image) ? 0 : nil,
+                maxWidth: .infinity,
+                minHeight: isCutPoster(image) ? 0 : nil,
+                maxHeight: .infinity,
+                alignment: isCutPoster(image) ? posterAlignment : alignment
+            )
+    }
+
+    private func blurred(_ image: UIImage) -> some View {
+        Color.clear
+            .overlay {
+                Image(uiImage: SoftFill.picture(for: image))
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fill)
+            }
+            .overlay(Color.black.opacity(0.55))
+            .clipped()
     }
 
     /// Titles without a wide still fall back to their poster. Cut from the

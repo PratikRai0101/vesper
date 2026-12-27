@@ -381,9 +381,33 @@ final class ImageCacheTests: XCTestCase {
         XCTAssertEqual(CGFloat(shown), 36, accuracy: 3)
     }
 
+    /// Cards never cut a picture of the other shape: all of it is there.
+    @MainActor
+    func testCardsShowAPictureOfTheOtherShapeWhole() throws {
+        let poster = CGSize(width: 200, height: 300), still = CGSize(width: 320, height: 180)
+        let inWide = try redRows(
+            ofPicture: poster, red: 0 ..< 0.1, in: CGSize(width: 320, height: 180), shape: .whole(.center)
+        )
+        XCTAssertEqual(CGFloat(inWide), 18, accuracy: 2)
+        let inTall = try redRows(
+            ofPicture: still, red: 0.4 ..< 0.6, in: CGSize(width: 200, height: 300), shape: .whole(.center)
+        )
+        XCTAssertEqual(CGFloat(inTall), 200 / 16 * 9 * 0.2, accuracy: 3)
+    }
+
+    func testOnlyAPictureOfTheOtherShapeNeedsAFill() {
+        let wide = CGSize(width: 320, height: 180), tall = CGSize(width: 200, height: 300)
+        XCTAssertTrue(SoftFill.isNeeded(picture: tall, frame: wide))
+        XCTAssertTrue(SoftFill.isNeeded(picture: wide, frame: tall))
+        XCTAssertFalse(SoftFill.isNeeded(picture: wide, frame: wide))
+        XCTAssertFalse(SoftFill.isNeeded(picture: CGSize(width: 480, height: 360), frame: wide))
+        XCTAssertFalse(SoftFill.isNeeded(picture: tall, frame: CGSize(width: 80, height: 80)))
+        XCTAssertFalse(SoftFill.isNeeded(picture: .zero, frame: wide))
+    }
+
     /// Draws a blue picture with a red band and counts the red rows on screen.
     @MainActor
-    private func redRows(ofPicture size: CGSize, red: Range<Double>, in frame: CGSize) throws -> Int {
+    private func redRows(ofPicture size: CGSize, red: Range<Double>, in frame: CGSize, shape: ArtworkShape = .crop) throws -> Int {
         let picture = UIGraphicsImageRenderer(size: size).image { context in
             UIColor.blue.setFill()
             context.fill(CGRect(origin: .zero, size: size))
@@ -400,7 +424,7 @@ final class ImageCacheTests: XCTestCase {
         defer { VesperImageCache.shared.memoryCache.removeObject(forKey: url as NSURL) }
 
         let renderer = ImageRenderer(
-            content: VesperCachedImage(url: url) { Color.green }
+            content: VesperCachedImage(url: url, shape: shape) { Color.green }
                 .frame(width: frame.width, height: frame.height)
         )
         renderer.scale = 1

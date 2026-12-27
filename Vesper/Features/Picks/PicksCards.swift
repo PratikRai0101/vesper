@@ -6,12 +6,13 @@ struct PickArtwork: View {
     let video: PickVideo
     var isLarge = false
     var alignment: Alignment = .center
+    var shape: ArtworkShape = .crop
 
     var body: some View {
         let urls = isLarge ? video.artworkURLs : video.cardArtworkURLs
-        VesperCachedImage(url: urls.first, alignment: alignment) {
+        VesperCachedImage(url: urls.first, alignment: alignment, shape: shape) {
             if urls.count > 1 {
-                VesperCachedImage(url: urls.last, alignment: alignment) { empty }
+                VesperCachedImage(url: urls.last, alignment: alignment, shape: shape) { empty }
             } else {
                 empty
             }

@@ -61,6 +61,11 @@ struct SearchFeaturedResultCard: View {
         }
     }
 
+    /// Without a wide still the poster stands at the right, clear of the name.
+    private var showsPoster: Bool {
+        title.backdropPath == nil && title.posterPath != nil
+    }
+
     private var cornerRadius: CGFloat {
         layout == .landscape ? 16 : 18
     }
@@ -75,7 +80,8 @@ struct SearchFeaturedResultCard: View {
             VesperArtworkView(
                 url: imageURL,
                 cornerRadius: cornerRadius,
-                placeholderIcon: "photo"
+                placeholderIcon: "photo",
+                wholePicture: .trailing
             )
             LinearGradient(
                 stops: [
@@ -85,27 +91,36 @@ struct SearchFeaturedResultCard: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
+            .opacity(showsPoster ? 0 : 1)
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title.name)
-                    .font(.system(
-                        size: layout == .portrait ? 30 : (layout == .compact ? 24 : 26),
-                        weight: .heavy
-                    ))
-                    .tracking(layout == .portrait ? -0.60 : -0.52)
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(SearchCopy.facts(title))
-                    .font(.system(size: layout == .portrait ? 16 : 15))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
+            GeometryReader { proxy in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title.name)
+                        .font(.system(
+                            size: layout == .portrait ? 30 : (layout == .compact ? 24 : 26),
+                            weight: .heavy
+                        ))
+                        .tracking(layout == .portrait ? -0.60 : -0.52)
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(SearchCopy.facts(title))
+                        .font(.system(size: layout == .portrait ? 16 : 15))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
+                .padding(.leading, layout == .portrait ? 24 : 22)
+                .padding(.trailing, 22)
+                .padding(.bottom, layout == .portrait ? 20 : 18)
+                .frame(
+                    width: proxy.size.width
+                        - (showsPoster ? proxy.size.height * VesperTheme.posterAspectRatio : 0),
+                    height: proxy.size.height,
+                    alignment: .bottomLeading
+                )
             }
-            .padding(.leading, layout == .portrait ? 24 : 22)
-            .padding(.trailing, 22)
-            .padding(.bottom, layout == .portrait ? 20 : 18)
         }
         .aspectRatio(aspectRatio, contentMode: .fit)
         .frame(width: fixedWidth)
