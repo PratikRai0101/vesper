@@ -183,8 +183,9 @@ struct LibraryView: View {
 
     @ViewBuilder
     private func libraryContent(layout: VesperLayoutClass, contentWidth: CGFloat) -> some View {
+        // Clear of the navigation bar, also when nothing is waiting below it.
+        Color.clear.frame(height: layout == .compact ? 104 : 112)
         threeSection(layout: layout)
-            .padding(.top, layout == .compact ? 104 : 112)
 
         if layout == .compact {
             LibraryPortraitBar(
@@ -194,12 +195,12 @@ struct LibraryView: View {
                 onOpenFilters: { showsFilterSheet = true },
                 onSurprise: { surpriseMe() }
             )
-            .padding(.top, 28)
+            .padding(.top, hasThree ? 28 : 0)
         } else if layout == .landscape {
             if showsSearchField {
                 LibrarySearchField(text: $searchText, isFocused: $landscapeSearchFocused)
                     .frame(maxWidth: 420)
-                    .padding(.top, 20)
+                    .padding(.top, hasThree ? 20 : 0)
                     .onAppear { landscapeSearchFocused = true }
             }
             LibraryLandscapeBar(
@@ -222,7 +223,7 @@ struct LibraryView: View {
                 onReset: { resetFilters() },
                 onSurprise: { surpriseMe() }
             )
-            .padding(.top, showsSearchField ? 12 : 46)
+            .padding(.top, showsSearchField ? 12 : (hasThree ? 46 : 0))
         } else {
             LibraryPortraitBar(
                 kindFilter: $kindFilter,
@@ -231,11 +232,15 @@ struct LibraryView: View {
                 onOpenFilters: { showsFilterSheet = true },
                 onSurprise: { surpriseMe() }
             )
-            .padding(.top, 58)
+            .padding(.top, hasThree ? 58 : 0)
         }
 
         posterGrid(layout: layout, contentWidth: contentWidth)
             .padding(.top, 28)
+    }
+
+    private var hasThree: Bool {
+        !threeSession.picks.isEmpty || manager.picks.savedForLater != nil
     }
 
     @ViewBuilder
