@@ -19,6 +19,9 @@ enum PicksWords {
     private static func personalReason(for video: PickVideo, state: PicksState, now: Date) -> String? {
         if video.isOutside { return "From outside your usual, so your picks never get narrow" }
         let month = state.events.filter { now.timeIntervalSince($0.date) < 30 * 86_400 && $0.video.id != video.id }
+        if month.contains(where: { $0.video.channelID == video.channelID && $0.kind == .loved }) {
+            return "You loved another one from \(video.channelName)"
+        }
         let sameChannel = month.filter { $0.video.channelID == video.channelID && $0.kind == .finished }.count
         if sameChannel == 1 { return "You finished another one from \(video.channelName) this month" }
         if sameChannel > 1 { return "You finished \(word(sameChannel)) from \(video.channelName) this month" }

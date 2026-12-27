@@ -123,6 +123,14 @@ public struct PickVideo: Codable, Hashable, Identifiable, Sendable {
         }
     }
 
+    /// The video's page, which opens in the YouTube app when that is there.
+    func youTubeURL(at seconds: Int) -> URL? {
+        var parts = URLComponents(string: "https://www.youtube.com/watch")
+        parts?.queryItems = [URLQueryItem(name: "v", value: id)]
+            + (seconds >= 10 ? [URLQueryItem(name: "t", value: "\(seconds)s")] : [])
+        return parts?.url
+    }
+
     init(_ entry: PickFeedEntry, of channel: PickChannel, seconds: Int?) {
         self.init(
             id: entry.id,
@@ -185,7 +193,7 @@ enum PickLength: Int, CaseIterable, Sendable {
 /// learns from, and "What Vesper knows" lists each one.
 public struct PickEvent: Codable, Hashable, Identifiable, Sendable {
     public enum Kind: String, Codable, Sendable {
-        case finished, saved, notForMe, stopped
+        case finished, saved, notForMe, stopped, loved
 
         var name: String {
             switch self {
@@ -193,6 +201,7 @@ public struct PickEvent: Codable, Hashable, Identifiable, Sendable {
             case .saved: return "Saved"
             case .notForMe: return "Not for me"
             case .stopped: return "Stopped"
+            case .loved: return "Loved"
             }
         }
     }
@@ -296,6 +305,11 @@ public struct PicksState: Codable, Equatable, Sendable {
     public var events: [PickEvent]
     /// Videos saved from Picks, newest first. The Library's "Videos".
     public var saved: [SavedPick]
+    /// Videos the viewer loves, newest first.
+    public var loved: [SavedPick]
+    /// Every video that was played, the latest first. Unlike `events` this is
+    /// for the viewer to look back at, not to learn from.
+    public var watched: [WatchedPick]
     /// Where unfinished videos stopped, in seconds.
     public var positions: [String: Int]
     /// Videos already shown, oldest first, so that they do not come back.
@@ -305,6 +319,7 @@ public struct PicksState: Codable, Equatable, Sendable {
     static let eventLimit = 300
     static let shownLimit = 1_500
     static let positionLimit = 100
+    static let watchedLimit = 1_000
 
     public init() {
         amounts = [:]
@@ -312,13 +327,15 @@ public struct PicksState: Codable, Equatable, Sendable {
         addedChannels = []
         events = []
         saved = []
+        loved = []
+        watched = []
         positions = [:]
         shownIDs = []
         edition = nil
     }
 
     private enum CodingKeys: String, CodingKey {
-        case amounts, removedChannelIDs, addedChannels, events, saved, positions, shownIDs, edition
+        case amounts, removedChannelIDs, addedChannels, events, saved, loved, watched, positions, shownIDs, edition
     }
 
     /// Every part decodes on its own: a value this version cannot read costs
@@ -330,6 +347,11 @@ public struct PicksState: Codable, Equatable, Sendable {
         addedChannels = (try? container.decodeIfPresent([PickChannel].self, forKey: .addedChannels)) ?? []
         events = (try? container.decodeIfPresent([PickEvent].self, forKey: .events)) ?? []
         saved = (try? container.decodeIfPresent([SavedPick].self, forKey: .saved)) ?? []
+        loved = (try? container.decodeIfPresent([SavedPick].self, forKey: .loved)) ?? []
+        // Before there was a list, only the events told what was played.
+        watched = (try? container.decodeIfPresent([WatchedPick].self, forKey: .watched))
+            ?? events.filter { $0.kind == .finished || $0.kind == .stopped }
+                .map { WatchedPick(video: $0.video, date: $0.date, isFinished: $0.kind == .finished) }
         positions = (try? container.decodeIfPresent([String: Int].self, forKey: .positions)) ?? [:]
         shownIDs = (try? container.decodeIfPresent([String].self, forKey: .shownIDs)) ?? []
         edition = (try? container.decodeIfPresent(PicksEdition.self, forKey: .edition)) ?? nil
@@ -352,6 +374,14 @@ public struct PicksState: Codable, Equatable, Sendable {
         saved.contains { $0.id == videoID }
     }
 
+    func isLoved(_ videoID: String) -> Bool {
+        loved.contains { $0.id == videoID }
+    }
+
+    func isNotForMe(_ videoID: String) -> Bool {
+        events.contains { $0.kind == .notForMe && $0.video.id == videoID }
+    }
+
     // MARK: - Changes
 
     /// Keeps one event per video and kind; finishing replaces having stopped.
@@ -362,6 +392,37 @@ public struct PicksState: Codable, Equatable, Sendable {
         }
         events.insert(PickEvent(kind: kind, video: video, date: now, secondsWatched: secondsWatched), at: 0)
         if events.count > Self.eventLimit { events.removeLast(events.count - Self.eventLimit) }
+        if kind == .finished || kind == .stopped {
+            watched.removeAll { $0.id == video.id }
+            watched.insert(WatchedPick(video: video, date: now, isFinished: kind == .finished), at: 0)
+            if watched.count > Self.watchedLimit { watched.removeLast(watched.count - Self.watchedLimit) }
+        }
+    }
+
+    /// Loving a video and "Not for me" rule each other out.
+    mutating func setLoved(_ isLoved: Bool, _ video: PickVideo, now: Date) {
+        loved.removeAll { $0.id == video.id }
+        events.removeAll { $0.video.id == video.id && ($0.kind == .loved || (isLoved && $0.kind == .notForMe)) }
+        guard isLoved else { return }
+        loved.insert(SavedPick(video: video, date: now), at: 0)
+        record(.loved, video, now: now)
+    }
+
+    mutating func setNotForMe(_ isNotForMe: Bool, _ video: PickVideo, now: Date) {
+        guard isNotForMe else {
+            events.removeAll { $0.kind == .notForMe && $0.video.id == video.id }
+            return
+        }
+        setLoved(false, video, now: now)
+        record(.notForMe, video, now: now)
+        edition?.remove(video.id)
+    }
+
+    /// Takes a video off the Watched list and forgets that it was played.
+    mutating func removeWatched(_ videoID: String) {
+        watched.removeAll { $0.id == videoID }
+        events.removeAll { $0.video.id == videoID && ($0.kind == .finished || $0.kind == .stopped) }
+        positions[videoID] = nil
     }
 
     mutating func setSaved(_ isSaved: Bool, _ video: PickVideo, now: Date) {
@@ -372,15 +433,19 @@ public struct PicksState: Codable, Equatable, Sendable {
         record(.saved, video, now: now)
     }
 
-    /// Forgets one line of "What Vesper knows". The saved video itself stays.
+    /// Forgets one line of "What Vesper knows". A saved or loved video itself
+    /// stays.
     mutating func forget(_ event: PickEvent) {
+        if event.kind == .finished || event.kind == .stopped { removeWatched(event.video.id) }
         events.removeAll { $0.id == event.id }
         if event.kind == .stopped { positions[event.video.id] = nil }
     }
 
-    /// Forgets everything learned. What the viewer set or saved stays theirs.
+    /// Forgets everything learned. What the viewer set, saved or loves stays
+    /// theirs.
     mutating func eraseLearned() {
         events = []
+        watched = []
         positions = [:]
         shownIDs = []
     }
@@ -389,9 +454,8 @@ public struct PicksState: Codable, Equatable, Sendable {
     /// "Continue Watching" when the app is closed in the middle of it.
     mutating func keepPlace(_ seconds: Int, of video: PickVideo, now: Date) {
         setPosition(seconds, for: video.id)
-        if !events.contains(where: { $0.kind == .finished && $0.video.id == video.id }) {
-            record(.stopped, video, secondsWatched: seconds, now: now)
-        }
+        // Watched once already: it stays finished, and is the latest again.
+        record(isFinished(video.id) ? .finished : .stopped, video, secondsWatched: seconds, now: now)
     }
 
     mutating func setPosition(_ seconds: Int?, for videoID: String) {

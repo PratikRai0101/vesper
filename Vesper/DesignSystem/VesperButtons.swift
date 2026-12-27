@@ -126,13 +126,15 @@ struct VesperRoundIconButton: View {
     var fill: VesperRoundIconButtonFill = .glass
     var iconSize: CGFloat? = nil
     var iconWeight: Font.Weight = .medium
+    /// Colours the glyph while the button is on, like a filled heart.
+    var tint: Color? = nil
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: iconSize ?? size * 0.42, weight: iconWeight))
-                .foregroundStyle(fill.foreground)
+                .foregroundStyle(tint ?? fill.foreground)
                 .frame(width: size, height: size)
                 .background { fill.background(Circle()) }
                 .contentShape(Circle())

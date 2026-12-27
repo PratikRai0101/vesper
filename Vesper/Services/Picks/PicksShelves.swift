@@ -13,6 +13,15 @@ public struct SavedPick: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// A video that was played, whether or not to the end.
+public struct WatchedPick: Codable, Hashable, Identifiable, Sendable {
+    public var video: PickVideo
+    public var date: Date
+    public var isFinished: Bool
+
+    public var id: String { video.id }
+}
+
 /// A video that was stopped partway.
 struct StartedPick: Hashable, Identifiable, Sendable {
     let video: PickVideo
@@ -41,7 +50,26 @@ extension PicksState {
     }
 
     func isFinished(_ videoID: String) -> Bool {
-        events.contains { $0.kind == .finished && $0.video.id == videoID }
+        watched.contains { $0.isFinished && $0.id == videoID }
+    }
+
+    /// Watched to the end, the latest first.
+    var finished: [PickVideo] {
+        watched.filter(\.isFinished).map(\.video)
+    }
+
+    /// "Today", "Yesterday", "3 Dec", each with what was watched then.
+    func watchedByDay(now: Date, calendar: Calendar = .current) -> [(day: String, videos: [PickVideo])] {
+        var days: [(day: String, videos: [PickVideo])] = []
+        for item in watched {
+            let day = PicksWords.day(item.date, now: now, calendar: calendar)
+            if days.last?.day == day {
+                days[days.count - 1].videos.append(item.video)
+            } else {
+                days.append((day, [item.video]))
+            }
+        }
+        return days
     }
 
     /// For "Continue Watching", the latest first.
@@ -63,6 +91,7 @@ extension PicksState {
     /// rows of three on other pages.
     var notSeenYet: PickVideo? {
         let known = Set(events.map(\.video.id)).union(saved.map(\.id)).union(positions.keys)
+            .union(watched.map(\.id)).union(loved.map(\.id))
         return edition?.all.first { !known.contains($0.id) }
     }
 }

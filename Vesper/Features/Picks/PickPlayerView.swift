@@ -36,7 +36,7 @@ struct PickPlayerView: View {
                 VStack(spacing: 0) {
                     header(layout: layout).frame(height: bars)
                     Spacer(minLength: 0)
-                    footer.frame(height: bars)
+                    footer(layout: layout).frame(height: bars)
                 }
                 .padding(.vertical, layout == .landscape ? 0 : 14)
             }
@@ -101,6 +101,11 @@ struct PickPlayerView: View {
         picks.stopped(video, at: seconds, duration: duration)
     }
 
+    private func openInYouTube() {
+        keepPosition()
+        if let url = video.youTubeURL(at: hasEnded ? 0 : seconds) { openURL(url) }
+    }
+
     private func tryAgain() {
         problem = nil
         isReady = false
@@ -117,6 +122,10 @@ struct PickPlayerView: View {
                 Text("That’s the end")
                     .font(VesperFont.dialogTitle)
                     .foregroundStyle(.white)
+                HStack(spacing: 14) {
+                    PickLoveButton(video: video)
+                    PickNotForMeButton(video: video)
+                }
                 HStack(spacing: 12) {
                     VesperPrimaryPillButton(title: "Done") { router.goBack() }
                     VesperGlassPillButton(title: "Watch again") {
@@ -146,8 +155,8 @@ struct PickPlayerView: View {
             Group {
                 if problem == .notReachable {
                     VesperPrimaryPillButton(title: "Try again", action: tryAgain)
-                } else if let url = URL(string: "https://www.youtube.com/watch?v=\(video.id)") {
-                    VesperPrimaryPillButton(title: "Open YouTube") { openURL(url) }
+                } else {
+                    VesperPrimaryPillButton(title: "Open YouTube", action: openInYouTube)
                 }
             }
             .padding(.top, 26)
@@ -160,7 +169,7 @@ struct PickPlayerView: View {
 
     private func header(layout: VesperLayoutClass) -> some View {
         let isSaved = picks.state.isSaved(video.id)
-        return HStack(spacing: 14) {
+        return HStack(spacing: layout == .compact ? 8 : 14) {
             VesperRoundIconButton(
                 systemImage: "chevron.left",
                 accessibilityLabel: "Back",
@@ -181,6 +190,8 @@ struct PickPlayerView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
+            PickLoveButton(video: video, size: 48, fill: .subtle)
+            PickNotForMeButton(video: video, size: 48, fill: .subtle)
             Button {
                 picks.setSaved(!isSaved, video)
             } label: {
@@ -203,14 +214,26 @@ struct PickPlayerView: View {
         .padding(.trailing, layout == .compact ? 16 : 32)
     }
 
-    private var footer: some View {
-        HStack {
+    private func footer(layout: VesperLayoutClass) -> some View {
+        HStack(spacing: 20) {
             Text(timeLeft)
                 .fontWeight(.semibold)
                 .foregroundStyle(.white)
             Spacer()
-            Text("Nothing plays after this")
-                .foregroundStyle(Color.white.opacity(0.7))
+            if layout != .compact {
+                Text("Nothing plays after this")
+                    .foregroundStyle(Color.white.opacity(0.7))
+            }
+            // Only YouTube itself adds to somebody's watch history there.
+            Button(action: openInYouTube) {
+                Label("Open in YouTube", systemImage: "arrow.up.forward")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(.white)
+                    .frame(minHeight: VesperLayout.minTapTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Carries on from here in your own YouTube account")
         }
         .font(VesperFont.footnote)
         .padding(.horizontal, 32)

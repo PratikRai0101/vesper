@@ -80,6 +80,69 @@ final class PicksShelvesTests: XCTestCase {
         XCTAssertTrue(state.isFinished("b"))
     }
 
+    func testWatchedVideosAreKeptAfterTheirDayIsOver() {
+        var state = PicksState()
+        state.show(PicksEdition(day: "1", tonight: [video("a"), video("b")]))
+        state.record(.finished, video("a"), now: day(-1))
+        state.keepPlace(300, of: video("b"), now: now)
+        state.show(PicksEdition(day: "2", tonight: [video("c")]))
+        XCTAssertEqual(state.finished.map(\.id), ["a"])
+        XCTAssertEqual(state.watchedByDay(now: now).map(\.day), ["Today", "Yesterday"])
+        XCTAssertEqual(state.watchedByDay(now: now).map { $0.videos.map(\.id) }, [["b"], ["a"]])
+        // More was done since than the events have room for.
+        for index in 0..<PicksState.eventLimit { state.setSaved(true, video("s\(index)"), now: now) }
+        XCTAssertFalse(state.events.contains { $0.video.id == "a" })
+        XCTAssertEqual(state.status(of: video("a")), .watched)
+
+        state.removeWatched("a")
+        XCTAssertEqual(state.watched.map(\.id), ["b"])
+    }
+
+    func testWatchingAgainKeepsAVideoFinished() {
+        var state = PicksState()
+        state.record(.finished, video("a"), now: day(-3))
+        state.keepPlace(60, of: video("a"), now: now)
+        XCTAssertEqual(state.status(of: video("a")), .watching)
+        state.setPosition(nil, for: "a")
+        XCTAssertEqual(state.status(of: video("a")), .watched)
+        XCTAssertEqual(state.watchedByDay(now: now).map(\.day), ["Today"])
+    }
+
+    func testVideosWatchedBeforeThereWasAListAreInIt() throws {
+        var state = PicksState()
+        state.record(.finished, video("a"), now: now)
+        state.keepPlace(60, of: video("b"), now: now)
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(state)) as? [String: Any])
+        old["watched"] = nil
+        old["loved"] = nil
+        let read = try JSONDecoder().decode(PicksState.self, from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertEqual(read, state)
+    }
+
+    func testLoveAndNotForMeRuleEachOtherOut() {
+        var state = PicksState()
+        let one = video("a")
+        state.show(PicksEdition(day: "1", tonight: [one]))
+        state.setLoved(true, one, now: now)
+        XCTAssertTrue(state.isLoved("a"))
+        XCTAssertGreaterThan(PicksTaste(state: state, now: now).channel("c"), 0)
+        state.setNotForMe(true, one, now: now)
+        XCTAssertFalse(state.isLoved("a"))
+        XCTAssertEqual(state.edition?.all, [])
+        XCTAssertLessThan(PicksTaste(state: state, now: now).channel("c"), 0)
+        state.setLoved(true, one, now: now)
+        XCTAssertFalse(state.isNotForMe("a"))
+        state.eraseLearned()
+        XCTAssertEqual(state.loved.map(\.id), ["a"])
+        state.setLoved(false, one, now: now)
+        XCTAssertTrue(state.loved.isEmpty && state.events.isEmpty)
+    }
+
+    func testYouTubeCarriesOnFromTheSameSecond() {
+        XCTAssertEqual(video("a-_1").youTubeURL(at: 95)?.absoluteString, "https://www.youtube.com/watch?v=a-_1&t=95s")
+        XCTAssertEqual(video("a").youTubeURL(at: 3)?.absoluteString, "https://www.youtube.com/watch?v=a")
+    }
+
     func testVideosStandWhereTheOrderPutsThem() {
         var state = PicksState()
         state.setSaved(true, video("a", title: "Beacon", minutes: 30, published: day(-400)), now: day(-3))

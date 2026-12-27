@@ -20,6 +20,7 @@ struct PicksPlanner: Sendable {
         let taste = PicksTaste(state: state, now: now)
         let shown = Set(state.shownIDs)
         let known = Set(state.events.map(\.video.id)).union(state.saved.map(\.id))
+            .union(state.watched.map(\.id)).union(state.loved.map(\.id))
         var result: [Candidate] = []
 
         for channel in state.channels + PickChannels.outside where !state.removedChannelIDs.contains(channel.id) {
@@ -214,6 +215,7 @@ struct PicksTaste: Sendable {
     private static func value(_ event: PickEvent) -> Double {
         switch event.kind {
         case .finished: return 1
+        case .loved: return 1.5
         case .saved: return 0.7
         case .stopped:
             // Half an evening with a video is no dislike.

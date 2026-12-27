@@ -31,6 +31,7 @@ struct PickCard: View {
     var width: CGFloat?
     /// The channel's own page needs no channel name.
     var showsChannel = true
+    var removesFromWatched = false
 
     var body: some View {
         Button {
@@ -47,6 +48,9 @@ struct PickCard: View {
                         }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: VesperRadius.card, style: .continuous))
+                    .overlay(alignment: .topTrailing) {
+                        if isWatched { LibraryWatchedTick() }
+                    }
                 Text(video.title)
                     .font(VesperFont.cardTitleSmall)
                     .lineSpacing(2)
@@ -66,12 +70,21 @@ struct PickCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .contextMenu { PickMenu(video: video) }
+        .contextMenu {
+            PickMenu(video: video)
+            if removesFromWatched {
+                Button("Remove from Watched", systemImage: "xmark", role: .destructive) {
+                    withAnimation(.easeOut(duration: 0.25)) { container.picks.removeWatched(video) }
+                }
+            }
+        }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(video.title), \(video.subline)")
+        .accessibilityLabel("\(video.title), \(video.subline)\(isWatched ? ", watched" : "")")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction(named: "Details") { router.path.append(.pick(video)) }
     }
+
+    private var isWatched: Bool { container.picks.state.status(of: video) == .watched }
 
     private var progress: Double? {
         guard let position = container.picks.state.positions[video.id], let seconds = video.seconds, seconds > 0
@@ -88,9 +101,13 @@ struct PickMenu: View {
 
     var body: some View {
         let isSaved = container.picks.state.isSaved(video.id)
+        let isLoved = container.picks.state.isLoved(video.id)
         Button("Details", systemImage: "info.circle") { router.path.append(.pick(video)) }
         Button(isSaved ? "Remove from Library" : "Add to Library", systemImage: isSaved ? "checkmark" : "plus") {
             container.picks.setSaved(!isSaved, video)
+        }
+        Button(isLoved ? "Loved" : "Love it", systemImage: isLoved ? "heart.fill" : "heart") {
+            container.picks.setLoved(!isLoved, video)
         }
         Button("Not for me", systemImage: "hand.thumbsdown") {
             withAnimation(.easeOut(duration: 0.25)) { container.picks.notForMe(video) }
@@ -98,7 +115,44 @@ struct PickMenu: View {
     }
 }
 
-/// Play, Add to Library and one more button of the page's own.
+struct PickLoveButton: View {
+    @Environment(AppContainer.self) private var container
+    let video: PickVideo
+    var size: CGFloat = VesperLayout.iconButtonSize
+    var fill: VesperRoundIconButtonFill = .glass
+
+    var body: some View {
+        let isLoved = container.picks.state.isLoved(video.id)
+        VesperRoundIconButton(
+            systemImage: isLoved ? "heart.fill" : "heart", accessibilityLabel: "Love it",
+            size: size, fill: fill, tint: isLoved ? VesperTheme.accent : nil
+        ) {
+            container.picks.setLoved(!isLoved, video)
+        }
+        .accessibilityAddTraits(isLoved ? .isSelected : [])
+    }
+}
+
+/// Unlike the menu's "Not for me" this one can be taken back.
+struct PickNotForMeButton: View {
+    @Environment(AppContainer.self) private var container
+    let video: PickVideo
+    var size: CGFloat = VesperLayout.iconButtonSize
+    var fill: VesperRoundIconButtonFill = .glass
+
+    var body: some View {
+        let isOn = container.picks.state.isNotForMe(video.id)
+        VesperRoundIconButton(
+            systemImage: isOn ? "hand.thumbsdown.fill" : "hand.thumbsdown", accessibilityLabel: "Not for me",
+            size: size, fill: fill
+        ) {
+            container.picks.setNotForMe(!isOn, video)
+        }
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+    }
+}
+
+/// Play, Add to Library, Love it and one more button of the page's own.
 struct PickButtons<Extra: View>: View {
     @Environment(AppContainer.self) private var container
     @Environment(AppRouter.self) private var router
@@ -121,6 +175,7 @@ struct PickButtons<Extra: View>: View {
             ) {
                 container.picks.setSaved(!isSaved, video)
             }
+            PickLoveButton(video: video)
             extra
         }
     }

@@ -232,10 +232,19 @@ final class PicksModel {
     }
 
     func notForMe(_ video: PickVideo) {
-        change { [date = now()] in
-            $0.record(.notForMe, video, now: date)
-            $0.edition?.remove(video.id)
-        }
+        setNotForMe(true, video)
+    }
+
+    func setNotForMe(_ isNotForMe: Bool, _ video: PickVideo) {
+        change { [date = now()] in $0.setNotForMe(isNotForMe, video, now: date) }
+    }
+
+    func setLoved(_ isLoved: Bool, _ video: PickVideo) {
+        change { [date = now()] in $0.setLoved(isLoved, video, now: date) }
+    }
+
+    func removeWatched(_ video: PickVideo) {
+        change { $0.removeWatched(video.id) }
     }
 
     /// Playback moved on. Kept often enough that a closed app loses little.

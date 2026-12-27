@@ -15,6 +15,7 @@ enum AppRoute: Hashable {
     case pickPlayer(PickVideo)
     case tunePicks
     case picksKnowledge
+    case watchedPicks
     case studio
     case studioSeries(String)
 }
@@ -215,6 +216,9 @@ struct RootNavigationView: View {
                                         .hidesNavigationBarKeepingSwipeBack()
                                 case .picksKnowledge:
                                     PicksKnowledgeView()
+                                        .hidesNavigationBarKeepingSwipeBack()
+                                case .watchedPicks:
+                                    WatchedPicksView()
                                         .hidesNavigationBarKeepingSwipeBack()
                                 case .studio:
                                     StudioView()

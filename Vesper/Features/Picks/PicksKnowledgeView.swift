@@ -42,7 +42,7 @@ struct PicksKnowledgeView: View {
         .vesperConfirmationDialog(
             isPresented: $asksToErase,
             title: "Erase everything?",
-            message: "Vesper forgets what you finished, stopped and skipped, and which picks it already showed. Your saved videos and channels stay.",
+            message: "Vesper forgets what you finished, stopped and skipped, and which picks it already showed. The Watched list goes too. Your saved and loved videos and your channels stay.",
             destructiveTitle: "Erase",
             safeTitle: "Keep it",
             onDestructive: { picks.change { $0.eraseLearned() } }
@@ -56,7 +56,7 @@ struct PicksKnowledgeView: View {
         let events = picks.state.events
         VStack(alignment: .leading, spacing: 0) {
             if events.isEmpty {
-                Text("Nothing yet. What you finish, save and skip in Picks shows up here.")
+                Text("Nothing yet. What you finish, save, love and skip in Picks shows up here.")
                     .font(.system(size: 17))
                     .foregroundStyle(Color.white.opacity(0.86))
                     .padding(.vertical, 20)
@@ -137,7 +137,7 @@ struct PicksKnowledgeView: View {
     private var youTube: some View {
         VStack(alignment: .leading, spacing: 14) {
             VesperSectionHeading(title: "What YouTube can see")
-            Text("The videos you play here, because they run in YouTube’s own player, and that this iPad looks up these channels. Never who you are, and not your skips, saves or settings.")
+            Text("The videos you play here, because they run in YouTube’s own player, and that this iPad looks up these channels. Never who you are, and not your skips, saves, loves or settings. Only “Open in YouTube” takes a video to your own account.")
                 .font(.system(size: 17))
                 .lineSpacing(5)
                 .foregroundStyle(Color.white.opacity(0.86))

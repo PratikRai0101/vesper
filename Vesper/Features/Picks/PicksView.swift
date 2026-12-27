@@ -77,6 +77,7 @@ struct PicksView: View {
                             }
                             row("Documentaries", edition.documentaries, layout: layout)
                             row("Stories that stay with you", edition.stories, layout: layout)
+                            watched(layout: layout)
                             ending(edition, layout: layout)
                                 .padding(.horizontal, margin)
                         }
@@ -134,6 +135,30 @@ struct PicksView: View {
                 entries: [], videos: started, startingID: nil, cardWidth: 260,
                 onPlay: { _ in }, onHold: { _ in }
             )
+        }
+    }
+
+    /// What was watched stays here; the arrow leads to all of it.
+    @ViewBuilder
+    private func watched(layout: VesperLayoutClass) -> some View {
+        let videos = Array(picks.state.finished.prefix(12))
+        if !videos.isEmpty || !picks.state.loved.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                VesperSectionHeading(title: videos.isEmpty ? "Loved" : "Watched", showsArrow: true) {
+                    router.path.append(.watchedPicks)
+                }
+                .padding(.horizontal, layout.horizontalMargin)
+                ScrollView(.horizontal) {
+                    LazyHStack(alignment: .top, spacing: 17) {
+                        ForEach(videos.isEmpty ? picks.state.loved.prefix(12).map(\.video) : videos) {
+                            PickCard(video: $0, width: 260)
+                        }
+                    }
+                    .padding(.horizontal, layout.horizontalMargin)
+                }
+                .scrollIndicators(.hidden)
+                .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
