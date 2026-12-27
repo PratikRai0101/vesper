@@ -134,7 +134,7 @@ struct LibraryVideoCard: View {
                             .padding(10)
                     }
                 }
-                .overlay(alignment: .topTrailing) {
+                .overlay(alignment: .bottomTrailing) {
                     if item.status == .watched { LibraryWatchedTick() }
                 }
             Text(item.video.channelName)
@@ -168,7 +168,9 @@ struct LibraryVideoCard: View {
                     .multilineTextAlignment(.leading)
                     .padding(.top, 14)
                     .padding(.horizontal, 12)
-                Spacer(minLength: item.status == .watching ? 24 : 12)
+                // Room for the progress bar or the tick, which would hide
+                // lettering up in the still.
+                Spacer(minLength: item.status == .watching ? 24 : (item.status == .watched ? 40 : 12))
             }
             .foregroundStyle(.white)
         }

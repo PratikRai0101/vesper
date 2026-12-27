@@ -104,7 +104,10 @@ struct LibraryView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let layout = VesperLayoutClass(width: proxy.size.width)
+            // The largest iPad is as wide upright as others lying down, but the
+            // full bar and six posters are too tight for it.
+            let isLargeUpright = proxy.size.width >= 1000 && proxy.size.height > proxy.size.width
+            let layout = isLargeUpright ? .portrait : VesperLayoutClass(width: proxy.size.width)
             let margin = layout.horizontalMargin
             ScrollViewReader { scrollProxy in
                 ScrollView {
