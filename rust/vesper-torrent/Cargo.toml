@@ -22,6 +22,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 
 [patch.crates-io]
+# Peers share the piece the player is waiting for; see vendor/librqbit/VESPER_PATCHES.md.
+librqbit = { path = "vendor/librqbit" }
 librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }
 
 [profile.release]
