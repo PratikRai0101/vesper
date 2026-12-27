@@ -258,6 +258,18 @@ enum VesperFormat {
 
 // MARK: - Cached artwork
 
+extension VerticalAlignment {
+    private enum PosterFocus: AlignmentID {
+        /// Posters carry their faces in the upper part and the title low down.
+        static func defaultValue(in context: ViewDimensions) -> CGFloat {
+            context.height * 0.2
+        }
+    }
+
+    /// Lines up the upper part of a tall picture with the frame it is cut to.
+    static let posterFocus = VerticalAlignment(PosterFocus.self)
+}
+
 /// Artwork view backed by `VesperImageCache.shared`.
 ///
 /// L1 memory-cache hits render synchronously on the very first frame (zero placeholder
@@ -308,7 +320,13 @@ struct VesperCachedImage<Placeholder: View>: View {
                         Image(uiImage: image)
                             .resizable()
                             .aspectRatio(contentMode: contentMode)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                            .frame(
+                                minWidth: isCutPoster(image) ? 0 : nil,
+                                maxWidth: .infinity,
+                                minHeight: isCutPoster(image) ? 0 : nil,
+                                maxHeight: .infinity,
+                                alignment: isCutPoster(image) ? posterAlignment : alignment
+                            )
                             .transition(.opacity)
                     } else {
                         placeholder
@@ -320,6 +338,21 @@ struct VesperCachedImage<Placeholder: View>: View {
             .task(id: url) {
                 await load(url)
             }
+    }
+
+    /// Titles without a wide still fall back to their poster. Cut from the
+    /// middle, a poster in a wide frame loses the heads of the people on it.
+    /// The minimum of 0 keeps the frame from growing to the picture's size,
+    /// which would centre it whatever the alignment.
+    private func isCutPoster(_ image: UIImage) -> Bool {
+        contentMode == .fill && image.size.height > image.size.width
+    }
+
+    private var posterAlignment: Alignment {
+        Alignment(
+            horizontal: alignment.horizontal,
+            vertical: alignment.vertical == .center ? .posterFocus : alignment.vertical
+        )
     }
 
     @MainActor

@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 import UIKit
 @testable import Vesper
@@ -354,5 +355,72 @@ final class ImageCacheTests: XCTestCase {
         let refetched = await cache.image(for: url)
         XCTAssertNotNil(refetched)
         XCTAssertEqual(MockURLProtocol.requestCount, 2)
+    }
+
+    // MARK: - Crop
+
+    /// A title without a wide still shows its poster in a wide card. The faces
+    /// sit in the upper part and must stay in the picture.
+    @MainActor
+    func testPosterInWideCardKeepsTheUpperPart() throws {
+        let faces = 0.2 ..< 0.4
+        for size in [CGSize(width: 560, height: 264), CGSize(width: 320, height: 180)] {
+            let shown = try redRows(ofPicture: CGSize(width: 200, height: 300), red: faces, in: size)
+            let expected = size.width * 1.5 * 0.2
+            XCTAssertEqual(CGFloat(shown), expected, accuracy: 4, "faces are cut in \(size)")
+        }
+    }
+
+    @MainActor
+    func testWidePictureIsStillCutFromTheMiddle() throws {
+        let shown = try redRows(
+            ofPicture: CGSize(width: 320, height: 180),
+            red: 0.4 ..< 0.6,
+            in: CGSize(width: 320, height: 90)
+        )
+        XCTAssertEqual(CGFloat(shown), 36, accuracy: 3)
+    }
+
+    /// Draws a blue picture with a red band and counts the red rows on screen.
+    @MainActor
+    private func redRows(ofPicture size: CGSize, red: Range<Double>, in frame: CGSize) throws -> Int {
+        let picture = UIGraphicsImageRenderer(size: size).image { context in
+            UIColor.blue.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            UIColor.red.setFill()
+            context.fill(CGRect(
+                x: 0,
+                y: size.height * red.lowerBound,
+                width: size.width,
+                height: size.height * (red.upperBound - red.lowerBound)
+            ))
+        }
+        let url = try XCTUnwrap(URL(string: "https://example.invalid/\(UUID().uuidString).jpg"))
+        VesperImageCache.shared.memoryCache.setObject(picture, forKey: url as NSURL)
+        defer { VesperImageCache.shared.memoryCache.removeObject(forKey: url as NSURL) }
+
+        let renderer = ImageRenderer(
+            content: VesperCachedImage(url: url) { Color.green }
+                .frame(width: frame.width, height: frame.height)
+        )
+        renderer.scale = 1
+        let shown = try XCTUnwrap(renderer.cgImage)
+        XCTAssertEqual(shown.height, Int(frame.height))
+
+        var pixels = [UInt8](repeating: 0, count: shown.width * shown.height * 4)
+        let context = try XCTUnwrap(CGContext(
+            data: &pixels,
+            width: shown.width,
+            height: shown.height,
+            bitsPerComponent: 8,
+            bytesPerRow: shown.width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.draw(shown, in: CGRect(x: 0, y: 0, width: shown.width, height: shown.height))
+        return (0 ..< shown.height).filter { row in
+            let pixel = (row * shown.width + shown.width / 2) * 4
+            return pixels[pixel] > 150 && pixels[pixel + 2] < 100
+        }.count
     }
 }
